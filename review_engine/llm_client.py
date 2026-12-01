@@ -801,73 +801,77 @@ class LLMClient:
         return False, f"Claude Code CLI lỗi: {last_err}"
 
     @staticmethod
-    def install_node_cli_tool(tool_kind: str) -> tuple[bool, str]:
-        """Auto-install Node.js (via winget if missing) and Codex CLI or Claude Code CLI globally via npm."""
+    def install_npm_cli(target: str) -> tuple[bool, str]:
+        """Auto-install Node.js (via winget if missing on fresh PC) + Codex CLI or Claude Code CLI."""
         import shutil
 
-        kind = (tool_kind or "").strip().lower()
-        if kind == "codex":
+        tgt = (target or "").strip().lower()
+        if tgt == "codex":
             pkg = "@openai/codex"
             label = "Codex CLI"
             finder = LLMClient.find_codex_executable
-        elif kind == "claude":
+        elif tgt == "claude":
             pkg = "@anthropic-ai/claude-code"
             label = "Claude Code CLI"
             finder = LLMClient.find_claude_executable
         else:
-            return False, f"Không hỗ trợ loại CLI: {tool_kind}"
-
-        def _find_npm() -> str:
-            for c in (
-                shutil.which("npm.cmd") or "",
-                shutil.which("npm") or "",
-                r"C:\Program Files\nodejs\npm.cmd",
-                r"C:\Program Files (x86)\nodejs\npm.cmd",
-                str(Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "nodejs" / "npm.cmd"),
-            ):
-                if c and os.path.isfile(c):
-                    return c
-            return ""
+            return False, f"Không hỗ trợ cài CLI: {target}"
 
         creationflags = 0x08000000 if os.name == "nt" else 0
+        env = LLMClient._build_claude_env()
+
+        def _find_npm() -> str:
+            for cand in (
+                shutil.which("npm.cmd", path=env.get("PATH")),
+                shutil.which("npm", path=env.get("PATH")),
+                r"C:\Program Files\nodejs\npm.cmd",
+                str(Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "nodejs" / "npm.cmd"),
+            ):
+                if cand and os.path.isfile(cand):
+                    return cand
+            return ""
+
         npm_exe = _find_npm()
         if not npm_exe and os.name == "nt":
-            winget = shutil.which("winget") or ""
-            if winget:
-                logger.info("⬇ [CLI Installer] Chưa có Node.js — đang tự cài Node.js LTS qua winget...")
-                try:
-                    subprocess.run(
-                        [
-                            winget, "install", "-e", "--id", "OpenJS.NodeJS.LTS",
-                            "--accept-package-agreements", "--accept-source-agreements", "--silent",
-                        ],
-                        capture_output=True, text=True, encoding="utf-8", errors="replace",
-                        timeout=300, creationflags=creationflags,
-                    )
-                except Exception as exc:
-                    return False, f"Không tự cài được Node.js: {exc}. Hãy tải Node.js tại https://nodejs.org rồi thử lại."
-                npm_exe = _find_npm()
+            winget = shutil.which("winget")
+            if not winget:
+                return False, "Máy chưa cài Node.js và không có winget. Hãy cài Node.js LTS từ https://nodejs.org rồi bấm cài lại."
+            try:
+                p_wg = subprocess.run(
+                    [
+                        winget, "install", "-e", "--id", "OpenJS.NodeJS.LTS",
+                        "--accept-package-agreements", "--accept-source-agreements", "--silent",
+                    ],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace",
+                    timeout=300, creationflags=creationflags,
+                )
+                if p_wg.returncode != 0:
+                    err = (p_wg.stderr or p_wg.stdout or "").strip()[-240:]
+                    return False, f"Không tự cài được Node.js qua winget: {err}"
+            except Exception as exc:
+                return False, f"Lỗi khi cài Node.js: {exc}"
+            env = LLMClient._build_claude_env()
+            npm_exe = _find_npm()
 
         if not npm_exe:
-            return False, "Máy chưa có Node.js (npm). Hãy tải & cài Node.js LTS tại https://nodejs.org rồi bấm lại nút này!"
+            return False, "Không tìm thấy `npm` sau khi cài Node.js. Hãy khởi động lại app hoặc cài Node.js từ https://nodejs.org."
 
-        env = LLMClient._build_claude_env()
-        logger.info("⬇ [CLI Installer] Đang cài đặt/cập nhật %s (`npm install -g %s`)...", label, pkg)
         try:
-            proc = subprocess.run(
+            p = subprocess.run(
                 [npm_exe, "install", "-g", pkg],
                 capture_output=True, text=True, encoding="utf-8", errors="replace",
                 env=env, timeout=240, creationflags=creationflags,
             )
-            if proc.returncode != 0:
-                err = (proc.stderr or proc.stdout or "npm error").strip()[-320:]
-                return False, f"Cài {label} thất bại: {err}"
-            exe_path = finder()
-            if exe_path:
-                return True, f"Đã cài đặt {label} thành công!\nĐường dẫn: {exe_path}"
-            return True, f"Đã chạy cài {label} xong! Nếu chưa nhận lệnh, hãy tắt mở lại app."
+            if p.returncode != 0:
+                err = (p.stderr or p.stdout or "").strip()[-300:]
+                return False, f"Lỗi `npm install -g {pkg}`: {err}"
         except Exception as exc:
             return False, f"Lỗi khi cài {label}: {exc}"
+
+        exe = finder()
+        if exe:
+            return True, f"Đã cài {label} thành công tại: {exe}"
+        return True, f"Đã cài gói {pkg} xong! Hãy bấm Kiểm tra hoặc khởi động lại app."
 
     def _call_gemini_rest(self, system_prompt: str, user_prompt: str) -> str:
         import requests
