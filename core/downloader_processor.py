@@ -1743,7 +1743,7 @@ class DownloaderProcessor:
         if not profile_url:
             raise RuntimeError("Không lấy được đường dẫn kênh TikTok (@username) từ link gốc để gom thêm video.")
 
-        scan_limit = min(120, max(60, need * 10))
+        scan_limit = 500
         log(f"🔎 [Tự Gom Cùng Kênh TikTok] Đang quét tối đa {scan_limit} video gần nhất của '{ch_name}' để lấy ngẫu nhiên {need} video...")
 
         opts = {
