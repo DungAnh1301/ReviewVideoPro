@@ -851,6 +851,24 @@ class CliInstallWorker(QThread):
         self.finished_install.emit(self.target, ok, msg)
 
 
+class AiTestWorker(QThread):
+    finished_test = Signal(str, bool, str)
+
+    def __init__(self, target: str, keys: list[str]):
+        super().__init__()
+        self.target = target
+        self.keys = keys
+
+    def run(self):
+        from review_engine.llm_client import LLMClient
+
+        if self.target == "codex":
+            ok, msg = LLMClient.test_codex_connection(override_keys=self.keys)
+        else:
+            ok, msg = LLMClient.test_claude_connection(override_keys=self.keys)
+        self.finished_test.emit(self.target, ok, msg)
+
+
 class ReviewVideoApp(QMainWindow):
     log_signal = Signal(str, int)
 
@@ -870,6 +888,7 @@ class ReviewVideoApp(QMainWindow):
         self.sync_worker: CloudSyncWorker | None = None
         self.upd_worker: UpdateCheckWorker | None = None
         self.cli_install_worker: CliInstallWorker | None = None
+        self.ai_test_worker: AiTestWorker | None = None
 
         self.setWindowTitle("ReviewVideo Pro")
         icon_ico = PROJECT_ROOT / "assets" / "app_icon.ico"
@@ -2175,26 +2194,41 @@ class ReviewVideoApp(QMainWindow):
         self._refresh_active_cfg_summary()
 
     def _test_claude_cli(self):
-        from review_engine.llm_client import LLMClient
-
+        if self.ai_test_worker and self.ai_test_worker.isRunning():
+            QMessageBox.information(self, "Đang kiểm tra", "⏳ Đang kiểm tra kết nối AI ở nền, vui lòng chờ xong...")
+            return
         self.cfg = load_config()
         keys = list(self.cfg.get("claude_api_keys") or [])
         self.btn_test_claude.setEnabled(False)
-        self.btn_test_claude.setText("⏳ Đang test...")
-        QApplication.processEvents()
-        ok, msg = LLMClient.test_claude_connection(override_keys=keys)
-        self.btn_test_claude.setEnabled(True)
-        self.btn_test_claude.setText("🧪 Kiểm tra Claude Code")
-        if ok:
-            self.cfg["ai_backend"] = "claude"
-            save_config(self.cfg)
-            self.lbl_claude_status.setText(f"🟢 {msg}")
-            self.lbl_claude_status.setStyleSheet("color: #34d399; font-size: 12px; font-weight: 600;")
-            QMessageBox.information(self, "Claude Code OK", f"✅ {msg}")
+        self.btn_test_claude.setText("⏳ Đang test ngầm...")
+        self.lbl_claude_status.setText("⏳ Đang kiểm tra kết nối Claude Code CLI ở nền (GUI vẫn mượt)...")
+        self.lbl_claude_status.setStyleSheet("color: #fbbf24; font-size: 12px; font-weight: 600;")
+        self.ai_test_worker = AiTestWorker("claude", keys)
+        self.ai_test_worker.finished_test.connect(self._on_ai_test_done)
+        self.ai_test_worker.start()
+
+    def _on_ai_test_done(self, target: str, ok: bool, msg: str):
+        if target == "codex":
+            self.btn_test_codex.setEnabled(True)
+            self.btn_test_codex.setText("🧪 Kiểm tra Codex CLI")
+            lbl = self.lbl_codex_status
+            title_ok, title_err = "Codex CLI OK", "Lỗi Codex CLI"
         else:
-            self.lbl_claude_status.setText(f"🔴 {msg}")
-            self.lbl_claude_status.setStyleSheet("color: #f87171; font-size: 12px; font-weight: 600;")
-            QMessageBox.warning(self, "Lỗi Claude Code", msg)
+            self.btn_test_claude.setEnabled(True)
+            self.btn_test_claude.setText("🧪 Kiểm tra Claude Code")
+            lbl = self.lbl_claude_status
+            title_ok, title_err = "Claude Code OK", "Lỗi Claude Code"
+        if ok:
+            self.cfg = load_config()
+            self.cfg["ai_backend"] = target
+            save_config(self.cfg)
+            lbl.setText(f"🟢 {msg}")
+            lbl.setStyleSheet("color: #34d399; font-size: 12px; font-weight: 600;")
+            QMessageBox.information(self, title_ok, f"✅ {msg}")
+        else:
+            lbl.setText(f"🔴 {msg}")
+            lbl.setStyleSheet("color: #f87171; font-size: 12px; font-weight: 600;")
+            QMessageBox.warning(self, title_err, msg)
 
     def _install_cli_auto(self, target: str):
         if self.cli_install_worker and self.cli_install_worker.isRunning():
@@ -2238,27 +2272,18 @@ class ReviewVideoApp(QMainWindow):
         return [ln.strip() for ln in self.txt_codex_keys.toPlainText().splitlines() if ln.strip()]
 
     def _test_codex_cli(self):
-        from review_engine.llm_client import LLMClient
-
+        if self.ai_test_worker and self.ai_test_worker.isRunning():
+            QMessageBox.information(self, "Đang kiểm tra", "⏳ Đang kiểm tra kết nối AI ở nền, vui lòng chờ xong...")
+            return
+        self.cfg = load_config()
         keys = self._collect_codex_keys()
-        self.cfg["codex_api_keys"] = keys
-        save_config(self.cfg)
         self.btn_test_codex.setEnabled(False)
-        self.btn_test_codex.setText("⏳ Đang test...")
-        QApplication.processEvents()
-        ok, msg = LLMClient.test_codex_connection(override_keys=keys)
-        self.btn_test_codex.setEnabled(True)
-        self.btn_test_codex.setText("🧪 Kiểm tra Codex CLI")
-        if ok:
-            self.cfg["ai_backend"] = "codex"
-            save_config(self.cfg)
-            self.lbl_codex_status.setText(f"🟢 {msg}")
-            self.lbl_codex_status.setStyleSheet("color: #34d399; font-size: 12px; font-weight: 600;")
-            QMessageBox.information(self, "Codex CLI OK", f"✅ {msg}")
-        else:
-            self.lbl_codex_status.setText(f"🔴 {msg}")
-            self.lbl_codex_status.setStyleSheet("color: #f87171; font-size: 12px; font-weight: 600;")
-            QMessageBox.warning(self, "Lỗi Codex CLI", msg)
+        self.btn_test_codex.setText("⏳ Đang test ngầm...")
+        self.lbl_codex_status.setText("⏳ Đang kiểm tra kết nối Codex CLI ở nền (GUI vẫn mượt)...")
+        self.lbl_codex_status.setStyleSheet("color: #fbbf24; font-size: 12px; font-weight: 600;")
+        self.ai_test_worker = AiTestWorker("codex", keys)
+        self.ai_test_worker.finished_test.connect(self._on_ai_test_done)
+        self.ai_test_worker.start()
 
     def _run_cloud_sync(self, mode: str = "pull", silent: bool = False, force_cookie: bool = False):
         if self.sync_worker and self.sync_worker.isRunning():
