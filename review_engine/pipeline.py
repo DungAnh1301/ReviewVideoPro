@@ -106,23 +106,25 @@ class ReviewPipeline:
         self.cfg = load_config()
         self.llm = LLMClient(backend=ai_backend or self.cfg.get("ai_backend", "agy"))
 
-    def prepare_source(self, source: str, job_dir: Path) -> dict[str, Any]:
-        """Ingest either a YouTube URL (1080p strict + 360p proxy) or a local video file."""
+    def prepare_source(self, source: str, job_dir: Path, skip_transcript: bool = False) -> dict[str, Any]:
+        """Ingest either a YouTube/TikTok URL (HD + 360p proxy) or a local video file."""
         job_dir.mkdir(parents=True, exist_ok=True)
         src_mp4 = job_dir / "source_video.mp4"
         low_mp4 = job_dir / "source_video_low.mp4"
         srt_path = job_dir / "source.srt"
+        title_file = job_dir / "meta_title.txt"
 
         if _is_url(source):
+            dl_info: dict[str, Any] = {}
             if src_mp4.is_file() and src_mp4.stat().st_size > 100_000:
-                logger.info("♻️ Tái sử dụng video nguồn 1080p đã tải sẵn: %s", src_mp4.name)
+                logger.info("♻️ Tái sử dụng video nguồn đã tải sẵn: %s", src_mp4.name)
                 video_path = str(src_mp4)
                 proxy_path = str(low_mp4) if low_mp4.is_file() else ""
             else:
-                logger.info("📥 Đang tải video nguồn 1080p + proxy AI từ URL...")
-                video_path, proxy_path = DownloaderProcessor.download_video_and_lowres(source, str(job_dir))
-                if not video_path or not os.path.isfile(video_path):
-                    video_path = str(src_mp4)
+                logger.info("📥 Đang tải video nguồn HD từ URL...")
+                dl_info = DownloaderProcessor.download_high_res_video(source, str(src_mp4)) or {}
+                video_path = str(src_mp4)
+                proxy_path = ""
 
             if not proxy_path or not os.path.isfile(proxy_path) or os.path.abspath(proxy_path) == os.path.abspath(video_path):
                 if not low_mp4.is_file():
@@ -130,26 +132,44 @@ class ReviewPipeline:
                     _make_fast_proxy_360p(video_path, str(low_mp4))
                 proxy_path = str(low_mp4) if low_mp4.is_file() else video_path
 
-            title = "YouTube Review"
-            try:
-                meta = DownloaderProcessor.get_video_info(source) if hasattr(DownloaderProcessor, "get_video_info") else None
-                if isinstance(meta, dict) and meta.get("title"):
-                    title = str(meta["title"])
-            except Exception:
-                pass
-            duration = float(DownloaderProcessor.probe_duration_sec(video_path) or probe_audio_duration(video_path))
+            title = str(dl_info.get("title") or "").strip()
+            if title:
+                try:
+                    title_file.write_text(title, encoding="utf-8")
+                except OSError:
+                    pass
+            elif title_file.is_file():
+                try:
+                    title = title_file.read_text(encoding="utf-8", errors="replace").strip()
+                except OSError:
+                    title = ""
+            if not title:
+                if skip_transcript:
+                    title = source.rstrip("/").rsplit("/", 1)[-1][:60] or "Video"
+                else:
+                    title = "YouTube Review"
+                    try:
+                        meta = DownloaderProcessor.get_video_info(source) if hasattr(DownloaderProcessor, "get_video_info") else None
+                        if isinstance(meta, dict) and meta.get("title"):
+                            title = str(meta["title"]).strip()
+                            title_file.write_text(title, encoding="utf-8")
+                    except Exception:
+                        pass
+            duration = float(dl_info.get("duration") or DownloaderProcessor.probe_duration_sec(video_path) or probe_audio_duration(video_path))
 
-            # Try fetching YouTube transcript via youtube-transcript-api, fallback to Whisper
-            if not srt_path.is_file():
-                self._try_fetch_youtube_srt(source, srt_path)
-            if not srt_path.is_file():
-                logger.info("🎙️ Không có phụ đề YouTube, chạy Whisper bóc lời thoại...")
-                VoiceEngine.transcribe_audio_to_srt(
-                    video_path,
-                    srt_path,
-                    model_size=str(self.cfg.get("whisper_model", "small")),
-                    device=str(self.cfg.get("whisper_device", "auto")),
-                )
+            # Single-video mode: fetch YouTube transcript or run Whisper for Có Sub vs No Sub detection
+            # Multi-link compilation: skip slow per-clip sub/Whisper (Vision Packed Sheets handles all clips directly!)
+            if not skip_transcript:
+                if not srt_path.is_file():
+                    self._try_fetch_youtube_srt(source, srt_path)
+                if not srt_path.is_file():
+                    logger.info("🎙️ Không có phụ đề YouTube, chạy Whisper bóc lời thoại...")
+                    VoiceEngine.transcribe_audio_to_srt(
+                        video_path,
+                        srt_path,
+                        model_size=str(self.cfg.get("whisper_model", "small")),
+                        device=str(self.cfg.get("whisper_device", "auto")),
+                    )
             return {
                 "source_video": video_path,
                 "proxy_video": proxy_path if os.path.isfile(proxy_path) else video_path,
@@ -791,17 +811,19 @@ class ReviewPipeline:
 
         eff_frame_transform = dict(frame_transform) if isinstance(frame_transform, dict) else frame_transform
 
-        logger.info("🎬 [GỘP %d VIDEO] Bước 1: Tải video & kiểm tra đồng nhất khung hình...", len(clean_sources))
-        prepared_items: list[dict[str, Any]] = []
-        failed_sources: list[tuple[str, str]] = []
-        for idx, src in enumerate(clean_sources, start=1):
+        from concurrent.futures import ThreadPoolExecutor
+
+        dl_workers = min(4, len(clean_sources))
+        logger.info("🎬 [GỘP %d VIDEO] Bước 1: Tải song song %d luồng & tạo proxy 360p một phát sạch luôn...", len(clean_sources), dl_workers)
+
+        def _download_one(idx: int, src: str) -> tuple[int, dict[str, Any] | None, str]:
             logger.info("📥 [Tải %d/%d] %s", idx, len(clean_sources), src[:64])
             try:
                 s_dir = self.make_job_dir(src, form["name"])
-                media = self.prepare_source(src, s_dir)
+                media = self.prepare_source(src, s_dir, skip_transcript=True)
                 w, h = BeatLockedEditor._probe_video_dimensions(media["source_video"])
                 orient = "vertical" if (h > w and w > 0) else "horizontal"
-                prepared_items.append({
+                return idx, {
                     "orig_idx": idx,
                     "src": src,
                     "s_dir": s_dir,
@@ -809,13 +831,28 @@ class ReviewPipeline:
                     "width": w,
                     "height": h,
                     "orientation": orient,
-                })
+                }, ""
             except Exception as dl_exc:
-                # Don't abort an entire 8-11 video compilation just because 1 random video lacks 720p/1080p or is blocked!
+                return idx, None, str(dl_exc)
+
+        results_by_idx: dict[int, tuple[dict[str, Any] | None, str]] = {}
+        with ThreadPoolExecutor(max_workers=dl_workers) as pool:
+            futs = [pool.submit(_download_one, idx, src) for idx, src in enumerate(clean_sources, start=1)]
+            for fut in futs:
+                i_res, item_res, err_res = fut.result()
+                results_by_idx[i_res] = (item_res, err_res)
+
+        prepared_items: list[dict[str, Any]] = []
+        failed_sources: list[tuple[str, str]] = []
+        for idx, src in enumerate(clean_sources, start=1):
+            item_res, err_res = results_by_idx.get(idx, (None, "Lỗi không xác định"))
+            if item_res is not None:
+                prepared_items.append(item_res)
+            else:
                 if idx == 1:
-                    raise
-                logger.warning("⚠️ [Bỏ qua link lỗi %d/%d] %s — Lý do: %s", idx, len(clean_sources), src[:64], dl_exc)
-                failed_sources.append((src, str(dl_exc)))
+                    raise RuntimeError(err_res)
+                logger.warning("⚠️ [Bỏ qua link lỗi %d/%d] %s — Lý do: %s", idx, len(clean_sources), src[:64], err_res)
+                failed_sources.append((src, err_res))
 
         if not prepared_items:
             raise RuntimeError(f"Không tải được video nào hợp lệ trong {len(clean_sources)} link đã chọn.")
