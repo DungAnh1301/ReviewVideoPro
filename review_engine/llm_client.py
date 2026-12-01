@@ -63,6 +63,7 @@ class LLMClient:
     """Thin wrapper over Antigravity CLI (`agy`) with per-pass tiering and API fallback."""
 
     _codex_key_idx: int = 0
+    _codex_key_lock = None  # initialized lazily as threading.Lock()
 
     def __init__(self, backend: str = ""):
         self.cfg = load_config()
@@ -326,9 +327,14 @@ class LLMClient:
         else:
             codex_keys = [str(k).strip() for k in raw_keys if str(k).strip()]
 
-        # Build key rotation schedule: either user's multi-key pool or [None] (use ~/.codex/config.toml)
+        # Build key rotation schedule: round-robin across keys so parallel batches NEVER collide on the same key!
         if codex_keys:
-            start_i = LLMClient._codex_key_idx % len(codex_keys)
+            import threading as _th
+            if LLMClient._codex_key_lock is None:
+                LLMClient._codex_key_lock = _th.Lock()
+            with LLMClient._codex_key_lock:
+                start_i = LLMClient._codex_key_idx % len(codex_keys)
+                LLMClient._codex_key_idx = (start_i + 1) % len(codex_keys)
             key_schedule: list[tuple[int, str | None]] = [
                 ((start_i + off) % len(codex_keys), codex_keys[(start_i + off) % len(codex_keys)])
                 for off in range(len(codex_keys))
