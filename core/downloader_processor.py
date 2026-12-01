@@ -553,15 +553,27 @@ class DownloaderProcessor:
         return cls.video_decodes_at_checkpoints(path, dur)
 
     @classmethod
-    def high_res_is_usable(cls, path: str) -> bool:
+    def _is_tiktok_url(cls, url: str) -> bool:
+        u = (url or "").strip().lower()
+        return bool(re.search(r"https?://(?:[\w-]+\.)?tiktok\.com/", u))
+
+    @classmethod
+    def _extract_tiktok_id(cls, url: str) -> str:
+        m = re.search(r"/(?:video|photo)/(\d{10,25})", url or "")
+        return m.group(1) if m else ""
+
+    @classmethod
+    def high_res_is_usable(cls, path: str, allow_540p: bool = False) -> bool:
         """
         Skip-if-valid: file cũ đủ size/duration VÀ cạnh ngắn >= 720 (HD cho cả video ngang 16:9 lẫn Shorts dọc 9:16).
+        Với TikTok (`allow_540p=True`), chấp nhận chuẩn dọc 540×960 / 576×1024 trở lên.
         File 360p/480p tuyệt đối KHÔNG skip — buộc phải tải lại bản HD.
         """
         if not cls.source_is_usable(path):
             return False
         w, h = cls.probe_video_size(path)
-        if min(w, h) < 720:
+        min_side = 540 if allow_540p else 720
+        if min(w, h) < min_side:
             return False
         return True
 
@@ -840,12 +852,17 @@ class DownloaderProcessor:
         opts.setdefault("nopart", True)
         opts.setdefault("headers", YT_HEADERS)
         
+        is_tiktok = cls._is_tiktok_url(url)
         # Bắt buộc video nguồn chính phải đạt tối thiểu 1080p (hoặc 720p nếu video gốc chỉ có tối đa 720p).
-        # Tuyệt đối không cho phép fallback về 360p/480p!
-        opts["format"] = "bestvideo[height>=1080]+bestaudio/best[height>=1080]/bestvideo[height>=720]+bestaudio/best[height>=720]"
-        opts["format_sort"] = ["res:1080", "ext:mp4:m4a", "fps"]
+        # Với TikTok, nhiều video gốc là 576x1024 hoặc 540x960 nên ưu tiên 1080p -> 720p -> 540p.
+        if is_tiktok:
+            opts["format"] = "bestvideo[height>=1080]+bestaudio/best[height>=1080]/bestvideo[height>=720]+bestaudio/best[height>=720]/best[height>=540]/best"
+            opts["format_sort"] = ["res:1080", "ext:mp4:m4a", "fps"]
+        else:
+            opts["format"] = "bestvideo[height>=1080]+bestaudio/best[height>=1080]/bestvideo[height>=720]+bestaudio/best[height>=720]"
+            opts["format_sort"] = ["res:1080", "ext:mp4:m4a", "fps"]
 
-        if cls.high_res_is_usable(dest_path):
+        if cls.high_res_is_usable(dest_path, allow_540p=is_tiktok):
             info("⏭️ [NHÁNH 1] Đã có source_video.mp4 hợp lệ (HD) — bỏ qua tải lại.")
             info_dict = {
                 "duration": cls.probe_duration_sec(dest_path),
@@ -890,8 +907,9 @@ class DownloaderProcessor:
                 
                 if cls.source_is_usable(dest_path):
                     w, h = cls.probe_video_size(dest_path)
-                    if h < 720:
-                        last_error = f"Video tải về chỉ đạt độ phân giải {w}x{h} (dưới chuẩn HD 1080p). Tool từ chối dùng video 360p làm source chính!"
+                    min_h = 540 if is_tiktok else 720
+                    if max(w, h) < min_h or (not is_tiktok and h < 720):
+                        last_error = f"Video tải về chỉ đạt độ phân giải {w}x{h} (dưới chuẩn HD). Tool từ chối dùng video chất lượng thấp làm source chính!"
                         info(f"❌ [CHẤT LƯỢNG KÉM] {last_error}")
                         try:
                             os.remove(dest_path)
@@ -1568,10 +1586,13 @@ class DownloaderProcessor:
         exclude_urls: list[str] | None = None,
         log_fn=None,
     ) -> list[str]:
-        """Auto-discover `count` random sibling videos from the SAME YouTube channel as `seed_url`.
+        """Auto-discover `count` random sibling videos from the SAME YouTube or TikTok channel as `seed_url`.
 
-        - If `seed_url` is a YouTube Short (`/shorts/`), searches the channel's `/shorts` tab.
-        - If `seed_url` is a regular long video, searches the channel's `/videos` tab.
+        - YouTube Shorts (`/shorts/`): scans the channel's `/shorts` tab.
+        - YouTube long videos: scans the channel's `/videos` tab.
+        - TikTok (`tiktok.com` / `vt.tiktok.com` / `vm.tiktok.com`): scans the creator's `@username` profile
+          with a fast cap (`playlistend = min(120, max(60, need * 10))`) so channels with thousands of clips
+          never hang or trigger anti-bot throttling.
         - Strictly excludes `seed_url` and any URL in `exclude_urls`.
         """
         import random
@@ -1580,6 +1601,14 @@ class DownloaderProcessor:
         need = max(0, int(count or 0))
         if need <= 0 or not seed_url or not re.match(r"^https?://", seed_url.strip(), re.IGNORECASE):
             return []
+
+        if cls._is_tiktok_url(seed_url):
+            return cls._fetch_random_tiktok_channel_videos(
+                seed_url=seed_url,
+                need=need,
+                exclude_urls=exclude_urls,
+                log=log,
+            )
 
         exclude_ids = {cls._extract_yt_id(seed_url)}
         for u in (exclude_urls or []):
@@ -1661,6 +1690,108 @@ class DownloaderProcessor:
         random.shuffle(candidates)
         picked = candidates[:need]
         log(f"🎲 [Tự Gom Cùng Kênh] Đã chọn ngẫu nhiên {len(picked)}/{need} video {tab_suffix} từ kênh '{ch_name}' (từ {len(candidates)} ứng viên).")
+        return picked
+
+    @classmethod
+    def _fetch_random_tiktok_channel_videos(
+        cls,
+        seed_url: str,
+        need: int,
+        exclude_urls: list[str] | None = None,
+        log=None,
+    ) -> list[str]:
+        """Auto-discover `need` random sibling videos from the SAME TikTok creator profile.
+
+        Uses `playlistend = min(120, max(60, need * 10))` so huge TikTok channels (thousands of clips)
+        scan quickly (~5-10s) without hanging or triggering anti-bot rate limits.
+        """
+        import random
+
+        log = log or logger.info
+        exclude_ids = {cls._extract_tiktok_id(seed_url)}
+        for u in (exclude_urls or []):
+            tid = cls._extract_tiktok_id(u)
+            if tid:
+                exclude_ids.add(tid)
+        exclude_ids.discard("")
+
+        # Fast path: extract @username straight from URL if available; still probe info for short vt.tiktok.com links
+        profile_url = ""
+        ch_name = "kênh TikTok"
+        m_user = re.search(r"(https?://(?:www\.)?tiktok\.com/@[^/?#]+)", seed_url, re.IGNORECASE)
+        if m_user:
+            profile_url = m_user.group(1).rstrip("/")
+            ch_name = profile_url.rsplit("/", 1)[-1]
+
+        if not profile_url or not exclude_ids:
+            try:
+                info = cls.get_video_info(seed_url) or {}
+                sid = str(info.get("id") or "").strip()
+                if sid:
+                    exclude_ids.add(sid)
+                u_url = str(info.get("uploader_url") or "").strip()
+                c_url = str(info.get("channel_url") or "").strip()
+                if u_url:
+                    profile_url = u_url.rstrip("/")
+                elif not profile_url and c_url:
+                    profile_url = c_url.rstrip("/")
+                ch_name = str(info.get("uploader") or info.get("channel") or ch_name).strip()
+            except Exception as exc:
+                if not profile_url:
+                    raise RuntimeError(f"Không lấy được đường dẫn kênh TikTok từ link gốc: {exc}") from exc
+
+        if not profile_url:
+            raise RuntimeError("Không lấy được đường dẫn kênh TikTok (@username) từ link gốc để gom thêm video.")
+
+        scan_limit = min(120, max(60, need * 10))
+        log(f"🔎 [Tự Gom Cùng Kênh TikTok] Đang quét tối đa {scan_limit} video gần nhất của '{ch_name}' để lấy ngẫu nhiên {need} video...")
+
+        opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "extract_flat": "in_playlist",
+            "skip_download": True,
+            "ignoreerrors": True,
+            "playlistend": scan_limit,
+            "force_ipv4": True,
+        }
+
+        candidates: list[str] = []
+        seen_ids: set[str] = set()
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                pl = ydl.extract_info(profile_url, download=False)
+            entries = (pl.get("entries") or []) if isinstance(pl, dict) else []
+            for ent in entries:
+                if not isinstance(ent, dict):
+                    continue
+                vid = str(ent.get("id") or "").strip()
+                raw_url = str(ent.get("url") or ent.get("webpage_url") or "").strip()
+                if not vid and raw_url:
+                    vid = cls._extract_tiktok_id(raw_url)
+                if not vid or vid in exclude_ids or vid in seen_ids:
+                    continue
+                if "/photo/" in raw_url.lower():
+                    continue
+                dur = ent.get("duration")
+                if dur is not None:
+                    try:
+                        if float(dur) < 8.0:
+                            continue
+                    except (TypeError, ValueError):
+                        pass
+                seen_ids.add(vid)
+                final_url = raw_url if raw_url.startswith("http") else f"{profile_url}/video/{vid}"
+                candidates.append(final_url)
+        except Exception as exc:
+            raise RuntimeError(f"Không quét được danh sách video TikTok của '{ch_name}': {exc}") from exc
+
+        if not candidates:
+            raise RuntimeError(f"Kênh TikTok '{ch_name}' không tìm thấy thêm video nào khác phù hợp.")
+
+        random.shuffle(candidates)
+        picked = candidates[:need]
+        log(f"🎲 [Tự Gom Cùng Kênh TikTok] Đã chọn ngẫu nhiên {len(picked)}/{need} video từ '{ch_name}' (từ {len(candidates)} ứng viên, giới hạn quét {scan_limit}).")
         return picked
 
 
