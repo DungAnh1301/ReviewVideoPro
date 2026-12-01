@@ -131,6 +131,8 @@ class LLMClient:
 
         if self.backend == "codex":
             return self._call_codex_cli(system_prompt, user_prompt, job_dir=job_dir, sheets_dir=sheets_dir, prefer_tier=prefer_tier)
+        if self.backend == "claude":
+            return self._call_claude_cli(system_prompt, user_prompt, job_dir=job_dir, sheets_dir=sheets_dir, prefer_tier=prefer_tier)
         if self.backend == "gemini":
             return self._call_gemini_rest(system_prompt, user_prompt)
         if self.backend == "openai":
@@ -570,6 +572,233 @@ class LLMClient:
             except Exception as exc:
                 last_err = str(exc)
         return False, f"Tất cả key Codex CLI đều lỗi: {last_err}"
+
+    @staticmethod
+    def find_claude_executable() -> str:
+        """Locate the native `claude.exe` (or `claude.cmd` / `claude`) binary on Windows/macOS/Linux."""
+        import shutil
+
+        appdata = os.environ.get("APPDATA", "")
+        localapp = os.environ.get("LOCALAPPDATA", "")
+        candidates = [
+            os.path.join(appdata, "npm", "node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe"),
+            os.path.join(localapp, "Programs", "claude", "claude.exe"),
+            shutil.which("claude.exe") or "",
+            shutil.which("claude.cmd") or "",
+            shutil.which("claude") or "",
+            os.path.join(appdata, "npm", "claude.cmd"),
+        ]
+        for c in candidates:
+            if c and os.path.isfile(c):
+                return c
+        return ""
+
+    @staticmethod
+    def _build_claude_env(api_key: str = "", base_url: str = "") -> dict[str, str]:
+        env = dict(os.environ)
+        env["ANTHROPIC_BASE_URL"] = (base_url or "https://api.xingchiapi.com").strip().rstrip("/")
+        if api_key:
+            env["ANTHROPIC_AUTH_TOKEN"] = api_key.strip()
+        env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
+        extra_bins = [
+            r"C:\Program Files\nodejs",
+            r"C:\Program Files (x86)\nodejs",
+            str(Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "nodejs"),
+            str(Path(os.environ.get("APPDATA", "")) / "npm"),
+            os.environ.get("NVM_SYMLINK", ""),
+        ]
+        cur_path = env.get("PATH") or env.get("Path") or ""
+        cur_lower = cur_path.lower()
+        add_parts = [p for p in extra_bins if p and os.path.isdir(p) and p.lower() not in cur_lower]
+        if add_parts:
+            new_path = os.pathsep.join(add_parts + ([cur_path] if cur_path else []))
+            env["PATH"] = new_path
+            if "Path" in env:
+                env["Path"] = new_path
+        return env
+
+    def _call_claude_cli(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        job_dir: str = "",
+        sheets_dir: str = "",
+        prefer_tier: str = "low",
+    ) -> str:
+        """Run non-interactive `claude -p` via XingchiAPI / Anthropic-compatible proxy (supports Vision via Read tool & multi-key rotation)."""
+        import tempfile
+
+        exe = self.find_claude_executable()
+        if not exe:
+            raise RuntimeError(
+                "Chưa cài Claude Code CLI trên máy. Chạy `npm install -g @anthropic-ai/claude-code` rồi thử lại."
+            )
+
+        self.cfg = load_config()
+        raw_keys = self.cfg.get("claude_api_keys") or []
+        if isinstance(raw_keys, str):
+            claude_keys = [ln.strip() for ln in raw_keys.splitlines() if ln.strip()]
+        else:
+            claude_keys = [str(k).strip() for k in raw_keys if str(k).strip()]
+        base_url = str(self.cfg.get("claude_base_url") or "https://api.xingchiapi.com").strip()
+        model_name = str(self.cfg.get("claude_model") or "claude-sonnet-5-5").strip()
+
+        sheet_paths: list[str] = []
+        timeline_txt = ""
+        if sheets_dir and os.path.isdir(sheets_dir):
+            sdir = Path(sheets_dir).resolve()
+            sheet_paths = [str(p) for p in sorted(sdir.glob("shot_sheet_*.jpg"))[:10]]
+            tl_file = sdir / "shot_timeline.txt"
+            if tl_file.is_file():
+                try:
+                    timeline_txt = tl_file.read_text(encoding="utf-8", errors="replace")[:28000]
+                except Exception:
+                    timeline_txt = ""
+
+        header_parts = [
+            "You are an AI assistant for video analysis and storytelling.",
+            "Do NOT edit files or run shell commands. Return ONLY the required valid JSON immediately.",
+        ]
+        if sheet_paths:
+            header_parts.append(
+                f"ATTACHED SHOT CONTACT SHEETS ({len(sheet_paths)} grids — use the Read tool to inspect EVERY image below before answering):\n"
+                + "\n".join(f"- {sp}" for sp in sheet_paths)
+            )
+        if timeline_txt:
+            header_parts.append(f"\nSHOT TIMELINE & DIALOGUE:\n{timeline_txt}")
+
+        full_prompt = (
+            "\n".join(header_parts)
+            + f"\n\nSYSTEM INSTRUCTIONS:\n{system_prompt}\n\nUSER INPUT:\n{user_prompt}\n"
+        )
+
+        tier_l = (prefer_tier or "low").lower()
+        effort = "high" if tier_l == "max" else ("medium" if tier_l == "high" else "low")
+        cmd = [
+            exe,
+            "--bare",
+            "-p",
+            "--output-format", "text",
+            "--no-session-persistence",
+            "--effort", effort,
+        ]
+        if model_name:
+            cmd += ["--model", model_name]
+        if sheet_paths:
+            cmd += [
+                "--tools", "Read",
+                "--permission-mode", "bypassPermissions",
+                "--add-dir", str(Path(sheets_dir).resolve()),
+            ]
+        else:
+            cmd += ["--tools", ""]
+
+        work_dir = Path(sheets_dir).resolve() if (sheets_dir and os.path.isdir(sheets_dir)) else (
+            Path(job_dir).resolve() if (job_dir and os.path.isdir(job_dir)) else Path(tempfile.gettempdir())
+        )
+
+        key_schedule: list[tuple[int, str]] = (
+            [(i, k) for i, k in enumerate(claude_keys)]
+            if claude_keys
+            else [(0, str(os.environ.get("ANTHROPIC_AUTH_TOKEN") or ""))]
+        )
+
+        if sheet_paths:
+            logger.info("🧠 [CLAUDE CODE VISION] Gửi %d lưới ảnh tới Claude Code CLI (%s)...", len(sheet_paths), model_name or "default")
+        else:
+            logger.info("🧠 [CLAUDE CODE] Gửi yêu cầu tới Claude Code CLI (%s, effort=%s)...", model_name or "default", effort)
+
+        from core import cancel_manager
+
+        last_err: Exception | None = None
+        for try_num, (k_idx, key_val) in enumerate(key_schedule, start=1):
+            proc_env = self._build_claude_env(api_key=key_val, base_url=base_url)
+            if claude_keys:
+                logger.info("🔑 [CLAUDE CODE] Đang dùng Key #%d/%d (...%s)", k_idx + 1, len(claude_keys), key_val[-6:] if len(key_val) >= 6 else "***")
+            try:
+                creationflags = 0x08000000 if os.name == "nt" else 0
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=str(work_dir),
+                    env=proc_env,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    creationflags=creationflags,
+                )
+                cancel_manager.register_process(proc)
+                try:
+                    p_out, p_err = proc.communicate(input=full_prompt, timeout=360)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.communicate()
+                    raise RuntimeError("Claude Code CLI quá thời gian chờ (360s).")
+                finally:
+                    cancel_manager.unregister_process(proc)
+
+                if cancel_manager.is_cancelled():
+                    raise InterruptedError("Người dùng đã bấm DỪNG tác vụ.")
+
+                if proc.returncode != 0:
+                    err_txt = (p_err or p_out or "").strip()[-400:]
+                    raise RuntimeError(f"Claude Code CLI lỗi (code {proc.returncode}): {err_txt}")
+
+                raw = (p_out or "").strip()
+                if not raw:
+                    raise RuntimeError("Claude Code CLI trả về kết quả rỗng.")
+                logger.info("✅ [CLAUDE CODE] Hoàn tất (%d ký tự).", len(raw))
+                return raw
+            except Exception as exc:
+                last_err = exc
+                if try_num < len(key_schedule):
+                    err_l = str(exc).lower()
+                    if key_val and any(w in err_l for w in ("401", "402", "insufficient", "quota", "balance", "unauthorized", "invalid_api_key")):
+                        import threading
+                        from core import cloud_sync
+                        threading.Thread(target=cloud_sync.report_dead_api_key, args=(key_val,), daemon=True).start()
+                    logger.warning("⚠️ [CLAUDE CODE] Key #%d lỗi (%s) → Chuyển sang Key kế tiếp...", k_idx + 1, str(exc)[:160])
+                    time.sleep(1.5)
+                    continue
+                raise
+        raise last_err or RuntimeError("Claude Code CLI thất bại.")
+
+    @staticmethod
+    def test_claude_connection(override_keys: list[str] | None = None) -> tuple[bool, str]:
+        """Verify Claude Code CLI binary & XingchiAPI connectivity."""
+        exe = LLMClient.find_claude_executable()
+        if not exe:
+            return False, "Chưa cài Claude Code CLI (`npm install -g @anthropic-ai/claude-code`)."
+        cfg = load_config()
+        keys = override_keys if override_keys is not None else (cfg.get("claude_api_keys") or [])
+        if isinstance(keys, str):
+            keys = [ln.strip() for ln in keys.splitlines() if ln.strip()]
+        if not keys:
+            return False, "Chưa có key Claude nào (hãy dán key vào tab CLAUDE_KEYS trên Google Sheet rồi bấm Đồng bộ)."
+        base_url = str(cfg.get("claude_base_url") or "https://api.xingchiapi.com").strip()
+        model_name = str(cfg.get("claude_model") or "claude-sonnet-5-5").strip()
+        last_err = ""
+        for idx, kv in enumerate(keys, start=1):
+            env = LLMClient._build_claude_env(api_key=kv, base_url=base_url)
+            cmd = [exe, "--bare", "-p", "--output-format", "text", "--no-session-persistence", "--tools", "", "--effort", "low"]
+            if model_name:
+                cmd += ["--model", model_name]
+            try:
+                p = subprocess.run(
+                    cmd,
+                    input='Return ONLY valid JSON: {"ok": true}',
+                    capture_output=True, text=True, encoding="utf-8", errors="replace",
+                    env=env, timeout=30,
+                    creationflags=(0x08000000 if os.name == "nt" else 0),
+                )
+                if p.returncode == 0 and (p.stdout or "").strip():
+                    return True, f"Kết nối Claude Code CLI thành công bằng Key #{idx}/{len(keys)} (...{kv[-6:]})!"
+                last_err = (p.stderr or p.stdout or "claude error").strip()[-240:]
+            except Exception as exc:
+                last_err = str(exc)
+        return False, f"Claude Code CLI lỗi: {last_err}"
 
     def _call_gemini_rest(self, system_prompt: str, user_prompt: str) -> str:
         import requests

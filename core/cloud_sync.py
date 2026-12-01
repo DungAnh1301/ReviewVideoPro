@@ -122,6 +122,7 @@ def pull_cloud_state(
         return {"ok": False, "error": str((data or {}).get("error") or "Phản hồi Google Sheet không hợp lệ.")}
 
     api_keys = [str(k).strip() for k in (data.get("api_keys") or []) if str(k).strip()]
+    claude_keys = [str(k).strip() for k in (data.get("claude_keys") or []) if str(k).strip()]
     cookies = [c for c in (data.get("cookies") or []) if isinstance(c, dict) and c.get("cookie_gz_b64")]
 
     changed = False
@@ -129,6 +130,9 @@ def pull_cloud_state(
         cfg["codex_api_keys"] = api_keys
         changed = True
         ensure_codex_config_toml(api_keys[0])
+    if claude_keys:
+        cfg["claude_api_keys"] = claude_keys
+        changed = True
 
     cookie_owner_applied = ""
     local_cookie = DATA_DIR / "youtube_cookies.txt"
@@ -153,14 +157,16 @@ def pull_cloud_state(
         save_config(cfg)
 
     logger.info(
-        "☁️ [CloudSync] Đồng bộ thành công: %d API key sống, %d cookie sống%s.",
+        "☁️ [CloudSync] Đồng bộ thành công: %d key Codex, %d key Claude, %d cookie sống%s.",
         len(api_keys),
+        len(claude_keys),
         len(cookies),
         f" (đã nạp cookie của {cookie_owner_applied})" if cookie_owner_applied else "",
     )
     return {
         "ok": True,
         "api_keys": api_keys,
+        "claude_keys": claude_keys,
         "cookies_count": len(cookies),
         "cookie_owner_applied": cookie_owner_applied,
         "server_time": data.get("server_time", ""),

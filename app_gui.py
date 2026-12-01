@@ -1349,29 +1349,36 @@ class ReviewVideoApp(QMainWindow):
         lay.setContentsMargins(20, 18, 20, 18)
         lay.setSpacing(14)
 
-        # Card 1: AI Brain Selector — Antigravity/Gemini CLI (Hydrogen) OR Codex CLI (ChatGPT/GPT-6)
+        # Card 1: AI Brain Selector — Antigravity/Gemini CLI (Hydrogen) OR Codex CLI (ChatGPT) OR Claude Code CLI
         c1, l1 = _make_card()
-        l1.addWidget(_lbl("Bộ Não AI (Chọn 1 trong 2)", "SectionTitle"))
+        l1.addWidget(_lbl("Bộ Não AI (Chọn 1 trong 3)", "SectionTitle"))
 
         ai_row = QHBoxLayout()
         ai_row.setSpacing(8)
         self.ai_grp = QButtonGroup(self)
         self.ai_grp.setExclusive(True)
-        b_agy = QPushButton("⚡ Antigravity / Gemini CLI (Hydrogen)")
+        b_agy = QPushButton("⚡ Gemini CLI (AGY)")
         b_agy.setObjectName("PillBtn")
         b_agy.setCheckable(True)
         b_codex = QPushButton("🧠 Codex CLI (ChatGPT)")
         b_codex.setObjectName("PillBtn")
         b_codex.setCheckable(True)
+        b_claude = QPushButton("🟣 Claude Code CLI")
+        b_claude.setObjectName("PillBtn")
+        b_claude.setCheckable(True)
         cur_backend = str(self.cfg.get("ai_backend") or "agy").strip().lower()
         if cur_backend == "codex":
             b_codex.setChecked(True)
+        elif cur_backend == "claude":
+            b_claude.setChecked(True)
         else:
             b_agy.setChecked(True)
         self.ai_grp.addButton(b_agy, 0)
         self.ai_grp.addButton(b_codex, 1)
+        self.ai_grp.addButton(b_claude, 2)
         ai_row.addWidget(b_agy, 1)
         ai_row.addWidget(b_codex, 1)
+        ai_row.addWidget(b_claude, 1)
         l1.addLayout(ai_row)
 
         # Panel A: Antigravity CLI
@@ -1432,8 +1439,34 @@ class ReviewVideoApp(QMainWindow):
         cdx_v.addLayout(cdx_row)
         l1.addWidget(self.codex_panel)
 
+        # Panel C: Claude Code CLI (keys auto-synced from Google Sheet tab CLAUDE_KEYS — zero exposed raw keys on UI!)
+        self.claude_panel = QWidget()
+        cl_v = QVBoxLayout(self.claude_panel)
+        cl_v.setContentsMargins(0, 6, 0, 0)
+        cl_v.setSpacing(8)
+        claude_exe = _LLMCheck.find_claude_executable() or "Chưa cài (`npm install -g @anthropic-ai/claude-code`)"
+        saved_cl_cnt = len([k for k in (self.cfg.get("claude_api_keys") or []) if str(k).strip()])
+        self.lbl_claude_status = _lbl(
+            f"CLI: {claude_exe}  •  Cloud Keys (tab CLAUDE_KEYS): {saved_cl_cnt} key sẵn sàng",
+            "SubtleHint",
+        )
+        cl_v.addWidget(self.lbl_claude_status)
+
+        cl_row = QHBoxLayout()
+        self.btn_test_claude = QPushButton("🧪 Kiểm tra Claude Code")
+        self.btn_test_claude.setObjectName("PrimaryBtn")
+        self.btn_test_claude.clicked.connect(self._test_claude_cli)
+        btn_sync_cl = QPushButton("🔄 Đồng bộ Cloud ngay")
+        btn_sync_cl.clicked.connect(lambda: self._run_cloud_sync(mode="pull", silent=False, force_cookie=False))
+        cl_row.addWidget(self.btn_test_claude)
+        cl_row.addWidget(btn_sync_cl)
+        cl_row.addStretch()
+        cl_v.addLayout(cl_row)
+        l1.addWidget(self.claude_panel)
+
         self.ai_grp.idClicked.connect(self._on_ai_backend_toggled)
-        self._on_ai_backend_toggled(1 if cur_backend == "codex" else 0, save_now=False)
+        init_ai_id = 1 if cur_backend == "codex" else (2 if cur_backend == "claude" else 0)
+        self._on_ai_backend_toggled(init_ai_id, save_now=False)
         lay.addWidget(c1)
 
         # Card 2: Shared YouTube Cookie (Firefox Dedicated Profile + Auto Cloud Sync)
@@ -1575,7 +1608,8 @@ class ReviewVideoApp(QMainWindow):
         vol = self.spn_vol.value()
         use_custom_frame = hasattr(self, "chk_pause_frame") and self.chk_pause_frame.isChecked()
         fr = self.frame_transform.get("ratio", "16:9") if use_custom_frame else "Khung Gốc"
-        ai_lbl = "Codex CLI (ChatGPT)" if self._current_ai_backend() == "codex" else "AGY Hydrogen"
+        cur_be = self._current_ai_backend()
+        ai_lbl = "Codex CLI (ChatGPT)" if cur_be == "codex" else ("Claude Code CLI" if cur_be == "claude" else "AGY Hydrogen")
         if hasattr(self, "lbl_frame_summary"):
             if use_custom_frame:
                 self.lbl_frame_summary.setText(f"Khung hình: {format_frame_summary(self.frame_transform)}")
@@ -2081,26 +2115,61 @@ class ReviewVideoApp(QMainWindow):
         os.startfile(str(d))
 
     def _current_ai_backend(self) -> str:
-        if hasattr(self, "ai_grp") and self.ai_grp.checkedId() == 1:
-            return "codex"
-        return str(self.cfg.get("ai_backend") or "agy").strip().lower() if not hasattr(self, "ai_grp") else "agy"
+        if hasattr(self, "ai_grp"):
+            cid = self.ai_grp.checkedId()
+            if cid == 1:
+                return "codex"
+            if cid == 2:
+                return "claude"
+            return "agy"
+        return str(self.cfg.get("ai_backend") or "agy").strip().lower()
 
     def _on_ai_backend_toggled(self, btn_id: int, save_now: bool = True):
         is_codex = (btn_id == 1)
-        self.agy_panel.setVisible(not is_codex)
+        is_claude = (btn_id == 2)
+        self.agy_panel.setVisible(not is_codex and not is_claude)
         self.codex_panel.setVisible(is_codex)
+        if hasattr(self, "claude_panel"):
+            self.claude_panel.setVisible(is_claude)
         if save_now:
-            self.cfg["ai_backend"] = "codex" if is_codex else "agy"
+            self.cfg["ai_backend"] = "codex" if is_codex else ("claude" if is_claude else "agy")
             save_config(self.cfg)
         if is_codex:
             self.lbl_sb_agy.setText("● AI: Codex CLI")
             self.lbl_sb_agy.setStyleSheet("color: #38bdf8; font-size: 11.5px; padding: 2px 6px;")
             self.lbl_sb_quota.setText("🧠 ChatGPT / Codex")
             self.lbl_sb_quota.setStyleSheet("color: #93c5fd; font-size: 11px; font-weight: 600; padding: 1px 6px 8px 6px;")
+        elif is_claude:
+            self.lbl_sb_agy.setText("● AI: Claude Code")
+            self.lbl_sb_agy.setStyleSheet("color: #c084fc; font-size: 11.5px; padding: 2px 6px;")
+            self.lbl_sb_quota.setText("🟣 Claude Code CLI")
+            self.lbl_sb_quota.setStyleSheet("color: #d8b4fe; font-size: 11px; font-weight: 600; padding: 1px 6px 8px 6px;")
         else:
             self.lbl_sb_agy.setText("● AI: AGY Hydrogen")
             self.lbl_sb_agy.setStyleSheet("color: #34d399; font-size: 11.5px; padding: 2px 6px;")
         self._refresh_active_cfg_summary()
+
+    def _test_claude_cli(self):
+        from review_engine.llm_client import LLMClient
+
+        self.cfg = load_config()
+        keys = list(self.cfg.get("claude_api_keys") or [])
+        self.btn_test_claude.setEnabled(False)
+        self.btn_test_claude.setText("⏳ Đang test...")
+        QApplication.processEvents()
+        ok, msg = LLMClient.test_claude_connection(override_keys=keys)
+        self.btn_test_claude.setEnabled(True)
+        self.btn_test_claude.setText("🧪 Kiểm tra Claude Code")
+        if ok:
+            self.cfg["ai_backend"] = "claude"
+            save_config(self.cfg)
+            self.lbl_claude_status.setText(f"🟢 {msg}")
+            self.lbl_claude_status.setStyleSheet("color: #34d399; font-size: 12px; font-weight: 600;")
+            QMessageBox.information(self, "Claude Code OK", f"✅ {msg}")
+        else:
+            self.lbl_claude_status.setText(f"🔴 {msg}")
+            self.lbl_claude_status.setStyleSheet("color: #f87171; font-size: 12px; font-weight: 600;")
+            QMessageBox.warning(self, "Lỗi Claude Code", msg)
 
     def _open_codex_config(self):
         cfg_file = Path.home() / ".codex" / "config.toml"
@@ -2168,14 +2237,18 @@ class ReviewVideoApp(QMainWindow):
         if res.get("ok"):
             if mode == "pull":
                 keys = res.get("api_keys") or []
+                cl_keys = res.get("claude_keys") or []
                 ck_cnt = int(res.get("cookies_count") or 0)
                 owner_applied = str(res.get("cookie_owner_applied") or "")
-                txt = f"🟢 Cloud OK: {len(keys)} API Key sống, {ck_cnt} Cookie sống" + (
+                txt = f"🟢 Cloud OK: {len(keys)} key Codex, {len(cl_keys)} key Claude, {ck_cnt} Cookie sống" + (
                     f" (đã nạp cookie của {owner_applied})" if owner_applied else ""
                 )
                 if hasattr(self, "lbl_codex_status"):
-                    self.lbl_codex_status.setText(f"🟢 Cloud Keys: {len(keys)} key sẵn sàng (tự xoay vòng khi hết token)")
+                    self.lbl_codex_status.setText(f"🟢 Cloud Keys: {len(keys)} key Codex sẵn sàng (tự xoay vòng khi hết token)")
                     self.lbl_codex_status.setStyleSheet("color: #34d399; font-size: 12px; font-weight: 600;")
+                if hasattr(self, "lbl_claude_status"):
+                    self.lbl_claude_status.setText(f"🟢 Cloud Keys (tab CLAUDE_KEYS): {len(cl_keys)} key Claude sẵn sàng")
+                    self.lbl_claude_status.setStyleSheet("color: #34d399; font-size: 12px; font-weight: 600;")
                 self._refresh_cookie_status_label()
             else:
                 txt = f"🟢 {res.get('message') or 'Đồng bộ thành công!'}"

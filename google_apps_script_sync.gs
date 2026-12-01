@@ -14,6 +14,7 @@
 const SYNC_SECRET = "ReviewVideoPro2026"; // Đổi thành mật khẩu chung của nhóm bạn
 
 const SHEET_KEYS = "API_KEYS";
+const SHEET_CLAUDE_KEYS = "CLAUDE_KEYS";
 const SHEET_COOKIES = "COOKIES";
 
 function setupSheets() {
@@ -30,6 +31,17 @@ function setupSheets() {
     shKeys.setColumnWidths(4, 1, 170);
   }
 
+  let shClaude = ss.getSheetByName(SHEET_CLAUDE_KEYS);
+  if (!shClaude) {
+    shClaude = ss.insertSheet(SHEET_CLAUDE_KEYS);
+    shClaude.appendRow(["api_key", "status", "note", "updated_at"]);
+    shClaude.getRange("A1:D1").setFontWeight("bold").setBackground("#5b21b6").setFontColor("#ffffff");
+    shClaude.setColumnWidths(1, 1, 460);
+    shClaude.setColumnWidths(2, 1, 90);
+    shClaude.setColumnWidths(3, 1, 200);
+    shClaude.setColumnWidths(4, 1, 170);
+  }
+
   let shCookies = ss.getSheetByName(SHEET_COOKIES);
   if (!shCookies) {
     shCookies = ss.insertSheet(SHEET_COOKIES);
@@ -41,7 +53,7 @@ function setupSheets() {
     shCookies.setColumnWidths(4, 1, 360);
   }
 
-  return { ss, shKeys, shCookies };
+  return { ss, shKeys, shClaude, shCookies };
 }
 
 function _jsonOut(obj) {
@@ -65,16 +77,34 @@ function doGet(e) {
       return _jsonOut({ ok: false, error: "Sai mã bí mật (SYNC_SECRET)." });
     }
 
-    const { shKeys, shCookies } = setupSheets();
+    const { shKeys, shClaude, shCookies } = setupSheets();
 
-    // 1. Pull active API keys
+    // 1. Pull active Codex API keys (if note explicitly says 'claude', route to claudeKeys!)
     const keyRows = shKeys.getDataRange().getValues();
     const apiKeys = [];
+    const claudeKeys = [];
     for (let i = 1; i < keyRows.length; i++) {
       const k = String(keyRows[i][0] || "").trim();
       const st = String(keyRows[i][1] || "active").trim().toLowerCase();
+      const note = String(keyRows[i][2] || "").trim().toLowerCase();
       if (k && st !== "off" && st !== "dead" && st !== "disabled") {
-        apiKeys.push(k);
+        if (note.indexOf("claude") !== -1) {
+          claudeKeys.push(k);
+        } else {
+          apiKeys.push(k);
+        }
+      }
+    }
+
+    // 1B. Pull active Claude Code API keys from dedicated CLAUDE_KEYS tab
+    const clRows = shClaude.getDataRange().getValues();
+    for (let i = 1; i < clRows.length; i++) {
+      const k = String(clRows[i][0] || "").trim();
+      const st = String(clRows[i][1] || "active").trim().toLowerCase();
+      if (k && st !== "off" && st !== "dead" && st !== "disabled") {
+        if (claudeKeys.indexOf(k) === -1) {
+          claudeKeys.push(k);
+        }
       }
     }
 
@@ -95,6 +125,7 @@ function doGet(e) {
     return _jsonOut({
       ok: true,
       api_keys: apiKeys,
+      claude_keys: claudeKeys,
       cookies: cookies,
       server_time: _nowStr(),
     });
@@ -111,7 +142,7 @@ function doPost(e) {
     }
 
     const action = String(body.action || "").trim().toLowerCase();
-    const { shKeys, shCookies } = setupSheets();
+    const { shKeys, shClaude, shCookies } = setupSheets();
     const now = _nowStr();
 
     if (action === "upload_cookie") {
@@ -150,12 +181,14 @@ function doPost(e) {
 
     if (action === "mark_key_dead") {
       const key = String(body.api_key || "").trim();
-      const rows = shKeys.getDataRange().getValues();
-      for (let i = 1; i < rows.length; i++) {
-        if (String(rows[i][0] || "").trim() === key) {
-          shKeys.getRange(i + 1, 2).setValue("dead");
-          shKeys.getRange(i + 1, 4).setValue(now);
-          return _jsonOut({ ok: true, message: "Đã đánh dấu API key là dead." });
+      for (const sheetObj of [shKeys, shClaude]) {
+        const rows = sheetObj.getDataRange().getValues();
+        for (let i = 1; i < rows.length; i++) {
+          if (String(rows[i][0] || "").trim() === key) {
+            sheetObj.getRange(i + 1, 2).setValue("dead");
+            sheetObj.getRange(i + 1, 4).setValue(now);
+            return _jsonOut({ ok: true, message: "Đã đánh dấu API key là dead (" + sheetObj.getName() + ")." });
+          }
         }
       }
       return _jsonOut({ ok: true, message: "Không tìm thấy key." });
