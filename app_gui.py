@@ -717,7 +717,8 @@ class PipelineWorker(QThread):
                 else:
                     os.environ.pop("YTDLP_COOKIES_FROM_BROWSER", None)
 
-                ai_backend = str(snap.get("ai_backend") or load_config().get("ai_backend") or "agy").strip().lower()
+                live_cfg = load_config()
+                ai_backend = str(live_cfg.get("ai_backend") or snap.get("ai_backend") or "agy").strip().lower()
                 pipe = ReviewPipeline(ai_backend=ai_backend)
                 pause_for_frame = bool(snap.get("pause_for_frame_edit", False))
 
@@ -770,7 +771,7 @@ class PipelineWorker(QThread):
                     final_volume_pct=float(snap.get("final_volume_pct", 100.0)),
                     frame_transform=snap.get("frame_transform") if pause_for_frame else None,
                     random_mirror=bool(snap.get("random_mirror", False)),
-                    max_quality_ai=bool(snap.get("max_quality_ai", False)),
+                    max_quality_ai=bool(live_cfg.get("max_quality_ai", snap.get("max_quality_ai", False))),
                     on_media_ready=_on_media_ready,
                 )
                 if len(sources_list) >= 2:
