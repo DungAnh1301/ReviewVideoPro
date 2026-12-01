@@ -1276,7 +1276,12 @@ class BeatLockedEditor:
         )
         raw_master = job_path / "master_raw.mp4"
         _run_ffmpeg(
-            ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(master_list), "-c", "copy", str(raw_master)],
+            [
+                "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(master_list),
+                "-c:v", "copy",
+                "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k",
+                str(raw_master),
+            ],
             label="concat_master",
         )
 
@@ -1325,7 +1330,7 @@ class BeatLockedEditor:
 
         vf_pre: list[str] = []
         if has_speed:
-            vf_pre.append(f"setpts=PTS/{eff_speed:.4f}")
+            vf_pre.append(f"setpts=PTS/{eff_speed:.4f},fps={self.fps}")
         vf_pre.extend(self._build_color_and_mask_filters())
 
         ass_filter = f"ass='{_ffmpeg_escape_path(ass_path)}'" if (sub_cfg.get("burn_in", True) and ass_path.is_file()) else ""
@@ -1346,9 +1351,12 @@ class BeatLockedEditor:
                 logger.warning("Không tạo được BGM bed (%s), xuất audio gốc sạch.", exc)
 
         # Anti-clipping soft-knee limiter (CapCut-style max volume without distortion!)
-        post_af_parts: list[str] = []
+        # CRITICAL: loudnorm outputs 192 kHz internally; resample back to 48 kHz BEFORE atempo
+        # so FFmpeg atempo never drifts or desyncs A/V!
+        post_af_parts: list[str] = ["aresample=48000"]
         if has_speed:
             post_af_parts.append(f"atempo={eff_speed:.4f}")
+            post_af_parts.append("asetpts=PTS-STARTPTS")
         if has_vol:
             post_af_parts.append(f"volume={eff_vol_pct / 100.0:.3f}")
         post_af_parts.append("alimiter=limit=0.95:level=disabled:attack=3:release=50")
