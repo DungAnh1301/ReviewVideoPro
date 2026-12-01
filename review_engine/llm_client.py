@@ -234,6 +234,65 @@ class LLMClient:
                 return os.path.abspath(c)
         return ""
 
+    @staticmethod
+    def _prepare_clean_codex_home(api_key: str | None = None, reasoning_effort: str = "low") -> tuple[Path, dict[str, str]]:
+        """Create a lightweight isolated CODEX_HOME with NO desktop MCP/plugins (prevents node_repl pipe deadlocks & saves ~14k tokens/call!)."""
+        import shutil
+        import tempfile
+        import uuid
+
+        iso_dir = Path(tempfile.mkdtemp(prefix=f"rvp_cdx_{uuid.uuid4().hex[:6]}_"))
+        real_home = Path.home() / ".codex"
+        for fname in ("models_cache.json", "auth.json"):
+            src = real_home / fname
+            if src.is_file():
+                try:
+                    shutil.copy2(src, iso_dir / fname)
+                except OSError:
+                    pass
+
+        # Resolve key from override or from user's ~/.codex/config.toml
+        eff_key = (api_key or "").strip()
+        base_url = "https://api.xingchiapi.com/v1"
+        model_name = "gpt-6.1-sol"
+        real_cfg = real_home / "config.toml"
+        if real_cfg.is_file():
+            try:
+                txt = real_cfg.read_text(encoding="utf-8", errors="replace")
+                if not eff_key:
+                    mk = re.search(r'experimental_bearer_token\s*=\s*"([^"]+)"', txt)
+                    if mk:
+                        eff_key = mk.group(1).strip()
+                mb = re.search(r'base_url\s*=\s*"([^"]+)"', txt)
+                if mb:
+                    base_url = mb.group(1).strip()
+                mm = re.search(r'^\s*model\s*=\s*"([^"]+)"', txt, flags=re.MULTILINE)
+                if mm:
+                    model_name = mm.group(1).strip()
+            except Exception:
+                pass
+
+        if eff_key:
+            safe_k = eff_key.replace("\\", "\\\\").replace('"', '\\"')
+            cfg_body = (
+                'model_provider = "OpenAI"\n'
+                f'model = "{model_name}"\n'
+                f'model_reasoning_effort = "{reasoning_effort}"\n\n'
+                "[model_providers.OpenAI]\n"
+                'name = "OpenAI"\n'
+                f'base_url = "{base_url}"\n'
+                'wire_api = "responses"\n'
+                "requires_openai_auth = false\n"
+                f'experimental_bearer_token = "{safe_k}"\n'
+            )
+            (iso_dir / "config.toml").write_text(cfg_body, encoding="utf-8")
+        elif real_cfg.is_file():
+            shutil.copy2(real_cfg, iso_dir / "config.toml")
+
+        env = dict(os.environ)
+        env["CODEX_HOME"] = str(iso_dir)
+        return iso_dir, env
+
     def _call_codex_cli(
         self,
         system_prompt: str,
@@ -352,11 +411,14 @@ class LLMClient:
         last_err: Exception | None = None
         total_tries = len(key_schedule)
         for try_num, (k_idx, key_val) in enumerate(key_schedule, start=1):
+            import shutil as _shutil
+
             cmd = list(base_cmd)
-            if key_val:
-                safe_k = key_val.replace("\\", "\\\\").replace('"', '\\"')
-                cmd += ["-c", f'model_providers.OpenAI.experimental_bearer_token="{safe_k}"']
             cmd.append("-")  # read full prompt from stdin (avoids Windows CLI length limits)
+            iso_home, proc_env = self._prepare_clean_codex_home(
+                api_key=key_val,
+                reasoning_effort=reasoning_effort,
+            )
 
             try:
                 cancel_manager.check_cancelled()
@@ -370,6 +432,7 @@ class LLMClient:
                 proc = subprocess.Popen(
                     cmd,
                     cwd=str(work_dir),
+                    env=proc_env,
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
@@ -390,6 +453,7 @@ class LLMClient:
                     raise RuntimeError("Codex CLI quá thời gian chờ (timeout 480s / 8 phút).")
                 finally:
                     cancel_manager.unregister_proc(proc)
+                    _shutil.rmtree(iso_home, ignore_errors=True)
                 cancel_manager.check_cancelled()
 
                 if proc.returncode != 0:
