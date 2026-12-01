@@ -291,6 +291,22 @@ class LLMClient:
 
         env = dict(os.environ)
         env["CODEX_HOME"] = str(iso_dir)
+        # Ensure Node.js & npm directories are always on PATH (fixes "'node' is not recognized" when launched from Desktop shortcut / Explorer)
+        extra_bins = [
+            r"C:\Program Files\nodejs",
+            r"C:\Program Files (x86)\nodejs",
+            str(Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "nodejs"),
+            str(Path(os.environ.get("APPDATA", "")) / "npm"),
+            os.environ.get("NVM_SYMLINK", ""),
+        ]
+        cur_path = env.get("PATH") or env.get("Path") or ""
+        cur_lower = cur_path.lower()
+        add_parts = [p for p in extra_bins if p and os.path.isdir(p) and p.lower() not in cur_lower]
+        if add_parts:
+            new_path = os.pathsep.join(add_parts + ([cur_path] if cur_path else []))
+            env["PATH"] = new_path
+            if "Path" in env:
+                env["Path"] = new_path
         return iso_dir, env
 
     def _call_codex_cli(

@@ -784,21 +784,34 @@ class ReviewPipeline:
 
         logger.info("🎬 [GỘP %d VIDEO] Bước 1: Tải video & kiểm tra đồng nhất khung hình...", len(clean_sources))
         prepared_items: list[dict[str, Any]] = []
+        failed_sources: list[tuple[str, str]] = []
         for idx, src in enumerate(clean_sources, start=1):
             logger.info("📥 [Tải %d/%d] %s", idx, len(clean_sources), src[:64])
-            s_dir = self.make_job_dir(src, form["name"])
-            media = self.prepare_source(src, s_dir)
-            w, h = BeatLockedEditor._probe_video_dimensions(media["source_video"])
-            orient = "vertical" if (h > w and w > 0) else "horizontal"
-            prepared_items.append({
-                "orig_idx": idx,
-                "src": src,
-                "s_dir": s_dir,
-                "media": media,
-                "width": w,
-                "height": h,
-                "orientation": orient,
-            })
+            try:
+                s_dir = self.make_job_dir(src, form["name"])
+                media = self.prepare_source(src, s_dir)
+                w, h = BeatLockedEditor._probe_video_dimensions(media["source_video"])
+                orient = "vertical" if (h > w and w > 0) else "horizontal"
+                prepared_items.append({
+                    "orig_idx": idx,
+                    "src": src,
+                    "s_dir": s_dir,
+                    "media": media,
+                    "width": w,
+                    "height": h,
+                    "orientation": orient,
+                })
+            except Exception as dl_exc:
+                # Don't abort an entire 8-11 video compilation just because 1 random video lacks 720p/1080p or is blocked!
+                if idx == 1:
+                    raise
+                logger.warning("⚠️ [Bỏ qua link lỗi %d/%d] %s — Lý do: %s", idx, len(clean_sources), src[:64], dl_exc)
+                failed_sources.append((src, str(dl_exc)))
+
+        if not prepared_items:
+            raise RuntimeError(f"Không tải được video nào hợp lệ trong {len(clean_sources)} link đã chọn.")
+        if failed_sources:
+            logger.info("ℹ️ Tiếp tục tổng hợp %d/%d video hợp lệ (đã tự bỏ qua %d link lỗi).", len(prepared_items), len(clean_sources), len(failed_sources))
 
         # Auto-filter mismatched frame orientations (keep majority; tie-break by Link #1)
         kept_items = self._filter_multi_source_media(prepared_items, min_total_sec=60.0)
