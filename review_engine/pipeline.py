@@ -892,9 +892,8 @@ class ReviewPipeline:
                 "source_title": media["title"],
             })
 
-        # Step 2B: Batch Pass 1 Vision (4 sheets/batch for Codex CLI to stay fast & never timeout; 6 for AGY)
-        is_codex = str(getattr(self.llm, "backend", "") or "").lower() == "codex"
-        max_b = 4 if is_codex else 6
+        # Step 2B: Batch Pass 1 Vision (pack up to 8 sheets/videos per single sequential API call — ~2 min for 8 Shorts, no proxy throttling)
+        max_b = 8
         comps_list = comp_engine.analyze_batch(
             items=batch_inputs,
             batch_work_dir=combo_dir / "pass1_batches",

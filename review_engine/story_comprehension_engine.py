@@ -597,17 +597,8 @@ TRẢ VỀ JSON ĐÚNG SCHEMA (bắt buộc có đủ các khóa {keys_list}):
                         force=force,
                     )
 
-        # Run multiple Pass 1 batches IN PARALLEL (up to 3 concurrent workers) — cuts Pass 1 time by 2.5x–3x!
-        if len(batches) > 1:
-            from concurrent.futures import ThreadPoolExecutor
-
-            max_w = min(3, len(batches))
-            logger.info("⚡ [Song Song] Chạy đồng thời %d/%d lô Pass 1 cùng lúc để tăng tốc tối đa!", max_w, len(batches))
-            with ThreadPoolExecutor(max_workers=max_w) as pool:
-                futs = [pool.submit(_process_one_batch, b_num, b_idx) for b_num, b_idx in enumerate(batches, start=1)]
-                for fut in futs:
-                    fut.result()
-        elif batches:
-            _process_one_batch(1, batches[0])
+        # Run Pass 1 batches sequentially (single thread) so API proxies never throttle/queue concurrent Vision calls
+        for b_num, b_idx in enumerate(batches, start=1):
+            _process_one_batch(b_num, b_idx)
 
         return [r for r in results if r is not None]
