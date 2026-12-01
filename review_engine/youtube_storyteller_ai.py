@@ -149,29 +149,35 @@ class AdaptiveStorytellerAI:
         )
         atomic_write_json(plan_file, editorial_plan)
 
-        # --- PASS 3A: MICRO-BEAT WRITER + DIRECT SHOT PICKER ---
+        # --- PASS 3A: MICRO-BEAT WRITER + DIRECT SHOT PICKER (with automatic retry if beats is empty!) ---
         p3a_tier = "high" if max_quality_ai else "low"
         logger.info("✍️ [Pass 3A - %s | Bản #%d] Đang viết Micro-Beats & chọn shot_ids mới (~%d từ)...", p3a_tier.upper(), run_index, target_words)
-        draft_script = self._pass3a_write_beats(
-            job_dir=str(job_path),
-            comprehension=comprehension,
-            editorial_plan=editorial_plan,
-            narrative_mode=narrative_mode,
-            target_duration_sec=eff_target,
-            target_words=target_words,
-            language=language,
-            allow_original_inserts=eff_allow_inserts,
-            max_original_inserts=max_original_inserts,
-            original_audio_mode=o_mode,
-            pacing_preset=pacing_preset,
-            variant_history=history,
-            run_index=run_index,
-            max_quality_ai=max_quality_ai,
-        )
+        draft_script: dict[str, Any] = {}
+        for p3_try in range(1, 3):
+            draft_script = self._pass3a_write_beats(
+                job_dir=str(job_path),
+                comprehension=comprehension,
+                editorial_plan=editorial_plan,
+                narrative_mode=narrative_mode,
+                target_duration_sec=eff_target,
+                target_words=target_words,
+                language=language,
+                allow_original_inserts=eff_allow_inserts,
+                max_original_inserts=max_original_inserts,
+                original_audio_mode=o_mode,
+                pacing_preset=pacing_preset,
+                variant_history=history,
+                run_index=run_index,
+                max_quality_ai=(max_quality_ai if p3_try == 1 else False),
+            )
+            if isinstance(draft_script, dict) and isinstance(draft_script.get("beats"), list) and len(draft_script["beats"]) >= 3:
+                break
+            logger.warning("⚠️ [Pass 3A] Lần %d trả về %d Beat (quá ít/rỗng) → Tự động gọi lại Pass 3A...", p3_try, len((draft_script or {}).get("beats") or []))
 
-        # --- PASS 3B: SELF-CRITIC (always ON in Max Quality AI mode; auto-skipped on standard Codex/fast_brain) ---
+        # --- PASS 3B: SELF-CRITIC (always ON in Max Quality AI mode when Pass 3A produced valid beats) ---
         is_codex_backend = str(getattr(self.llm, "backend", "") or "").lower() in ("codex", "openai")
-        if (fast_brain or is_codex_backend) and not max_quality_ai:
+        has_valid_draft = isinstance(draft_script, dict) and isinstance(draft_script.get("beats"), list) and len(draft_script["beats"]) >= 3
+        if ((fast_brain or is_codex_backend) and not max_quality_ai) or (not has_valid_draft):
             if is_codex_backend and not fast_brain:
                 logger.info("⚡ [Tối ưu tốc độ] Bỏ qua Pass 3B thừa trên Codex CLI (tiết kiệm 3–6 phút & ~35% token) → Chuyển thẳng sang tạo giọng & dựng hình!")
             final_script = draft_script
@@ -521,16 +527,31 @@ TRẢ VỀ JSON:
                 "- ✂️ CHỐNG LẶP CẢNH & LỜI DÀI: Mỗi Beat chỉ dài **10–18 từ (~3.5–5.5 giây)**, chọn **2–3 shot liên tiếp xuôi thời gian** và KHÔNG BAO GIỜ dùng lại `shot_id` đã chọn ở Beat khác!"
             )
 
-        avg_wpb = 15.0 if narrative_mode == "multi_compilation" else 18.0
-        min_beats = max(6, int(round(min_w / avg_wpb)))
-        max_beats = max(min_beats + 4, int(round(max_w / avg_wpb)))
-        beat_budget_line = f"BẮT BUỘC viết ĐỦ **{min_w}–{max_w} từ** (tương đương **{min_beats}–{max_beats} Beat**, CẤM viết hụt dưới {min_w} từ hay ít hơn {min_beats} Beat!)"
+        # Keep beat count realistic (<= 45 beats max and <= available shots // 2) so long 50% compilations NEVER choke Pass 3A JSON!
+        total_avail_shots = sum(len(g.get("shot_ids") or []) for g in groups)
+        max_sane_beats = min(45, max(12, total_avail_shots // 2 if total_avail_shots >= 24 else 24))
+        ideal_beats = max(8, min(max_sane_beats, int(round(target_words / 22.0))))
+        min_beats = max(6, int(round(ideal_beats * 0.85)))
+        max_beats = max(min_beats + 4, min(48, int(round(ideal_beats * 1.15))))
+        wpb_lo = max(12, int(round(min_w / max(1, max_beats))))
+        wpb_hi = max(wpb_lo + 6, min(34, int(round(max_w / max(1, min_beats)))))
+
+        beat_budget_line = f"BẮT BUỘC trả về mảng `beats` đầy đủ gồm **{min_beats}–{max_beats} Beat** (mỗi Beat **{wpb_lo}–{wpb_hi} từ**, tổng ~**{min_w}–{max_w} từ**, CẤM trả về `beats` rỗng!)."
         if multi_src and int(multi_src.get("count") or 0) >= 2:
-            per_v = max(2, int(round(((min_beats + max_beats) / 2.0) / int(multi_src["count"]))))
-            beat_budget_line += f" — trung bình khoảng **{per_v} Beat cho mỗi video** (dồn nhiều Beat nhất cho khối `is_climax` hay nhất của từng video!)."
+            per_v = max(2, int(round(ideal_beats / int(multi_src["count"]))))
+            beat_budget_line += f" — trung bình khoảng **{per_v} Beat cho mỗi video** (dồn nhiều thời lượng nhất cho khối `is_climax` hay nhất của từng video!)."
+
+        # Compact Pass 2 strategy so Pass 3A prompt stays fast & clean (skip bloated candidate_angles/rationale!)
+        compact_plan = {
+            "chosen_angle": editorial_plan.get("chosen_angle") or editorial_plan.get("angle") or "",
+            "voice_persona": editorial_plan.get("voice_persona") or "",
+            "banned_cliches": (editorial_plan.get("banned_cliches") or [])[:8],
+            "hook_shot_ids": (editorial_plan.get("hook_shot_ids") or [])[:4],
+            "sections": editorial_plan.get("sections") or [],
+        }
 
         usr_p = f"""
-CHIẾN LƯỢC PASS 2 (PHIÊN BẢN #{run_index}): {json.dumps(editorial_plan, ensure_ascii=False)}
+CHIẾN LƯỢC PASS 2 (PHIÊN BẢN #{run_index}): {json.dumps(compact_plan, ensure_ascii=False)}
 CHARACTER BIBLE: {json.dumps(profile.get("character_bible", []), ensure_ascii=False)}
 KHO NHÓM CẢNH HỢP LỆ (CHỈ chọn shot_ids nằm trong danh sách này):
 {json.dumps(groups, ensure_ascii=False)}
@@ -541,7 +562,7 @@ QUY TẮC:
 - {order_rule}
 - {insert_rule}{avoid_block}
 
-TRẢ VỀ JSON:
+TRẢ VỀ ĐÚNG JSON SAU (BẮT BUỘC có mảng `beats` ít nhất {min_beats} phần tử):
 {{
   "title": "Tiêu đề video cuối cùng (KHÁC các phiên bản trước)",
   "angle_summary": "Tóm tắt 1 câu góc nhìn",
@@ -549,7 +570,7 @@ TRẢ VỀ JSON:
     {{
       "beat_id": 1,
       "section": "Tên phần",
-      "narration": "1-2 câu văn nói siêu gọn, sắc, cuốn (12-20 từ, ~4-6 giây), không chứa [SFX] hay markdown.",
+      "narration": "1-2 câu văn nói sắc, cuốn ({wpb_lo}-{wpb_hi} từ), không chứa [SFX] hay markdown.",
       "shot_ids": ["S004", "S005"],
       "visual_focus": "Hình ảnh chính đang được kể trong Beat này",
       "mood": "suspense | funny | emotional | action | informative | dramatic | calm",
