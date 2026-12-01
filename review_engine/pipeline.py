@@ -480,6 +480,7 @@ class ReviewPipeline:
         final_speed: float = 1.0,
         final_volume_pct: float = 100.0,
         frame_transform: dict[str, Any] | None = None,
+        random_mirror: bool = False,
         on_media_ready: Any = None,
         fast_brain: bool = False,
         force: bool = False,
@@ -582,7 +583,7 @@ class ReviewPipeline:
         out_name = f"{title_slug}_v{run_index}.mp4"
         output_mp4 = video_out_dir / out_name
 
-        editor = BeatLockedEditor(form=form, variant_index=run_index)
+        editor = BeatLockedEditor(form=form, variant_index=run_index, random_mirror=random_mirror)
         render_info = editor.render(
             source_video=media["source_video"],
             proxy_video=media["proxy_video"],
@@ -735,6 +736,7 @@ class ReviewPipeline:
         final_speed: float = 1.0,
         final_volume_pct: float = 100.0,
         frame_transform: dict[str, Any] | None = None,
+        random_mirror: bool = False,
         on_media_ready: Any = None,
         fast_brain: bool = False,
         force: bool = False,
@@ -826,6 +828,7 @@ class ReviewPipeline:
                 final_speed=final_speed,
                 final_volume_pct=final_volume_pct,
                 frame_transform=eff_frame_transform,
+                random_mirror=random_mirror,
                 on_media_ready=on_media_ready,
                 fast_brain=fast_brain,
                 force=force,
@@ -1077,7 +1080,7 @@ class ReviewPipeline:
         for h in history[-2:]:
             prev_shots.extend(h.get("shot_ids") or [])
 
-        editor = BeatLockedEditor(form=form, variant_index=run_index)
+        editor = BeatLockedEditor(form=form, variant_index=run_index, random_mirror=random_mirror)
         render_info = editor.render(
             source_video=first_media["source_video"],
             proxy_video=first_media["proxy_video"],

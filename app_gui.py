@@ -769,6 +769,7 @@ class PipelineWorker(QThread):
                     final_speed=float(snap.get("final_speed", 1.0)),
                     final_volume_pct=float(snap.get("final_volume_pct", 100.0)),
                     frame_transform=snap.get("frame_transform") if pause_for_frame else None,
+                    random_mirror=bool(snap.get("random_mirror", False)),
                     on_media_ready=_on_media_ready,
                 )
                 if len(sources_list) >= 2:
@@ -1310,6 +1311,11 @@ class ReviewVideoApp(QMainWindow):
         fr_row.addWidget(self.lbl_frame_summary, 1)
         fr_row.addWidget(btn_edit_frame)
         l4.addLayout(fr_row)
+
+        self.chk_random_mirror = QCheckBox("Random lật gương (~50% theo từng câu — lách bản quyền, tắt nếu video gốc có nhiều chữ)")
+        self.chk_random_mirror.setChecked(bool(self.cfg.get("default_random_mirror", False)))
+        self.chk_random_mirror.toggled.connect(self._refresh_active_cfg_summary)
+        l4.addWidget(self.chk_random_mirror)
         lay.addWidget(c4)
 
         # Save Video Config as Default
@@ -1571,8 +1577,9 @@ class ReviewVideoApp(QMainWindow):
                 self.lbl_frame_summary.setText("Khung hình: Giữ nguyên khung gốc của video (tích ô bên trái để chỉnh)")
         extra_n = self.spn_auto_extra.value() if hasattr(self, "spn_auto_extra") else 0
         extra_txt = f"  •  +{extra_n} cùng kênh" if extra_n > 0 else ""
+        mir_txt = "  •  Lật gương" if (hasattr(self, "chk_random_mirror") and self.chk_random_mirror.isChecked()) else ""
         self.lbl_active_cfg.setText(
-            f"Cấu hình:  {ai_lbl}  •  {loc}  •  {pct}%{extra_txt}  •  {fr}  •  {v_txt}  •  Hook: {h_txt}  •  {spd:.2f}x / {vol}%  •  {o_txt}"
+            f"Cấu hình:  {ai_lbl}  •  {loc}  •  {pct}%{extra_txt}  •  {fr}{mir_txt}  •  {v_txt}  •  Hook: {h_txt}  •  {spd:.2f}x / {vol}%  •  {o_txt}"
         )
 
     def _save_video_config(self, silent: bool = False):
@@ -1588,6 +1595,7 @@ class ReviewVideoApp(QMainWindow):
         self.cfg["default_final_volume_pct"] = int(self.spn_vol.value())
         self.cfg["default_frame_transform"] = self.frame_transform
         self.cfg["default_pause_for_frame_edit"] = self.chk_pause_frame.isChecked()
+        self.cfg["default_random_mirror"] = self.chk_random_mirror.isChecked() if hasattr(self, "chk_random_mirror") else False
         save_config(self.cfg)
         self._refresh_active_cfg_summary()
         if not silent:
@@ -1665,6 +1673,7 @@ class ReviewVideoApp(QMainWindow):
             "final_volume_pct": int(self.spn_vol.value()),
             "frame_transform": dict(self.frame_transform),
             "pause_for_frame_edit": self.chk_pause_frame.isChecked(),
+            "random_mirror": self.chk_random_mirror.isChecked() if hasattr(self, "chk_random_mirror") else False,
             "output_mode": "capcut_draft" if self.out_grp.checkedId() == 1 else "render_form",
             "capcut_drafts_dir": self.edt_cc_dir.text().strip(),
             "cookie_mode": self._current_cookie_mode(),

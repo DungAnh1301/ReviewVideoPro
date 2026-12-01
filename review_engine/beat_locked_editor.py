@@ -303,7 +303,7 @@ def _find_voice_pause_splits(audio_path: str, total_dur: float, n_splits: int) -
 class BeatLockedEditor:
     """Plans shot-level timelines locked 1:1 to Atomic Shots & Beat voice pauses, renders with GPU."""
 
-    def __init__(self, form: dict[str, Any], variant_index: int = 1):
+    def __init__(self, form: dict[str, Any], variant_index: int = 1, random_mirror: bool = False):
         self.form = form
         canvas = form.get("canvas") or {}
         self.width = int(canvas.get("width", 1920))
@@ -311,6 +311,7 @@ class BeatLockedEditor:
         self.fps = int(canvas.get("fps", 30))
         self.hw = hardware_manager.get_hardware_profile()
         self.variant_index = max(1, int(variant_index or 1))
+        self.random_mirror = bool(random_mirror)
         self.rng = random.Random(42 + self.variant_index * 9973)
 
     def plan_timeline_from_catalog(
@@ -352,7 +353,7 @@ class BeatLockedEditor:
         ed_cfg = self.form.get("editing") or {}
         z_min = float(ed_cfg.get("zoom_min", 1.0))
         z_max = float(ed_cfg.get("zoom_max", 1.0))
-        mirror_prob = float(ed_cfg.get("mirror_probability", 0.0))
+        mirror_prob = 0.5 if self.random_mirror else float(ed_cfg.get("mirror_probability", 0.0))
 
         used_shot_ids: set[str] = set()
         # Keyed by (source_key, start, end) so V1 [30..35s] never falsely collides with V2 [30..35s]!
@@ -526,6 +527,8 @@ class BeatLockedEditor:
             )
 
             planned_shots: list[dict[str, Any]] = []
+            # Giữ 1 chiều lật gương thống nhất trong cùng 1 Beat để không bị nháy trái/phải giữa câu nói
+            beat_mirror = (self.rng.random() < mirror_prob) if mirror_prob > 0.0 else False
             for sh, t_out in zip(chosen_shots_meta, target_durs):
                 safe_s = round(sh["start"] + 0.04, 3)
                 safe_e = round(max(safe_s + 0.3, sh["end"] - 0.04), 3)
@@ -636,7 +639,7 @@ class BeatLockedEditor:
                     "speed": speed,
                     "match_level": match_level,
                     "zoom": round(self.rng.uniform(z_min, z_max), 3),
-                    "mirror": self.rng.random() < mirror_prob,
+                    "mirror": beat_mirror,
                 })
                 # Do NOT permanently lock Beat 1's opening hook shot so the climax can naturally show it later;
                 # lock EVERY shot from Beat 2..N strictly so it NEVER repeats!
@@ -819,7 +822,7 @@ class BeatLockedEditor:
                     "out_duration": round(target_out, 3),
                     "speed": speed,
                     "zoom": round(self.rng.uniform(z_min, z_max), 3),
-                    "mirror": self.rng.random() < mirror_prob,
+                    "mirror": beat_mirror,
                 })
                 used_intervals.append((src_s, src_e))
                 min_cursor = src_e
