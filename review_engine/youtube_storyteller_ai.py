@@ -230,6 +230,7 @@ class AdaptiveStorytellerAI:
             {
                 "g": g["group_id"],
                 "tier": g.get("tier") or ("S" if _grp_score(g) >= 8.0 else ("A" if _grp_score(g) >= 6.5 else "B")),
+                "climax": bool(g.get("is_climax")),
                 "score": _grp_score(g),
                 "shots": g["shot_ids"],
                 "vis": g["visual_summary"][:120],
@@ -238,14 +239,25 @@ class AdaptiveStorytellerAI:
             for g in groups
         ]
 
-        mode_rule = (
-            "VIDEO KHÔNG TIẾNG / ÍT LỜI THOẠI — TUYỂN CHỌN CẢNH HAY (NON-LINEAR): "
-            "TUYỆT ĐỐI KHÔNG kể lê thê theo thứ tự thời gian gốc! Hãy NHẶT CÁC CẢNH HAY NHẤT (ưu tiên `appeal >= 7`), "
-            "tự do sắp xếp theo độ cuốn hút (mở bằng cảnh mãn nhãn nhất → các điểm nhấn đắt giá nhất → thành phẩm bùng nổ). "
-            "TUYỆT ĐỐI BỎ QUA mọi cảnh quảng cáo, logo, intro/outro, chào kênh hay cảnh chờ nhàm chán!"
-            if narrative_mode == "non_linear"
-            else "VIDEO CÓ CỐT TRUYỆN (CHRONOLOGICAL): Dẫn dắt theo mạch câu chuyện cuốn hút, có thể mượn cảnh cao trào làm Hook mở đầu. Bỏ sạch cảnh logo/quảng cáo/outro."
-        )
+        if narrative_mode == "multi_compilation":
+            mode_rule = (
+                "CHẾ ĐỘ TỔNG HỢP NHIỀU LINK (MULTI-COMPILATION — LỌC ĐOẠN CHÁN, GIỮ LIỀN KHỐI CẢNH HAY): "
+                "Đi tuần tự đúng thứ tự V1 → V2 → ... → Vn (CHỈ Link #1 làm Hook mở đầu). "
+                "Trong MỖI video Vk: CẮT BỎ đoạn chuẩn bị/chào hỏi nhàm chán ở đầu, "
+                "DỒN 60–75% THỜI LƯỢNG cho ĐÚNG KHỐI HAY NHẤT (`climax: true` / `tier: S`) bằng cách giữ liền mạch 2–4 shot kế tiếp nhau, "
+                "rồi chốt gọn 1 nhịp ngắn cho phản ứng/kết quả. TUYỆT ĐỐI KHÔNG đảo ngược thời gian trong từng video!"
+            )
+        elif narrative_mode == "non_linear":
+            mode_rule = (
+                "VIDEO KHÔNG SUB / SUB RỜI RẠC — TUYỂN CHỌN CẢNH HAY NHẤT (NON-LINEAR): "
+                "TUYỆT ĐỐI KHÔNG kể lê thê theo phần mở đầu nhàm chán của video gốc! Hãy NHẶT CÁC KHỐI CẢNH MÃN NHÃN NHẤT (`tier: S/A`), "
+                "giữ liền khối ở những pha hành động/thao tác hay (đẩy cảnh đỉnh nhất lên mở đầu), và BỎ SẠCH quảng cáo, logo, intro/outro, cảnh chờ!"
+            )
+        else:
+            mode_rule = (
+                "VIDEO CÓ SUB & CỐT TRUYỆN (CHRONOLOGICAL — REVIEW PHIM): "
+                "Mở đầu bằng 1–2 cảnh cao trào nhất để giật tít (Hook), bỏ phần chào hỏi rườm rà, rồi dẫn dắt XUÔI THỜI GIAN theo đúng mạch cốt truyện & sub gốc!"
+            )
 
         voice_block = ""
         if available_voices:
@@ -390,15 +402,28 @@ TRẢ VỀ JSON:
             "cinematic": "18–26 từ (≈ 4.5–6.5 giây, nhịp điện ảnh giàu cảm xúc)",
         }.get((pacing_preset or "review").lower(), "12–20 từ (≈ 3.5–5.5 giây, nhịp TikTok/YouTube ngắn gọn, dứt khoát, KHÔNG lan man dài dòng!)")
 
-        order_rule = (
-            "CHẾ ĐỘ TUYỂN CHỌN CẢNH HAY (NON-LINEAR): TUYỆT ĐỐI KHÔNG cần đi theo thứ tự thời gian gốc! "
-            "BẮT BUỘC BEAT 1 (00:00) PHẢI MỞ BẰNG CẢNH ĐỈNH NHẤT / MÃN NHÃN NHẤT từ `best_hook_shot_ids` (thành phẩm đẹp nhất, cao trào nhất) — "
-            "CẤM TUYỆT ĐỐI mở đầu bằng cảnh người đứng nói/chào kênh/chuẩn bị nhàm chán ở đầu video gốc! "
-            "Các Beat sau cứ cảnh nào HAY, ĐẸP, ĐẮT GIÁ NHẤT thì nhặt vào sắp xếp theo mạch review hấp dẫn nhất, tránh lặp lại shot đã dùng, "
-            "và TUYỆT ĐỐI KHÔNG chọn cảnh logo, quảng cáo, intro/outro hay cảnh chết."
-            if narrative_mode == "non_linear"
-            else "CHẾ ĐỘ TUYẾN TÍNH (CHRONOLOGICAL): BẮT BUỘC BEAT 1 (00:00) mượn cảnh cao trào/đắt giá nhất từ `best_hook_shot_ids` để giữ chân người xem, các Beat sau tiến tới theo diễn biến phim. Bỏ sạch cảnh logo/quảng cáo/outro."
-        )
+        if narrative_mode == "multi_compilation":
+            order_rule = (
+                "CHẾ ĐỘ TỔNG HỢP NHIỀU LINK (MULTI-COMPILATION): "
+                "BEAT 1 (00:00) mở bằng cảnh đắt giá nhất của Link #1 (`V1_Sxxx`). "
+                "Toàn bộ phần thân đi XUÔI TUẦN TỰ `V1 → V2 → ... → Vn`. "
+                "Trong MỖI video `Vk`: lọc bỏ đoạn chuẩn bị chán ở đầu, **DỒN 60–75% thời lượng của `Vk` cho khối `is_climax: true` / `tier: S`** "
+                "(gom 2–3 shot LIỀN KỀ xuôi thời gian để kéo dài mượt mà), rồi chốt gọn phản ứng/kết quả. CẤM đảo ngược thời gian hoặc bỏ sót pha hay nhất!"
+            )
+        elif narrative_mode == "non_linear":
+            order_rule = (
+                "CHẾ ĐỘ KHÔNG SUB / SUB RỜI RẠC (NON-LINEAR): "
+                "BẮT BUỘC BEAT 1 (00:00) mở bằng cảnh MÃN NHÃN NHẤT từ `best_hook_shot_ids` — "
+                "CẤM mở đầu bằng cảnh chào kênh/chuẩn bị nhàm chán! "
+                "Các Beat sau tuyển chọn các khối cảnh HAY, ĐẸP, ĐẮT GIÁ NHẤT (giữ liền khối ở đoạn hay, không cắt vụn chẵn-lẻ), "
+                "tránh lặp shot đã dùng và bỏ sạch logo/quảng cáo/outro."
+            )
+        else:
+            order_rule = (
+                "CHẾ ĐỘ CÓ SUB / CÓ CỐT TRUYỆN (CHRONOLOGICAL): "
+                "BẮT BUỘC 1–2 BEAT ĐẦU (00:00) giật tít bằng cảnh cao trào/đắt giá nhất từ `best_hook_shot_ids` để giữ chân người xem, "
+                "các Beat sau đi XUÔI THỜI GIAN theo đúng diễn biến phim & sub gốc. Bỏ sạch cảnh logo/quảng cáo/outro."
+            )
         if original_audio_mode == "hybrid_50_50" and allow_original_inserts:
             insert_rule = (
                 f"CHẾ ĐỘ HYBRID 50/50 XEN KẼ TIẾNG GỐC: Bật `original_insert.enabled = true` cho khoảng 40–50% các Beat "
@@ -435,11 +460,19 @@ TRẢ VỀ JSON:
             )
         )
 
-        opening_rule = (
-            "   - VIDEO KHÔNG SUB / KHÔNG CỐT TRUYỆN (NON-LINEAR): Đẩy **2–3 cảnh đắt giá, mãn nhãn nhất liên tiếp ngay đầu video** để khóa chân người xem, rồi tự do sắp xếp các cảnh hay nhất còn lại theo chủ đề dẫn dắt (độ dài tự nhiên theo cảnh, không ép cứng số giây)."
-            if narrative_mode == "non_linear"
-            else "   - REVIEW PHIM / CÓ SUB & CỐT TRUYỆN (CHRONOLOGICAL): Mở đầu bằng **1–2 Beat khoảnh khắc cao trào nhất** (báo hiệu nhẹ), sau đó **CẮT BỎ TRIỆT ĐỂ phần mở đầu rườm rà, chào hỏi, giới thiệu nhân vật/bối cảnh dài dòng của phim gốc — đi THẲNG vào biến cố/vấn đề chính luôn** (người xem video ngắn/TikTok không kiên nhẫn nghe giải thích lê thê!), rồi kể tiếp chuẩn theo TIMELINE cốt truyện — giọng đọc nói tới đâu hình chiếu đúng tới đó!"
-        )
+        if narrative_mode == "multi_compilation":
+            opening_rule = (
+                "   - CHẾ ĐỘ NHIỀU LINK (MULTI-COMPILATION): Mở đầu bằng **1 Beat Hook đắt giá nhất của Link #1 (`V1`)**, sau đó đi tuần tự `V1 → V2 → ... → Vn`. "
+                "Với MỖI video `Vk`, **cắt bỏ đoạn chuẩn bị nhàm chán ở đầu**, **dồn thời lượng DÀI NHẤT (60–75%) cho khối `is_climax` / `tier: S` hay nhất** (chọn 2–3 shot liên tiếp xuôi thời gian), rồi chốt gọn phản ứng/kết quả!"
+            )
+        elif narrative_mode == "non_linear":
+            opening_rule = (
+                "   - VIDEO KHÔNG SUB / SUB RỜI RẠC (NON-LINEAR): Đẩy **2–3 cảnh đắt giá, mãn nhãn nhất liên tiếp ngay đầu video** để khóa chân người xem, rồi tự do tuyển chọn các khối cảnh hay nhất còn lại theo góc nhìn cuốn hút nhất (giữ liền khối ở đoạn hay, không cắt vụn)."
+            )
+        else:
+            opening_rule = (
+                "   - REVIEW PHIM / CÓ SUB & CỐT TRUYỆN (CHRONOLOGICAL): Mở đầu bằng **1–2 Beat khoảnh khắc cao trào nhất** (báo hiệu nhẹ), sau đó **CẮT BỎ TRIỆT ĐỂ phần mở đầu rườm rà, chào hỏi, giới thiệu nhân vật/bối cảnh dài dòng của phim gốc — đi THẲNG vào biến cố/vấn đề chính luôn** (người xem video ngắn/TikTok không kiên nhẫn nghe giải thích lê thê!), rồi kể tiếp chuẩn theo TIMELINE cốt truyện — giọng đọc nói tới đâu hình chiếu đúng tới đó!"
+            )
 
         sys_p = (
             "Bạn là Biên kịch YouTube/TikTok triệu view & Đạo diễn dựng hình Shot-First (viết tự nhiên như người thật, KHÔNG máy móc).\n"
@@ -470,7 +503,7 @@ TRẢ VỀ JSON:
             multi_p3_note = (
                 f"\n- ⭐ LINK #1 (`V1`) LÀ LINK HOOK CHÍNH: BẮT BUỘC BEAT 1 (Mở đầu / Hook) phải chọn cảnh đắt giá, hút mắt nhất từ **`V1_Sxxx`**!\n"
                 f"- 📋 TỔNG HỢP {n_src} VIDEO ĐÚNG THỨ TỰ & ĐÚNG MÔ-TÍP ({order_chain}): Các Beat BẮT BUỘC đi lần lượt đúng thứ tự **{order_chain}** (xong V1 mới sang V2 → V3 → ... → V{n_src}, KHÔNG đảo thứ tự link!).\n"
-                "- ⏩ BẮT BUỘC KỂ XUÔI THỜI GIAN TRONG TỪNG VIDEO (`V1..Vn`): Chỉ DUY NHẤT Beat 1 (Hook của V1) được phép mượn cảnh cao trào; còn lại TẤT CẢ các video `V1..Vn` BẮT BUỘC đi theo đúng mô-típ mạch lạc: **Thử thách/tình huống (đầu) → Khoảnh khắc căng thẳng nhất (giữa) → Kết quả & phản ứng (cuối)** — mã `shot_ids` trong từng video PHẢI tăng dần xuôi thời gian (ví dụ `V3_S002, V3_S003` → `V3_S005`). TUYỆT ĐỐI CẤM chiếu cảnh cuối trước rồi quay ngược lại cảnh đầu ở `V2..Vn`!\n"
+                "- ⏩ BẮT BUỘC KỂ XUÔI THỜI GIAN & DỒN THỜI LƯỢNG CHO CẢNH HAY NHẤT TRONG TỪNG VIDEO (`V1..Vn`): Chỉ DUY NHẤT Beat 1 (Hook của V1) được phép mượn cảnh cao trào; còn lại TẤT CẢ các video `V1..Vn` BẮT BUỘC bỏ qua đoạn chuẩn bị rườm rà ở đầu, **DỒN 60–75% THỜI LƯỢNG CỦA TỪNG VIDEO CHO KHỐI `is_climax: true` / `tier: S` HAY NHẤT** (chọn 2–3 shot LIỀN KỀ xuôi thời gian để kéo dài đã mắt!), rồi chốt gọn 1 nhịp ngắn cho kết quả/phản ứng. TUYỆT ĐỐI CẤM kể lan man đầu/cuối làm mất hoặc cắt cụt đoạn hay nhất, và CẤM chiếu cảnh cuối trước rồi quay ngược lại cảnh đầu ở `V2..Vn`!\n"
                 "- ✂️ CHỐNG LẶP CẢNH & LỜI DÀI: Mỗi Beat chỉ dài **10–18 từ (~3.5–5.5 giây)**, chọn **2–3 shot liên tiếp xuôi thời gian** và KHÔNG BAO GIỜ dùng lại `shot_id` đã chọn ở Beat khác!"
             )
 

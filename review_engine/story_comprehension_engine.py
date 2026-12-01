@@ -165,8 +165,8 @@ TRẢ VỀ JSON ĐÚNG SCHEMA:
     "detected_genre": "thể loại chính xác (phim hành động, kinh dị, công nghệ, ẩm thực, thể thao, đời sống, highlight...)",
     "sub_genre": "nhánh phụ",
     "source_audio_type": "movie_dialogue | narrated_video | silent_or_music",
-    "narrative_mode": "chronological | non_linear (tự đánh giá chuẩn theo bản chất video)",
-    "narrative_mode_reason": "lý do ngắn gọn 1 câu vì sao chọn chronological (có cốt truyện) hay non_linear (highlight/bình luận rời rạc/không tiếng)",
+    "narrative_mode": "chronological | non_linear (CHỈ chọn chronological nếu sub/lời thoại tạo thành cốt truyện/kịch bản rõ ràng; nếu sub ít, rời rạc, chỉ là câu cảm thán/trò chuyện vụn hoặc nghe nhầm tiếng nhạc -> BẮT BUỘC chọn non_linear!)",
+    "narrative_mode_reason": "lý do ngắn gọn 1 câu vì sao chọn chronological (có cốt truyện rõ) hay non_linear (không sub / sub rời rạc không rõ nghĩa)",
     "recommended_tone": "văn phong phù hợp nhất với chủ đề video này (VD: đời thường pha hài hước cà khịa | gần gũi đồng cảm dễ hiểu | tò mò khâm phục tay nghề | hồi hộp kịch tính | trầm lắng giàu cảm xúc)",
     "humor_allowed": true,
     "core_premise": "tóm tắt bản chất cốt lõi của video trong 2-3 câu",
@@ -648,7 +648,7 @@ TRẢ VỀ JSON ĐÚNG SCHEMA (bắt buộc có đủ các khóa {keys_list}):
             "BẠN ĐƯỢC CUNG CẤP CÁC LƯỚI ẢNH 5×5 ĐÃ NÉN KÍN CỦA NHIỀU VIDEO (`V1_S001`, `V2_S001`, ..., `Vn_Sxxx`).\n"
             "NHIỆM VỤ: Trả về ĐÚNG 1 JSON GỌN NHẸ duy nhất gồm:\n"
             "1. `content_profile`: 1 hồ sơ chung cho cả bộ video (chủ đề, văn phong phù hợp, `humor_allowed`, `best_hook_shot_ids` ƯU TIÊN CẢNH ĐỈNH CỦA `V1_Sxxx` lên đầu, `unusable_shot_ids`).\n"
-            "2. `shot_groups`: Với MỖI video `V1..Vn`, chọn **2–3 nhóm cảnh XUÔI THỜI GIAN** (đầu/thử thách → giữa/cao trào → cuối/kết quả). "
+            "2. `shot_groups`: Với MỖI video `V1..Vn`, lọc bỏ đoạn chuẩn bị/chờ đợi nhàm chán, chỉ chọn **2–3 khối cảnh HAY NHẤT XUÔI THỜI GIAN** và **BẮT BUỘC đánh dấu `\"is_climax\": true` cho ĐÚNG 1 KHỐI HAY NHẤT / ĐẮT GIÁ NHẤT của từng video `Vk`** (nhóm `is_climax` nên gom 2–4 shot liền mạch nhau để kéo dài đã mắt!). "
             "TUYỆT ĐỐI KHÔNG trộn 2 video khác nhau trong cùng 1 nhóm (`shot_ids` trong 1 nhóm phải cùng 1 tiền tố `Vk_`).\n"
             "3. Mô tả ngắn gọn, chính xác điều thấy trên hình (mỗi câu <= 18 từ). Chỉ trả về JSON hợp lệ."
         )
@@ -661,7 +661,7 @@ TRẢ VỀ ĐÚNG 1 JSON GỌN NHẸ:
 {{
   "content_profile": {{
     "source_audio_type": "movie_dialogue | narrated_video | silent_or_music",
-    "narrative_mode": "non_linear",
+    "narrative_mode": "multi_compilation",
     "recommended_tone": "văn phong phù hợp nhất",
     "humor_allowed": true,
     "core_premise": "tóm tắt chủ đề chung 1-2 câu",
@@ -672,11 +672,12 @@ TRẢ VỀ ĐÚNG 1 JSON GỌN NHẸ:
   "shot_groups": [
     {{
       "video": "V1",
-      "shot_ids": ["V1_S001", "V1_S002"],
+      "shot_ids": ["V1_S003", "V1_S004", "V1_S005"],
+      "is_climax": true,
       "visual_summary": "mô tả ngắn gọn đúng hình",
       "story_meaning": "ý nghĩa hành động/cảm xúc",
-      "visual_appeal": 8,
-      "intensity": 7,
+      "visual_appeal": 9,
+      "intensity": 8,
       "mood": "suspense",
       "is_junk_or_promo": false
     }}
@@ -743,6 +744,7 @@ TRẢ VỀ ĐÚNG 1 JSON GỌN NHẸ:
                 "source_index": src_idx,
                 "source_title": title_by_idx.get(src_idx, f"Video {src_idx}"),
                 "shot_ids": sids,
+                "is_climax": bool(g.get("is_climax")),
                 "start": round(min(starts), 2),
                 "end": round(max(ends), 2),
                 "total_dur": round(sum(float(all_usable[sid]["duration"]) for sid in sids), 2),
@@ -751,7 +753,7 @@ TRẢ VỀ ĐÚNG 1 JSON GỌN NHẸ:
                 "visual_appeal": v_app,
                 "intensity": inten,
                 "peak_score": peak_score,
-                "tier": tier,
+                "tier": "S" if (bool(g.get("is_climax")) or peak_score >= 8.0) else ("A" if peak_score >= 6.5 else "B"),
                 "mood": str(g.get("mood") or "dramatic").strip().lower(),
                 "best_quote": {},
             })
@@ -818,7 +820,7 @@ TRẢ VỀ ĐÚNG 1 JSON GỌN NHẸ:
         ]
 
         merged_prof = dict(prof)
-        merged_prof["narrative_mode"] = "non_linear"
+        merged_prof["narrative_mode"] = "multi_compilation"
         merged_prof["best_hook_shot_ids"] = merged_hooks
         merged_prof["unusable_shot_ids"] = sorted(unusable_set)
         merged_prof["core_premise"] = str(prof.get("core_premise") or "").strip() or (
@@ -829,7 +831,7 @@ TRẢ VỀ ĐÚNG 1 JSON GỌN NHẸ:
         result = {
             "schema_version": 3,
             "duration_sec": round(total_dur, 2),
-            "narrative_mode": "non_linear",
+            "narrative_mode": "multi_compilation",
             "content_profile": merged_prof,
             "shot_groups": clean_groups,
             "multi_source_info": {

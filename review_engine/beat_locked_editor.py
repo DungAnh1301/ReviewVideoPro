@@ -741,8 +741,11 @@ class BeatLockedEditor:
             if len(planned_shots) > 1 and len({p["source_video"] for p in planned_shots}) == 1:
                 planned_shots.sort(key=lambda p: float(p.get("src_start") or 0.0))
 
-            # Auto-Merge Adjacent Shots: merge consecutive shots within <= 1.5s gap in the same source video
-            # into ONE silky-smooth continuous clip (eliminates choppy micro-cuts & speed wobble in multi-link mode!)
+            # Auto-Merge Adjacent Shots tuned per mode:
+            # - multi_compilation & non_linear: merge consecutive shots within <= 1.8s gap into ONE smooth continuous block
+            # - chronological (movie review): only merge strictly adjacent slices <= 0.35s to preserve crisp movie scene cuts
+            cat_mode = str(shot_catalog.get("detected_mode") or "chronological").strip().lower()
+            merge_gap_sec = 0.35 if cat_mode == "chronological" else 1.8
             if len(planned_shots) > 1:
                 merged_ps: list[dict[str, Any]] = []
                 for seg in planned_shots:
@@ -750,7 +753,7 @@ class BeatLockedEditor:
                         merged_ps
                         and merged_ps[-1]["source_video"] == seg["source_video"]
                         and merged_ps[-1].get("mirror") == seg.get("mirror")
-                        and -0.15 <= (float(seg["src_start"]) - float(merged_ps[-1]["src_end"])) <= 1.5
+                        and -0.15 <= (float(seg["src_start"]) - float(merged_ps[-1]["src_end"])) <= merge_gap_sec
                     ):
                         prev = merged_ps[-1]
                         new_src_s = float(prev["src_start"])

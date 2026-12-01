@@ -259,16 +259,17 @@ class ShotIndexer:
 
         # Compute REALISTIC speech coverage (immune to Whisper stretching 1 cue across minutes of silence/music!)
         total_words = sum(len((c.get("text") or "").split()) for c in cues)
+        avg_words_per_cue = round(total_words / max(1, len(cues)), 2) if cues else 0.0
         words_per_min = round(total_words / max(0.5, duration_sec / 60.0), 1)
         speech_sec = sum(
             min(max(0.0, c["end"] - c["start"]), max(0.8, len((c.get("text") or "").split()) * 0.55))
             for c in cues
         )
         speech_ratio = round(min(1.0, speech_sec / max(1.0, duration_sec)), 3)
-        # Videos with sparse/no speech (<25 words/min or <12% real speech) -> non_linear highlight curation!
+        # Layer 1 (Quantitative): Videos with sparse/no speech OR fragmented filler exclamations (<3.5 words/cue like "Perfetto!", "Wow!") -> non_linear!
         detected_mode = (
             "non_linear"
-            if (len(cues) < 6 or words_per_min < 25.0 or speech_ratio < 0.12)
+            if (len(cues) < 6 or words_per_min < 30.0 or speech_ratio < 0.15 or avg_words_per_cue < 3.5)
             else "chronological"
         )
 

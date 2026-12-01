@@ -904,7 +904,7 @@ class ReviewPipeline:
         merged_catalog = {
             "schema_version": 5,
             "duration_sec": round(total_src_dur, 2),
-            "detected_mode": "non_linear",
+            "detected_mode": "multi_compilation",
             "total_shots": len(merged_shots),
             "usable_shots": sum(1 for s in merged_shots if s.get("usable")),
             "shots": merged_shots,
