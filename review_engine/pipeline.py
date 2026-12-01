@@ -861,8 +861,8 @@ class ReviewPipeline:
         combo_dir = TEMP_DIR / f"combo_{len(clean_sources)}vids_{combo_hash}"
         combo_dir.mkdir(parents=True, exist_ok=True)
 
-        # Step 2A: Build fast local ShotIndexes for all kept sources (0 AI tokens)
-        batch_inputs: list[dict[str, Any]] = []
+        # Step 2A: Build fast local ShotIndexes for all kept sources (0 AI tokens, multi_source_mode=True -> ~4.5s smooth shots, skip half-empty individual sheets!)
+        source_meta_list: list[dict[str, Any]] = []
         for idx, item_pkg in enumerate(kept_items, start=1):
             s_dir = item_pkg["s_dir"]
             media = item_pkg["media"]
@@ -881,39 +881,12 @@ class ReviewPipeline:
                 duration_sec=media["duration_sec"],
                 job_dir=s_dir,
                 srt_path=media.get("srt_path") or "",
+                multi_source_mode=True,
+                skip_sheets=True,
                 force=force,
             )
             item_pkg["catalog"] = cat
-            batch_inputs.append({
-                "job_dir": s_dir,
-                "video_duration_sec": media["duration_sec"],
-                "shot_catalog": cat,
-                "srt_path": media.get("srt_path") or "",
-                "source_title": media["title"],
-            })
-
-        # Step 2B: Batch Pass 1 Vision (pack up to 8 sheets/videos per single sequential API call — ~2 min for 8 Shorts, no proxy throttling)
-        max_b = 8
-        comps_list = comp_engine.analyze_batch(
-            items=batch_inputs,
-            batch_work_dir=combo_dir / "pass1_batches",
-            language=lang,
-            mode_override="auto",
-            max_sheets_per_batch=max_b,
-            max_videos_per_batch=max_b,
-            force=force,
-        )
-
-        for idx, (item_pkg, comp) in enumerate(zip(kept_items, comps_list), start=1):
-            media = item_pkg["media"]
-            cat = item_pkg["catalog"]
             prefix = f"V{idx}_"
-
-            prof = comp.get("content_profile") or {}
-            if idx == 1:
-                first_prof = dict(prof)
-
-            unusable_local = set(prof.get("unusable_shot_ids") or [])
             for sh in cat.get("shots") or []:
                 ns_id = f"{prefix}{sh['shot_id']}"
                 item = dict(sh)
@@ -922,74 +895,35 @@ class ReviewPipeline:
                 item["proxy_video"] = media["proxy_video"]
                 item["source_index"] = idx
                 merged_shots.append(item)
-                if sh["shot_id"] in unusable_local:
-                    merged_unusable.append(ns_id)
-
-            # Take top balanced shot_groups from this source (prioritize TIER S / A, up to 8 groups per source)
-            s_groups = list(comp.get("shot_groups") or [])
-            s_groups.sort(
-                key=lambda g: float(g.get("peak_score") or g.get("visual_appeal") or g.get("intensity") or 5),
-                reverse=True,
-            )
-            per_src_cap = max(4, min(8, 36 // len(clean_sources)))
-            kept_groups = sorted(s_groups[:per_src_cap], key=lambda g: float(g.get("start") or 0.0))
-            for g in kept_groups:
-                ng = dict(g)
-                ng["group_id"] = len(merged_groups) + 1
-                ng["source_index"] = idx
-                ng["source_title"] = media["title"][:60]
-                ng["shot_ids"] = [f"{prefix}{sid}" for sid in (g.get("shot_ids") or [])]
-                ng["visual_summary"] = f"[Video {idx}] " + str(g.get("visual_summary") or "")
-                merged_groups.append(ng)
-
-            hook_limit = 4 if idx == 1 else 2
-            for hsid in (prof.get("best_hook_shot_ids") or [])[:hook_limit]:
-                merged_hooks.append(f"{prefix}{hsid}")
-            for ch in (prof.get("character_bible") or [])[:3]:
-                if isinstance(ch, dict):
-                    merged_chars.append(ch)
-            source_summaries.append({
+            source_meta_list.append({
                 "order": idx,
-                "video": f"V{idx}",
-                "role": "LINK HOOK CHÍNH + REVIEW ĐẦU TIÊN" if idx == 1 else f"REVIEW THỨ #{idx}",
-                "title": media["title"][:80],
-                "premise": str(prof.get("core_premise") or "")[:180],
-                "duration_sec": round(float(media.get("duration_sec") or 0.0), 1),
+                "title": media["title"],
+                "duration_sec": float(media.get("duration_sec") or 0.0),
             })
 
-        # (combo_dir already created above for pass1_batches)
-
         merged_catalog = {
-            "schema_version": 4,
+            "schema_version": 5,
             "duration_sec": round(total_src_dur, 2),
             "detected_mode": "non_linear",
             "total_shots": len(merged_shots),
             "usable_shots": sum(1 for s in merged_shots if s.get("usable")),
             "shots": merged_shots,
         }
-        merged_prof = dict(first_prof)
-        merged_prof["narrative_mode"] = "non_linear"
-        merged_prof["best_hook_shot_ids"] = merged_hooks[:8]
-        merged_prof["unusable_shot_ids"] = merged_unusable
-        merged_prof["character_bible"] = merged_chars[:12]
-        merged_prof["core_premise"] = (
-            f"Tổng hợp tinh hoa từ {len(clean_sources)} video cùng chủ đề: "
-            + " | ".join(f"V{i+1}: {s['title']}" for i, s in enumerate(source_summaries))
+
+        # Step 2B: Pack ALL usable shots from V1..Vn into 3-4 dense 5x5 sheets (0 wasted black cells!) & run ONE single CLI Pass 1 call!
+        packed_dir = combo_dir / "packed_sheets"
+        ShotIndexer.build_packed_multi_sheets(kept_items, packed_dir, max_total_shots=150)
+        merged_comprehension = comp_engine.analyze_packed_multi(
+            combo_dir=combo_dir,
+            packed_sheets_dir=packed_dir,
+            merged_catalog=merged_catalog,
+            source_meta_list=source_meta_list,
+            language=lang,
+            force=force,
         )
-        merged_comprehension = {
-            "schema_version": 2,
-            "duration_sec": round(total_src_dur, 2),
-            "narrative_mode": "non_linear",
-            "content_profile": merged_prof,
-            "shot_groups": merged_groups,
-            "multi_source_info": {
-                "count": len(clean_sources),
-                "primary_hook_prefix": "V1_",
-                "strict_source_order": True,
-                "sources": source_summaries,
-            },
-        }
-        atomic_write_json(combo_dir / "merged_comprehension.json", merged_comprehension)
+        merged_prof = merged_comprehension.get("content_profile") or {}
+        merged_groups = merged_comprehension.get("shot_groups") or []
+        merged_unusable = list(merged_prof.get("unusable_shot_ids") or [])
 
         # Compute clean estimated target duration for multi-source compilation
         if duration_percent is not None and float(duration_percent) > 0:

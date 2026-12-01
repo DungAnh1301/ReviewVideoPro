@@ -741,6 +741,35 @@ class BeatLockedEditor:
             if len(planned_shots) > 1 and len({p["source_video"] for p in planned_shots}) == 1:
                 planned_shots.sort(key=lambda p: float(p.get("src_start") or 0.0))
 
+            # Auto-Merge Adjacent Shots: merge consecutive shots within <= 1.5s gap in the same source video
+            # into ONE silky-smooth continuous clip (eliminates choppy micro-cuts & speed wobble in multi-link mode!)
+            if len(planned_shots) > 1:
+                merged_ps: list[dict[str, Any]] = []
+                for seg in planned_shots:
+                    if (
+                        merged_ps
+                        and merged_ps[-1]["source_video"] == seg["source_video"]
+                        and merged_ps[-1].get("mirror") == seg.get("mirror")
+                        and -0.15 <= (float(seg["src_start"]) - float(merged_ps[-1]["src_end"])) <= 1.5
+                    ):
+                        prev = merged_ps[-1]
+                        new_src_s = float(prev["src_start"])
+                        new_src_e = max(float(prev["src_end"]), float(seg["src_end"]))
+                        new_src_dur = max(0.2, new_src_e - new_src_s)
+                        new_out_dur = round(float(prev["out_duration"]) + float(seg["out_duration"]), 3)
+                        ratio = new_src_dur / max(0.2, new_out_dur)
+                        if SPEED_MIN <= ratio <= 1.30:
+                            prev["src_end"] = round(new_src_e, 3)
+                            prev["out_duration"] = new_out_dur
+                            prev["speed"] = round(ratio, 3)
+                            m_ids = list(prev.get("merged_shot_ids") or [prev["shot_id"]])
+                            if seg["shot_id"] not in m_ids:
+                                m_ids.append(seg["shot_id"])
+                            prev["merged_shot_ids"] = m_ids
+                            continue
+                    merged_ps.append(seg)
+                planned_shots = merged_ps
+
             entry = dict(beat)
             entry["planned_shots"] = planned_shots
             planned_beats.append(entry)

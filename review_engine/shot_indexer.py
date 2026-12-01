@@ -30,7 +30,11 @@ def _fmt_mmss(sec: float) -> str:
     return f"{s // 60:02d}:{s % 60:02d}"
 
 
-def _detect_raw_atomic_shots(video_path: str, duration_sec: float) -> list[tuple[float, float]]:
+def _detect_raw_atomic_shots(
+    video_path: str,
+    duration_sec: float,
+    multi_source_mode: bool = False,
+) -> list[tuple[float, float]]:
     """Run PySceneDetect AdaptiveDetector to extract exact raw shot cuts (NO 10s clustering)."""
     try:
         from scenedetect import SceneManager, open_video
@@ -42,11 +46,16 @@ def _detect_raw_atomic_shots(video_path: str, duration_sec: float) -> list[tuple
         sm.detect_scenes(video, show_progress=False)
         scene_list = sm.get_scene_list()
 
-        # Dense shot subdivision so AI sees every micro-action & facial reaction clearly:
-        # - Shorts / short clips (<= 120s): split any shot > 4.8s into ~3.2s sub-shots (~16–22 shots/min, fills 1 full 5x5 sheet!)
-        # - Regular videos (> 120s): split any shot > 8.0s into ~5.0s sub-shots (2x denser than before!)
-        max_shot_len = 4.8 if duration_sec <= 120.0 else 8.0
-        target_sub_len = 3.2 if duration_sec <= 120.0 else 5.0
+        # Shot subdivision tuned for single-video vs multi-link compilation:
+        # - Multi-link Shorts/clips: split > 6.5s into ~4.5s smooth shots (~7-11 shots/Short -> 10 Shorts pack into just 3-4 full 5x5 sheets!)
+        # - Single Short (<= 120s): split > 4.8s into ~3.2s sub-shots
+        # - Regular long video (> 120s): split > 8.0s into ~5.0s sub-shots
+        if multi_source_mode:
+            max_shot_len = 6.5 if duration_sec <= 120.0 else 9.0
+            target_sub_len = 4.5 if duration_sec <= 120.0 else 6.0
+        else:
+            max_shot_len = 4.8 if duration_sec <= 120.0 else 8.0
+            target_sub_len = 3.2 if duration_sec <= 120.0 else 5.0
 
         shots: list[tuple[float, float]] = []
         for s_tc, e_tc in scene_list:
@@ -216,28 +225,36 @@ class ShotIndexer:
         job_dir: str | Path,
         srt_path: str | Path = "",
         max_sheet_shots: int = 200,
+        multi_source_mode: bool = False,
+        skip_sheets: bool = False,
         force: bool = False,
     ) -> dict[str, Any]:
         job_path = Path(job_dir)
-        catalog_path = job_path / "shot_catalog.json"
+        catalog_path = job_path / ("shot_catalog_multi.json" if multi_source_mode else "shot_catalog.json")
         sheets_dir = job_path / "shot_sheets"
 
         if catalog_path.is_file() and not force:
             try:
                 cached = json.loads(catalog_path.read_text(encoding="utf-8"))
+                sheets_ok = skip_sheets or (
+                    cached.get("sheet_paths") and all(os.path.isfile(p) for p in cached["sheet_paths"])
+                )
                 if (
                     cached.get("schema_version", 1) >= 5
                     and cached.get("shots")
-                    and cached.get("sheet_paths")
-                    and all(os.path.isfile(p) for p in cached["sheet_paths"])
+                    and sheets_ok
                 ):
-                    logger.info("♻️ Tái sử dụng shot_catalog.json (%d Atomic Shots).", len(cached["shots"]))
+                    logger.info("♻️ Tái sử dụng %s (%d Atomic Shots).", catalog_path.name, len(cached["shots"]))
                     return cached
             except Exception:
                 pass
 
         logger.info("🔍 [ShotIndexer] Đang tách 100% cảnh thô nguyên tử (Atomic Shots) từ proxy 360p...")
-        raw_shots = _detect_raw_atomic_shots(proxy_video_path, duration_sec)
+        raw_shots = _detect_raw_atomic_shots(
+            proxy_video_path,
+            duration_sec,
+            multi_source_mode=multi_source_mode,
+        )
         cues = parse_srt_cues(srt_path) if srt_path else []
 
         # Compute REALISTIC speech coverage (immune to Whisper stretching 1 cue across minutes of silence/music!)
@@ -289,25 +306,28 @@ class ShotIndexer:
         finally:
             cap.release()
 
-        # Subsample evenly for contact sheets if a feature-length movie has > max_sheet_shots usable shots
-        if len(usable_thumbs) > max_sheet_shots:
-            step = len(usable_thumbs) / float(max_sheet_shots)
-            sampled = [usable_thumbs[int(i * step)] for i in range(max_sheet_shots)]
+        if skip_sheets:
+            sheet_paths = []
         else:
-            sampled = usable_thumbs
+            # Subsample evenly for contact sheets if a feature-length movie has > max_sheet_shots usable shots
+            if len(usable_thumbs) > max_sheet_shots:
+                step = len(usable_thumbs) / float(max_sheet_shots)
+                sampled = [usable_thumbs[int(i * step)] for i in range(max_sheet_shots)]
+            else:
+                sampled = usable_thumbs
 
-        sheet_paths = _render_5x5_contact_sheets(sampled, sheets_dir)
+            sheet_paths = _render_5x5_contact_sheets(sampled, sheets_dir)
 
-        # Write a compact human/AI-readable text index right inside shot_sheets/ for agy CLI
-        timeline_lines = []
-        for sh in shots:
-            if not sh["usable"]:
-                continue
-            txt_part = f" | Thoại: {sh['srt_text']}" if sh["srt_text"] else ""
-            timeline_lines.append(
-                f"{sh['shot_id']} [{sh['start']:.1f}s-{sh['end']:.1f}s, {sh['duration']:.1f}s, motion={sh['motion_score']}]{txt_part}"
-            )
-        (sheets_dir / "shot_timeline.txt").write_text("\n".join(timeline_lines), encoding="utf-8")
+            # Write a compact human/AI-readable text index right inside shot_sheets/ for agy CLI
+            timeline_lines = []
+            for sh in shots:
+                if not sh["usable"]:
+                    continue
+                txt_part = f" | Thoại: {sh['srt_text']}" if sh["srt_text"] else ""
+                timeline_lines.append(
+                    f"{sh['shot_id']} [{sh['start']:.1f}s-{sh['end']:.1f}s, {sh['duration']:.1f}s, motion={sh['motion_score']}]{txt_part}"
+                )
+            (sheets_dir / "shot_timeline.txt").write_text("\n".join(timeline_lines), encoding="utf-8")
 
         catalog = {
             "schema_version": 5,
@@ -332,3 +352,73 @@ class ShotIndexer:
             words_per_min,
         )
         return catalog
+
+    @classmethod
+    def build_packed_multi_sheets(
+        cls,
+        kept_items: list[dict[str, Any]],
+        out_dir: str | Path,
+        max_total_shots: int = 150,
+    ) -> tuple[list[str], int]:
+        """Pack ALL usable shots from multiple videos (V1..Vn) into dense 5x5 contact sheets (0 wasted black cells!).
+
+        10 Shorts (~80-100 shots) pack into just 3-4 full 5x5 sheets instead of 10 half-empty sheets,
+        allowing Pass 1 Vision to finish in ONE fast CLI call (~60-90s, same speed as a single 30-min video!).
+        """
+        out_path = Path(out_dir)
+        out_path.mkdir(parents=True, exist_ok=True)
+        for old_f in out_path.glob("shot_sheet_*.jpg"):
+            try:
+                old_f.unlink()
+            except OSError:
+                pass
+
+        n_vids = max(1, len(kept_items))
+        per_vid_cap = max(6, min(20, max_total_shots // n_vids))
+
+        packed_thumbs: list[tuple[dict[str, Any], np.ndarray]] = []
+        timeline_lines: list[str] = []
+
+        for idx, item_pkg in enumerate(kept_items, start=1):
+            media = item_pkg["media"]
+            cat = item_pkg["catalog"]
+            prefix = f"V{idx}_"
+            title = str(media.get("title") or f"Video {idx}")[:80]
+            dur_s = float(media.get("duration_sec") or 0.0)
+            usable_shots = [s for s in (cat.get("shots") or []) if s.get("usable")]
+            if not usable_shots:
+                continue
+
+            if len(usable_shots) > per_vid_cap:
+                step = len(usable_shots) / float(per_vid_cap)
+                selected = [usable_shots[int(i * step)] for i in range(per_vid_cap)]
+            else:
+                selected = usable_shots
+
+            timeline_lines.append(f"=== V{idx}: {title} ({dur_s:.1f}s) ===")
+            cap = cv2.VideoCapture(str(media["proxy_video"]))
+            try:
+                for sh in selected:
+                    frm, _luma, _motion = _score_and_grab_shot_frame(cap, sh["start"], sh["end"])
+                    if frm is None:
+                        continue
+                    ns_shot = dict(sh)
+                    ns_shot["shot_id"] = f"{prefix}{sh['shot_id']}"
+                    packed_thumbs.append((ns_shot, frm))
+                    txt_part = f" | Thoại: {sh['srt_text'][:120]}" if sh.get("srt_text") else ""
+                    timeline_lines.append(
+                        f"  {ns_shot['shot_id']} ({sh['start']:.1f}s-{sh['end']:.1f}s, {sh['duration']:.1f}s){txt_part}"
+                    )
+            finally:
+                cap.release()
+            timeline_lines.append("")
+
+        sheet_paths = _render_5x5_contact_sheets(packed_thumbs, out_path)
+        (out_path / "shot_timeline.txt").write_text("\n".join(timeline_lines), encoding="utf-8")
+        logger.info(
+            "📦 [Packed Multi-Sheets] Đã nén %d cảnh của %d video vào đúng %d lưới 5×5 kín ô (0 ô thừa)!",
+            len(packed_thumbs),
+            len(kept_items),
+            len(sheet_paths),
+        )
+        return sheet_paths, len(packed_thumbs)

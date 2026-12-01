@@ -602,3 +602,249 @@ TRẢ VỀ JSON ĐÚNG SCHEMA (bắt buộc có đủ các khóa {keys_list}):
             _process_one_batch(b_num, b_idx)
 
         return [r for r in results if r is not None]
+
+    def analyze_packed_multi(
+        self,
+        combo_dir: str | Path,
+        packed_sheets_dir: str | Path,
+        merged_catalog: dict[str, Any],
+        source_meta_list: list[dict[str, Any]],
+        language: str = "en",
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Single-Call Packed Pass 1 for Multi-Video Compilations (3-4 full 5x5 sheets -> 1 CLI call, ~60-90s!).
+
+        Instead of sending 10 half-empty sheets and forcing AI to emit 10 duplicated profiles (~35 KB JSON),
+        sends ONE dense set of 5x5 sheets with V1_S001..Vn_Sxxx labels and returns ONE compact comprehension JSON.
+        """
+        c_dir = Path(combo_dir)
+        s_dir = Path(packed_sheets_dir)
+        lang_tag = (language or "en").strip().lower().replace("-", "_")
+        cache_file = c_dir / f"merged_comprehension_packed_{lang_tag}.json"
+
+        if cache_file.is_file() and not force:
+            try:
+                cached = json.loads(cache_file.read_text(encoding="utf-8"))
+                if (
+                    cached.get("schema_version", 1) >= 3
+                    and cached.get("shot_groups")
+                    and cached.get("content_profile")
+                ):
+                    logger.info("♻️ [Packed Pass 1] Tái sử dụng %s (0 token).", cache_file.name)
+                    return cached
+            except Exception:
+                pass
+
+        n_vids = len(source_meta_list)
+        sheet_files = sorted(s_dir.glob("shot_sheet_*.jpg"))
+        total_dur = float(merged_catalog.get("duration_sec") or 0.0)
+        src_lines = [
+            f"- V{m['order']}: {m['title'][:75]} ({m['duration_sec']:.0f}s)"
+            for m in source_meta_list
+        ]
+
+        sys_p = (
+            "Bạn là Chuyên gia Phân tích Hình ảnh Video Tổng hợp (Shot-First Multi-Video Vision).\n"
+            "BẠN ĐƯỢC CUNG CẤP CÁC LƯỚI ẢNH 5×5 ĐÃ NÉN KÍN CỦA NHIỀU VIDEO (`V1_S001`, `V2_S001`, ..., `Vn_Sxxx`).\n"
+            "NHIỆM VỤ: Trả về ĐÚNG 1 JSON GỌN NHẸ duy nhất gồm:\n"
+            "1. `content_profile`: 1 hồ sơ chung cho cả bộ video (chủ đề, văn phong phù hợp, `humor_allowed`, `best_hook_shot_ids` ƯU TIÊN CẢNH ĐỈNH CỦA `V1_Sxxx` lên đầu, `unusable_shot_ids`).\n"
+            "2. `shot_groups`: Với MỖI video `V1..Vn`, chọn **2–3 nhóm cảnh XUÔI THỜI GIAN** (đầu/thử thách → giữa/cao trào → cuối/kết quả). "
+            "TUYỆT ĐỐI KHÔNG trộn 2 video khác nhau trong cùng 1 nhóm (`shot_ids` trong 1 nhóm phải cùng 1 tiền tố `Vk_`).\n"
+            "3. Mô tả ngắn gọn, chính xác điều thấy trên hình (mỗi câu <= 18 từ). Chỉ trả về JSON hợp lệ."
+        )
+        usr_p = f"""
+NGÔN NGỮ: {language} | TỔNG SỐ VIDEO: {n_vids} | TỔNG THỜI LƯỢNG: {total_dur:.0f}s
+DANH SÁCH VIDEO (THEO ĐÚNG THỨ TỰ V1 → V{n_vids}):
+{chr(10).join(src_lines)}
+
+TRẢ VỀ ĐÚNG 1 JSON GỌN NHẸ:
+{{
+  "content_profile": {{
+    "source_audio_type": "movie_dialogue | narrated_video | silent_or_music",
+    "narrative_mode": "non_linear",
+    "recommended_tone": "văn phong phù hợp nhất",
+    "humor_allowed": true,
+    "core_premise": "tóm tắt chủ đề chung 1-2 câu",
+    "character_bible": [{{"name": "nhân vật/người thợ", "role": "vai trò", "traits": "đặc điểm"}}],
+    "best_hook_shot_ids": ["V1_Sxxx", "V1_Syyy", "V2_Szzz"],
+    "unusable_shot_ids": ["Vk_Sxxx"]
+  }},
+  "shot_groups": [
+    {{
+      "video": "V1",
+      "shot_ids": ["V1_S001", "V1_S002"],
+      "visual_summary": "mô tả ngắn gọn đúng hình",
+      "story_meaning": "ý nghĩa hành động/cảm xúc",
+      "visual_appeal": 8,
+      "intensity": 7,
+      "mood": "suspense",
+      "is_junk_or_promo": false
+    }}
+  ]
+}}
+"""
+        logger.info(
+            "🚀 [Packed Pass 1] Gửi ĐÚNG 1 lượt gọi AI duy nhất cho %d video (%d lưới ảnh 5×5 nén kín)...",
+            n_vids,
+            len(sheet_files),
+        )
+        raw = self.llm.ask_json(
+            system_prompt=sys_p,
+            user_prompt=usr_p,
+            job_dir=str(c_dir),
+            sheets_dir=str(s_dir),
+            prefer_tier="low",
+        )
+
+        # Sanitize & guarantee 100% prefix-pure chronological groups across V1..Vn
+        all_usable = {s["shot_id"]: s for s in (merged_catalog.get("shots") or []) if s.get("usable")}
+        prof = raw.get("content_profile") if isinstance(raw, dict) and isinstance(raw.get("content_profile"), dict) else {}
+        unusable_set = {sid for sid in (prof.get("unusable_shot_ids") or []) if sid in all_usable}
+
+        raw_groups = raw.get("shot_groups") if isinstance(raw, dict) and isinstance(raw.get("shot_groups"), list) else []
+        clean_groups: list[dict[str, Any]] = []
+        covered_vids: set[int] = set()
+        title_by_idx = {m["order"]: m["title"][:60] for m in source_meta_list}
+
+        for g in raw_groups:
+            if not isinstance(g, dict) or g.get("is_junk_or_promo"):
+                continue
+            sids = [sid for sid in (g.get("shot_ids") or []) if sid in all_usable and sid not in unusable_set]
+            if not sids:
+                continue
+            # Lock every group to its dominant video prefix Vk_ (never mix V1 & V2!)
+            pref_counts: dict[str, int] = {}
+            for sid in sids:
+                pf = sid.split("_")[0] if "_" in sid else ""
+                pref_counts[pf] = pref_counts.get(pf, 0) + 1
+            dom_pref = max(pref_counts, key=pref_counts.get)
+            sids = sorted(
+                [sid for sid in sids if sid.startswith(dom_pref + "_")],
+                key=lambda sid: float(all_usable[sid]["start"]),
+            )
+            if not sids:
+                continue
+            try:
+                src_idx = int(dom_pref[1:])
+            except Exception:
+                src_idx = int(all_usable[sids[0]].get("source_index") or 1)
+            covered_vids.add(src_idx)
+            starts = [float(all_usable[sid]["start"]) for sid in sids]
+            ends = [float(all_usable[sid]["end"]) for sid in sids]
+            v_app = int(max(1, min(10, int(g.get("visual_appeal") or g.get("intensity") or 7))))
+            inten = int(max(1, min(10, int(g.get("intensity") or 6))))
+            peak_score = round(v_app * 0.65 + inten * 0.35, 1)
+            tier = "S" if peak_score >= 8.0 else ("A" if peak_score >= 6.5 else "B")
+            vis_txt = str(g.get("visual_summary") or "").strip()
+            if not vis_txt.startswith(f"[Video {src_idx}]"):
+                vis_txt = f"[Video {src_idx}] {vis_txt}"
+            clean_groups.append({
+                "group_id": 0,
+                "source_index": src_idx,
+                "source_title": title_by_idx.get(src_idx, f"Video {src_idx}"),
+                "shot_ids": sids,
+                "start": round(min(starts), 2),
+                "end": round(max(ends), 2),
+                "total_dur": round(sum(float(all_usable[sid]["duration"]) for sid in sids), 2),
+                "visual_summary": vis_txt,
+                "story_meaning": str(g.get("story_meaning") or "").strip(),
+                "visual_appeal": v_app,
+                "intensity": inten,
+                "peak_score": peak_score,
+                "tier": tier,
+                "mood": str(g.get("mood") or "dramatic").strip().lower(),
+                "best_quote": {},
+            })
+
+        # Ensure NO video V1..Vn is ever dropped even if AI skipped one
+        for m in source_meta_list:
+            v_idx = m["order"]
+            if v_idx in covered_vids:
+                continue
+            v_shots = [
+                s for s in (merged_catalog.get("shots") or [])
+                if s.get("usable") and int(s.get("source_index") or 0) == v_idx and s["shot_id"] not in unusable_set
+            ]
+            if not v_shots:
+                continue
+            mid = max(1, len(v_shots) // 2)
+            for chunk in (v_shots[:mid], v_shots[mid:]):
+                if not chunk:
+                    continue
+                sids = [s["shot_id"] for s in chunk]
+                clean_groups.append({
+                    "group_id": 0,
+                    "source_index": v_idx,
+                    "source_title": title_by_idx.get(v_idx, f"Video {v_idx}"),
+                    "shot_ids": sids,
+                    "start": round(float(chunk[0]["start"]), 2),
+                    "end": round(float(chunk[-1]["end"]), 2),
+                    "total_dur": round(sum(float(s["duration"]) for s in chunk), 2),
+                    "visual_summary": f"[Video {v_idx}] {m['title'][:60]}",
+                    "story_meaning": "Diễn biến chính của video.",
+                    "visual_appeal": 7,
+                    "intensity": 7,
+                    "peak_score": 7.0,
+                    "tier": "A",
+                    "mood": "dramatic",
+                    "best_quote": {},
+                })
+
+        # Sort strictly V1 -> V2 -> ... -> Vn, chronological inside each video
+        clean_groups.sort(key=lambda g: (int(g.get("source_index") or 0), float(g.get("start") or 0.0)))
+        for gi, g in enumerate(clean_groups, start=1):
+            g["group_id"] = gi
+
+        # Prioritize V1_ hooks first for Link #1 Primary Hook rule
+        raw_hooks = [sid for sid in (prof.get("best_hook_shot_ids") or []) if sid in all_usable and sid not in unusable_set]
+        v1_hooks = [sid for sid in raw_hooks if sid.startswith("V1_")]
+        other_hooks = [sid for sid in raw_hooks if not sid.startswith("V1_")]
+        if not v1_hooks:
+            v1_g = [g for g in clean_groups if g.get("source_index") == 1 and g.get("shot_ids")]
+            if v1_g:
+                v1_hooks = [v1_g[-1]["shot_ids"][-1]]
+        merged_hooks = (v1_hooks[:4] + other_hooks[:4])[:8]
+
+        source_summaries = [
+            {
+                "order": m["order"],
+                "video": f"V{m['order']}",
+                "role": "LINK HOOK CHÍNH + REVIEW ĐẦU TIÊN" if m["order"] == 1 else f"REVIEW THỨ #{m['order']}",
+                "title": m["title"][:80],
+                "premise": "",
+                "duration_sec": round(float(m["duration_sec"]), 1),
+            }
+            for m in source_meta_list
+        ]
+
+        merged_prof = dict(prof)
+        merged_prof["narrative_mode"] = "non_linear"
+        merged_prof["best_hook_shot_ids"] = merged_hooks
+        merged_prof["unusable_shot_ids"] = sorted(unusable_set)
+        merged_prof["core_premise"] = str(prof.get("core_premise") or "").strip() or (
+            f"Tổng hợp tinh hoa từ {n_vids} video cùng chủ đề: "
+            + " | ".join(f"V{m['order']}: {m['title'][:50]}" for m in source_meta_list)
+        )
+
+        result = {
+            "schema_version": 3,
+            "duration_sec": round(total_dur, 2),
+            "narrative_mode": "non_linear",
+            "content_profile": merged_prof,
+            "shot_groups": clean_groups,
+            "multi_source_info": {
+                "count": n_vids,
+                "primary_hook_prefix": "V1_",
+                "strict_source_order": True,
+                "sources": source_summaries,
+            },
+        }
+        atomic_write_json(cache_file, result)
+        atomic_write_json(c_dir / "merged_comprehension.json", result)
+        logger.info(
+            "✅ [Packed Pass 1] Hoàn tất 1 lượt gọi AI cho %d video: %d nhóm cảnh sạch (V1→V%d).",
+            n_vids,
+            len(clean_groups),
+            n_vids,
+        )
+        return result
