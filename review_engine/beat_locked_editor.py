@@ -1356,7 +1356,7 @@ class BeatLockedEditor:
         post_af_parts: list[str] = ["aresample=48000"]
         if has_speed:
             post_af_parts.append(f"atempo={eff_speed:.4f}")
-            post_af_parts.append("asetpts=PTS-STARTPTS")
+            post_af_parts.append("asetpts=N/SR/TB")
         if has_vol:
             post_af_parts.append(f"volume={eff_vol_pct / 100.0:.3f}")
         post_af_parts.append("alimiter=limit=0.95:level=disabled:attack=3:release=50")
@@ -1411,23 +1411,33 @@ class BeatLockedEditor:
                 v_graph_parts.append(f"[0:v]{','.join(vf_all)}[vout]")
                 v_map = "[vout]"
 
-        cmd_final = ["ffmpeg", "-y", "-i", str(raw_master)]
+        # Stage A: Clean audio-only master (loudnorm + optional BGM + 48kHz + atempo + volume + anti-clip limiter)
+        # Running audio in its own pass avoids FFmpeg filtergraph muxing-queue truncation when video & loudnorm+atempo share 1 graph!
+        master_audio_m4a = job_path / "master_audio_post.m4a"
+        cmd_audio = ["ffmpeg", "-y", "-i", str(raw_master)]
         if has_bgm:
-            cmd_final += ["-i", str(bgm_path)]
+            cmd_audio += ["-i", str(bgm_path)]
             af = (
                 f"[0:a]loudnorm=I={target_lufs:.1f}:TP=-1.5:LRA=11[vox];"
                 f"[1:a]volume={bgm_vol_db:.1f}dB,atrim=0:{total_dur:.3f}[bgm];"
                 f"[vox][bgm]amix=inputs=2:duration=first:dropout_transition=2{post_af_suffix}[aout]"
             )
-            fc = ";".join(v_graph_parts + [af])
-            cmd_final += ["-filter_complex", fc, "-map", v_map, "-map", "[aout]"]
+            cmd_audio += ["-vn", "-filter_complex", af, "-map", "[aout]"]
         else:
             af = f"[0:a]loudnorm=I={target_lufs:.1f}:TP=-1.5:LRA=11{post_af_suffix}[aout]"
-            fc = ";".join(v_graph_parts + [af])
-            cmd_final += ["-filter_complex", fc, "-map", v_map, "-map", "[aout]"]
+            cmd_audio += ["-vn", "-filter_complex", af, "-map", "[aout]"]
+        cmd_audio += ["-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k", str(master_audio_m4a)]
+        _run_ffmpeg(cmd_audio, label="final_master_audio")
+
+        # Stage B: Clean GPU video master + stream-copy the pre-mastered 100%-synced audio
+        cmd_final = ["ffmpeg", "-y", "-i", str(raw_master), "-i", str(master_audio_m4a)]
+        if v_graph_parts:
+            cmd_final += ["-filter_complex", ";".join(v_graph_parts), "-map", v_map, "-map", "1:a:0"]
+        else:
+            cmd_final += ["-map", "0:v:0", "-map", "1:a:0"]
 
         cmd_final += self._encoder_args() + [
-            "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k",
+            "-c:a", "copy",
             "-movflags", "+faststart",
             str(out_mp4_path),
         ]
