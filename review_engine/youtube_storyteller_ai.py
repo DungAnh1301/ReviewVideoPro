@@ -386,9 +386,9 @@ TRẢ VỀ JSON:
         profile = comprehension.get("content_profile") or {}
 
         beat_len_rule = {
-            "sports": "12–20 từ (≈ 3–4.5 giây, nhịp dồn dập bùng nổ kiểu bình luận thể thao/highlight)",
-            "cinematic": "20–32 từ (≈ 5–8 giây, nhịp chậm rãi điện ảnh giàu cảm xúc)",
-        }.get((pacing_preset or "review").lower(), "16–28 từ (≈ 4–7 giây, nhịp YouTube review chuẩn)")
+            "sports": "10–16 từ (≈ 2.5–4 giây, nhịp dồn dập bùng nổ kiểu TikTok/highlight)",
+            "cinematic": "18–26 từ (≈ 4.5–6.5 giây, nhịp điện ảnh giàu cảm xúc)",
+        }.get((pacing_preset or "review").lower(), "12–20 từ (≈ 3.5–5.5 giây, nhịp TikTok/YouTube ngắn gọn, dứt khoát, KHÔNG lan man dài dòng!)")
 
         order_rule = (
             "CHẾ ĐỘ TUYỂN CHỌN CẢNH HAY (NON-LINEAR): TUYỆT ĐỐI KHÔNG cần đi theo thứ tự thời gian gốc! "
@@ -450,8 +450,10 @@ TRẢ VỀ JSON:
             "   - Khi hình chiếu hành động cụ thể → lời dẫn kể đúng điều đang xảy ra trên màn hình.\n"
             "   - Khi cần kể bối cảnh hoặc suy nghĩ → chọn hình gợi đúng nhân vật/tình huống, TUYỆT ĐỐI không nói như thể hình đang chiếu chi tiết không có trong shot.\n"
             "   - Mọi Beat chỉ chọn 1–3 `shot_ids` có thật từ `shot_groups` (không bịa mã shot, không bịa chi tiết trái `shot_groups`).\n"
-            "3. VĂN NÓI THÍCH NGHI CHỦ ĐỀ (KHÔNG MÁY MÓC, KHÔNG MÙI AI):\n"
+            "3. VĂN NÓI CUỐN HÚT, CẤM MÔ TẢ KIỂU CAMERA AN NINH (CCTV) NHÀM CHÁN:\n"
             f"{tone_block}\n"
+            "   - ❌ CẤM TUYỆT ĐỐI kiểu đọc mô tả đồ vật khô khan ('Green gloves fill the frame', 'She holds position', 'Another ear, another placement', 'A moment later she lifts her head').\n"
+            "   - ✅ VIẾT NHƯ NGƯỜI THẬT KỂ CHUYỆN TRIỆU VIEW: đánh thẳng vào CẢM XÚC, ĐỘ KHÓ, NỖI SỢ/ĐAU, SỰ BẤT NGỜ và CÚ LẬT LÚC XEM KẾT QUẢ! Mỗi Beat ngắn gọn, có lực, có câu chuyển tò mò sang Beat tiếp theo.\n"
             "   - Thay mọi thuật ngữ y học/kỹ thuật khó hiểu bằng lời bình dân; CẤM từ AI sáo rỗng: unstoppable, titan, obliterating, relentless, agonizing, deafening, demolition force, delve, testament, breathtaking, jaw-dropping, in a split second.\n"
             "4. ĐA DẠNG NHỊP CÂU (BURSTINESS): Tránh lặp khuôn 'Doing X, Y happens'. Đan xen linh hoạt câu ngắn tạo điểm nhấn với câu kể tròn ý theo nhịp tự nhiên của cảnh.\n"
             "Chỉ trả về JSON hợp lệ."
