@@ -1431,9 +1431,12 @@ class ReviewVideoApp(QMainWindow):
         self.btn_test_codex = QPushButton("🧪 Kiểm tra Codex CLI")
         self.btn_test_codex.setObjectName("PrimaryBtn")
         self.btn_test_codex.clicked.connect(self._test_codex_cli)
+        self.btn_install_codex = QPushButton("⬇ Cài / Cập nhật Codex CLI")
+        self.btn_install_codex.clicked.connect(lambda: self._install_cli_tool("codex"))
         btn_sync_now = QPushButton("🔄 Đồng bộ Cloud ngay")
         btn_sync_now.clicked.connect(lambda: self._run_cloud_sync(mode="pull", silent=False, force_cookie=False))
         cdx_row.addWidget(self.btn_test_codex)
+        cdx_row.addWidget(self.btn_install_codex)
         cdx_row.addWidget(btn_sync_now)
         cdx_row.addStretch()
         cdx_v.addLayout(cdx_row)
@@ -1444,7 +1447,7 @@ class ReviewVideoApp(QMainWindow):
         cl_v = QVBoxLayout(self.claude_panel)
         cl_v.setContentsMargins(0, 6, 0, 0)
         cl_v.setSpacing(8)
-        claude_exe = _LLMCheck.find_claude_executable() or "Chưa cài (`npm install -g @anthropic-ai/claude-code`)"
+        claude_exe = _LLMCheck.find_claude_executable() or "Chưa cài (bấm ⬇ Cài Claude CLI bên dưới)"
         saved_cl_cnt = len([k for k in (self.cfg.get("claude_api_keys") or []) if str(k).strip()])
         self.lbl_claude_status = _lbl(
             f"CLI: {claude_exe}  •  Cloud Keys (tab CLAUDE_KEYS): {saved_cl_cnt} key sẵn sàng",
@@ -1456,9 +1459,12 @@ class ReviewVideoApp(QMainWindow):
         self.btn_test_claude = QPushButton("🧪 Kiểm tra Claude Code")
         self.btn_test_claude.setObjectName("PrimaryBtn")
         self.btn_test_claude.clicked.connect(self._test_claude_cli)
+        self.btn_install_claude = QPushButton("⬇ Cài / Cập nhật Claude CLI")
+        self.btn_install_claude.clicked.connect(lambda: self._install_cli_tool("claude"))
         btn_sync_cl = QPushButton("🔄 Đồng bộ Cloud ngay")
         btn_sync_cl.clicked.connect(lambda: self._run_cloud_sync(mode="pull", silent=False, force_cookie=False))
         cl_row.addWidget(self.btn_test_claude)
+        cl_row.addWidget(self.btn_install_claude)
         cl_row.addWidget(btn_sync_cl)
         cl_row.addStretch()
         cl_v.addLayout(cl_row)
@@ -2170,6 +2176,46 @@ class ReviewVideoApp(QMainWindow):
             self.lbl_claude_status.setText(f"🔴 {msg}")
             self.lbl_claude_status.setStyleSheet("color: #f87171; font-size: 12px; font-weight: 600;")
             QMessageBox.warning(self, "Lỗi Claude Code", msg)
+
+    def _install_cli_tool(self, tool_kind: str):
+        if getattr(self, "_cli_inst_worker", None) and self._cli_inst_worker.isRunning():
+            return
+        is_codex = (tool_kind == "codex")
+        btn = self.btn_install_codex if is_codex else self.btn_install_claude
+        lbl = self.lbl_codex_status if is_codex else self.lbl_claude_status
+        title = "Codex CLI" if is_codex else "Claude Code CLI"
+        btn.setEnabled(False)
+        btn.setText("⏳ Đang cài đặt...")
+        lbl.setText(f"⏳ Đang tự cài {title} (tự cài Node.js nếu máy mới chưa có)...")
+        lbl.setStyleSheet("color: #93c5fd; font-size: 12px; font-weight: 600;")
+
+        class _CliInstallWorker(QThread):
+            done = Signal(bool, str)
+
+            def __init__(self, kind: str):
+                super().__init__()
+                self.kind = kind
+
+            def run(self):
+                from review_engine.llm_client import LLMClient
+                ok, msg = LLMClient.install_node_cli_tool(self.kind)
+                self.done.emit(ok, msg)
+
+        def _on_done(ok: bool, msg: str):
+            btn.setEnabled(True)
+            btn.setText("⬇ Cài / Cập nhật Codex CLI" if is_codex else "⬇ Cài / Cập nhật Claude CLI")
+            if ok:
+                lbl.setText(f"🟢 {msg.splitlines()[0]}")
+                lbl.setStyleSheet("color: #34d399; font-size: 12px; font-weight: 600;")
+                QMessageBox.information(self, f"Cài {title} thành công", f"✅ {msg}")
+            else:
+                lbl.setText(f"🔴 {msg}")
+                lbl.setStyleSheet("color: #f87171; font-size: 12px; font-weight: 600;")
+                QMessageBox.warning(self, f"Lỗi cài {title}", msg)
+
+        self._cli_inst_worker = _CliInstallWorker(tool_kind)
+        self._cli_inst_worker.done.connect(_on_done)
+        self._cli_inst_worker.start()
 
     def _open_codex_config(self):
         cfg_file = Path.home() / ".codex" / "config.toml"
