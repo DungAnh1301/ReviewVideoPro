@@ -1646,7 +1646,9 @@ class ReviewVideoApp(QMainWindow):
         )
 
     def _save_video_config(self, silent: bool = False):
+        self.cfg = load_config()
         h_idx = max(0, self.hook_grp.checkedId())
+        self.cfg["ai_backend"] = self._current_ai_backend()
         self.cfg["default_country_locale"] = self.cmb_country.currentData() or "en-US"
         self.cfg["default_duration_percent"] = int(self.spn_pct.value())
         self.cfg["default_auto_channel_extra_count"] = int(self.spn_auto_extra.value())
@@ -2154,6 +2156,7 @@ class ReviewVideoApp(QMainWindow):
         if hasattr(self, "claude_panel"):
             self.claude_panel.setVisible(is_claude)
         if save_now:
+            self.cfg = load_config()
             self.cfg["ai_backend"] = "codex" if is_codex else ("claude" if is_claude else "agy")
             save_config(self.cfg)
         if is_codex:

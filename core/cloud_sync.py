@@ -125,6 +125,8 @@ def pull_cloud_state(
     claude_keys = [str(k).strip() for k in (data.get("claude_keys") or []) if str(k).strip()]
     cookies = [c for c in (data.get("cookies") or []) if isinstance(c, dict) and c.get("cookie_gz_b64")]
 
+    # Re-load latest config right before saving so a slow HTTP sync NEVER overwrites user clicks (e.g., switching ai_backend)!
+    cfg = load_config()
     changed = False
     if api_keys:
         cfg["codex_api_keys"] = api_keys
