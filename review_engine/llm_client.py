@@ -729,7 +729,7 @@ class LLMClient:
                     errors="replace",
                     creationflags=creationflags,
                 )
-                cancel_manager.register_process(proc)
+                cancel_manager.register_proc(proc)
                 try:
                     p_out, p_err = proc.communicate(input=full_prompt, timeout=360)
                 except subprocess.TimeoutExpired:
@@ -737,7 +737,7 @@ class LLMClient:
                     proc.communicate()
                     raise RuntimeError("Claude Code CLI quá thời gian chờ (360s).")
                 finally:
-                    cancel_manager.unregister_process(proc)
+                    cancel_manager.unregister_proc(proc)
 
                 if cancel_manager.is_cancelled():
                     raise InterruptedError("Người dùng đã bấm DỪNG tác vụ.")
