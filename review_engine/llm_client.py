@@ -1,0 +1,619 @@
+"""Unified LLM / Vision CLI client (Antigravity CLI primary, Gemini/OpenAI fallback).
+
+Supports per-pass model tiering (`prefer_tier="high"` for short creative editorial
+planning, `prefer_tier="low"` for multimodal shot-sheet analysis and long JSON
+Micro-Beat generation so runs stay fast and never stall).
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import subprocess
+import time
+from pathlib import Path
+from typing import Any
+
+import core  # ensures sys.path
+from core.antigravity_processor import AntigravityProcessor
+from core.config_manager import load_config
+
+logger = logging.getLogger("LLMClient")
+
+
+def extract_json_object(raw_text: str) -> Any:
+    """Robustly extract the first valid JSON object or array from an LLM response."""
+    if not raw_text:
+        raise ValueError("Phản hồi AI bị rỗng.")
+    text = raw_text.strip()
+
+    fence = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", text, re.IGNORECASE)
+    if fence:
+        candidate = fence.group(1).strip()
+        try:
+            return json.loads(candidate)
+        except json.JSONDecodeError:
+            text = candidate
+
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        pass
+
+    for open_ch, close_ch in (("{", "}"), ("[", "]")):
+        start = text.find(open_ch)
+        end = text.rfind(close_ch)
+        if start != -1 and end > start:
+            snippet = text[start : end + 1]
+            try:
+                return json.loads(snippet)
+            except json.JSONDecodeError:
+                fixed = re.sub(r",\s*([}\]])", r"\1", snippet)
+                try:
+                    return json.loads(fixed)
+                except json.JSONDecodeError:
+                    continue
+
+    raise ValueError(f"Không trích xuất được JSON hợp lệ từ phản hồi AI:\n{text[:600]}")
+
+
+class LLMClient:
+    """Thin wrapper over Antigravity CLI (`agy`) with per-pass tiering and API fallback."""
+
+    _codex_key_idx: int = 0
+
+    def __init__(self, backend: str = ""):
+        self.cfg = load_config()
+        self.backend = (backend or self.cfg.get("ai_backend") or "agy").strip().lower()
+
+    def ask_json(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        job_dir: str,
+        video_proxy_path: str = "",
+        sheets_dir: str = "",
+        prefer_tier: str = "low",
+        retries: int = 2,
+    ) -> Any:
+        last_err: Exception | None = None
+        for attempt in range(1, retries + 1):
+            try:
+                raw = self.ask_text(
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    job_dir=job_dir,
+                    video_proxy_path=video_proxy_path,
+                    sheets_dir=sheets_dir,
+                    prefer_tier=prefer_tier,
+                )
+                return extract_json_object(raw)
+            except Exception as exc:
+                last_err = exc
+                logger.warning("LLM JSON parse/call thất bại (lần %d/%d): %s", attempt, retries, exc)
+                if attempt < retries:
+                    user_prompt = (
+                        f"{user_prompt}\n\n"
+                        "LƯU Ý QUAN TRỌNG: Lần trước phản hồi không phải JSON hợp lệ. "
+                        "Chỉ trả về DUY NHẤT một JSON object hợp lệ, không thêm lời giải thích."
+                    )
+        raise RuntimeError(f"Không gọi được AI hoặc JSON lỗi sau {retries} lần: {last_err}")
+
+    def ask_text(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        job_dir: str,
+        video_proxy_path: str = "",
+        sheets_dir: str = "",
+        prefer_tier: str = "low",
+    ) -> str:
+        if self.backend == "agy":
+            if sheets_dir and os.path.isdir(sheets_dir):
+                return self._analyze_shot_sheets_via_agy(system_prompt, user_prompt, sheets_dir, prefer_tier=prefer_tier)
+            if video_proxy_path:
+                return AntigravityProcessor.analyze_local_video(
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    job_dir=job_dir,
+                    video_path=video_proxy_path,
+                )
+            return AntigravityProcessor.analyze_prompt(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                job_dir=job_dir,
+                prefer_tier=prefer_tier,
+            )
+
+        if self.backend == "codex":
+            return self._call_codex_cli(system_prompt, user_prompt, job_dir=job_dir, sheets_dir=sheets_dir, prefer_tier=prefer_tier)
+        if self.backend == "gemini":
+            return self._call_gemini_rest(system_prompt, user_prompt)
+        if self.backend == "openai":
+            return self._call_openai_rest(system_prompt, user_prompt, sheets_dir=sheets_dir)
+
+        raise ValueError(f"AI backend không hỗ trợ: {self.backend}")
+
+    @staticmethod
+    def _analyze_shot_sheets_via_agy(system_prompt: str, user_prompt: str, sheets_dir: str, prefer_tier: str = "low") -> str:
+        """Send 5x5 labeled Shot Contact Sheets (S001..Sxxx) directly to Antigravity CLI."""
+        exe = AntigravityProcessor.ensure_installed()
+        sdir = Path(sheets_dir).resolve()
+        sheet_files = sorted(f.name for f in sdir.glob("shot_sheet_*.jpg"))
+        req_file = sdir / "agy_shot_request.txt"
+        body = (
+            f"SHOT CONTACT SHEETS ({len(sheet_files)} high-res 5x5 grids): {', '.join(sheet_files)}\n"
+            "Each cell is labeled [Sxxx | mm:ss | duration] representing ONE atomic visual shot.\n"
+            "Also inspect 'shot_timeline.txt' in this directory for exact shot timestamps & dialogue.\n"
+            "Do NOT edit files or run commands. Return ONLY the requested JSON.\n\n"
+            f"SYSTEM:\n{system_prompt}\n\nUSER:\n{user_prompt}\n"
+        )
+        req_file.write_text(body, encoding="utf-8")
+
+        short_prompt = (
+            f"Read agy_shot_request.txt, inspect shot_timeline.txt and the 5x5 shot contact sheets "
+            f"({sheet_files[0]} to {sheet_files[-1]}) to understand every visual shot S001..Sxxx. "
+            "Return ONLY the required JSON immediately."
+            if sheet_files
+            else "Read agy_shot_request.txt and shot_timeline.txt, and return ONLY the required JSON."
+        )
+
+        profiles = AntigravityProcessor.get_candidate_profiles(frame_count=250, prefer_tier=prefer_tier)
+        last_err: Exception | None = None
+        for attempt in range(1, min(4, len(profiles)) + 1):
+            prof = profiles[(attempt - 1) % len(profiles)]
+            cmd = AntigravityProcessor.build_print_command(
+                exe=exe,
+                prompt=short_prompt,
+                model_name=prof["model"],
+                effort=prof.get("effort", ""),
+                add_dir=str(sdir),
+            )
+            logger.info("🎬 [AGY SHOT SHEETS] Gửi %d lưới 5×5 tới %s...", len(sheet_files), prof["label"])
+            try:
+                from core import cancel_manager
+
+                cancel_manager.check_cancelled()
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=str(sdir),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    creationflags=0x08000000 if os.name == "nt" else 0,
+                )
+                cancel_manager.register_proc(proc)
+                try:
+                    p_out, p_err = proc.communicate(timeout=480)
+                finally:
+                    cancel_manager.unregister_proc(proc)
+                cancel_manager.check_cancelled()
+                if proc.returncode != 0:
+                    raise RuntimeError((p_err or p_out or "agy error")[-800:])
+                raw = (p_out or "").strip()
+                if not raw:
+                    raise RuntimeError("agy trả về rỗng.")
+                try:
+                    env = json.loads(raw)
+                    if isinstance(env, dict):
+                        if env.get("status") and env.get("status") != "SUCCESS":
+                            raise RuntimeError(str(env.get("error") or env.get("status")))
+                        for k in ("result", "response", "content", "text", "output"):
+                            v = env.get(k)
+                            if isinstance(v, str) and v.strip():
+                                raw = v.strip()
+                                break
+                except json.JSONDecodeError:
+                    pass
+                logger.info("✅ [AGY SHOT SHEETS] Phân tích xong (%d ký tự).", len(raw))
+                return raw
+            except Exception as exc:
+                last_err = exc
+                logger.warning("⚠️ [AGY SHOT SHEETS] Thử lại (%d): %s", attempt, exc)
+                time.sleep(2.0)
+        raise last_err or RuntimeError("Phân tích Shot Contact Sheets thất bại.")
+
+    @staticmethod
+    def find_codex_executable() -> str:
+        """Locate the installed official OpenAI Codex CLI binary (`codex` / `codex.cmd`)."""
+        import shutil
+
+        cands = [
+            shutil.which("codex") or "",
+            shutil.which("codex.cmd") or "",
+            os.path.join(os.environ.get("APPDATA", ""), "npm", "codex.cmd"),
+            os.path.join(os.environ.get("APPDATA", ""), "npm", "codex"),
+        ]
+        for c in cands:
+            if c and os.path.isfile(c):
+                return os.path.abspath(c)
+        return ""
+
+    def _call_codex_cli(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        job_dir: str = "",
+        sheets_dir: str = "",
+        prefer_tier: str = "low",
+    ) -> str:
+        """Run non-interactive `codex exec` using the user's `~/.codex/config.toml` (supports Vision `-i`)."""
+        import tempfile
+        import uuid
+
+        exe = self.find_codex_executable()
+        if not exe:
+            raise RuntimeError(
+                "Chưa cài Codex CLI trên máy. Chạy `npm install -g @openai/codex` rồi thử lại."
+            )
+
+        work_dir = Path(sheets_dir).resolve() if (sheets_dir and os.path.isdir(sheets_dir)) else (
+            Path(job_dir).resolve() if (job_dir and os.path.isdir(job_dir)) else Path(tempfile.gettempdir())
+        )
+        out_file = Path(tempfile.gettempdir()) / f"codex_out_{uuid.uuid4().hex[:10]}.txt"
+
+        sheet_paths: list[str] = []
+        tmp_resized_sheets: list[Path] = []
+        timeline_txt = ""
+        if sheets_dir and os.path.isdir(sheets_dir):
+            sdir = Path(sheets_dir).resolve()
+            raw_sheets = sorted(sdir.glob("shot_sheet_*.jpg"))[:8]
+            # When sending multiple 5x5 grids to Codex Vision, downscale gently to 1280x720 (Q82)
+            # so labels stay crisp while cutting Vision payload & latency by ~60% (prevents 300s timeouts!).
+            if len(raw_sheets) >= 2:
+                try:
+                    from PIL import Image
+                    for sf in raw_sheets:
+                        with Image.open(sf) as im:
+                            if im.width > 1280:
+                                nh = max(2, int(round(im.height * (1280.0 / im.width))))
+                                im_r = im.resize((1280, nh), Image.Resampling.LANCZOS)
+                                dst_tmp = Path(tempfile.gettempdir()) / f"cdx_{uuid.uuid4().hex[:8]}_{sf.name}"
+                                im_r.save(dst_tmp, "JPEG", quality=82)
+                                tmp_resized_sheets.append(dst_tmp)
+                                sheet_paths.append(str(dst_tmp))
+                            else:
+                                sheet_paths.append(str(sf))
+                except Exception:
+                    sheet_paths = [str(p) for p in raw_sheets]
+            else:
+                sheet_paths = [str(p) for p in raw_sheets]
+            tl_file = sdir / "shot_timeline.txt"
+            if tl_file.is_file():
+                try:
+                    timeline_txt = tl_file.read_text(encoding="utf-8", errors="replace")[:28000]
+                except Exception:
+                    timeline_txt = ""
+
+        header_parts = [
+            "You are an AI assistant for video analysis and storytelling.",
+            "Do NOT edit files or run shell commands. Return ONLY the required valid JSON immediately.",
+        ]
+        if sheet_paths:
+            header_parts.append(
+                f"ATTACHED SHOT CONTACT SHEETS ({len(sheet_paths)} 5x5 grids): "
+                "Each cell is labeled [Sxxx | mm:ss | duration] representing ONE atomic visual shot."
+            )
+        if timeline_txt:
+            header_parts.append(f"\nSHOT TIMELINE & DIALOGUE:\n{timeline_txt}")
+
+        full_prompt = (
+            "\n".join(header_parts)
+            + f"\n\nSYSTEM INSTRUCTIONS:\n{system_prompt}\n\nUSER INPUT:\n{user_prompt}\n"
+        )
+
+        reasoning_effort = "low" if (prefer_tier or "low").lower() == "low" else "medium"
+        base_cmd = [
+            exe, "exec",
+            "--skip-git-repo-check",
+            "--ephemeral",
+            "-s", "read-only",
+            "-c", f'model_reasoning_effort="{reasoning_effort}"',
+            "-o", str(out_file),
+        ]
+        for sp in sheet_paths:
+            base_cmd += ["-i", sp]
+
+        # Reload latest config to pick up any multi-key list added in Settings
+        self.cfg = load_config()
+        raw_keys = self.cfg.get("codex_api_keys") or []
+        if isinstance(raw_keys, str):
+            codex_keys = [ln.strip() for ln in raw_keys.splitlines() if ln.strip()]
+        else:
+            codex_keys = [str(k).strip() for k in raw_keys if str(k).strip()]
+
+        # Build key rotation schedule: either user's multi-key pool or [None] (use ~/.codex/config.toml)
+        if codex_keys:
+            start_i = LLMClient._codex_key_idx % len(codex_keys)
+            key_schedule: list[tuple[int, str | None]] = [
+                ((start_i + off) % len(codex_keys), codex_keys[(start_i + off) % len(codex_keys)])
+                for off in range(len(codex_keys))
+            ]
+        else:
+            key_schedule = [(0, None), (0, None)]
+
+        if sheet_paths:
+            logger.info("🧠 [CODEX CLI VISION] Gửi %d lưới 5×5 tới Codex CLI...", len(sheet_paths))
+        else:
+            logger.info("🧠 [CODEX CLI] Gửi yêu cầu tới Codex CLI...")
+
+        from core import cancel_manager
+
+        last_err: Exception | None = None
+        total_tries = len(key_schedule)
+        for try_num, (k_idx, key_val) in enumerate(key_schedule, start=1):
+            cmd = list(base_cmd)
+            if key_val:
+                safe_k = key_val.replace("\\", "\\\\").replace('"', '\\"')
+                cmd += ["-c", f'model_providers.OpenAI.experimental_bearer_token="{safe_k}"']
+            cmd.append("-")  # read full prompt from stdin (avoids Windows CLI length limits)
+
+            try:
+                cancel_manager.check_cancelled()
+                if out_file.is_file():
+                    try:
+                        out_file.unlink()
+                    except OSError:
+                        pass
+                if key_val and len(codex_keys) > 1:
+                    logger.info("🔑 [CODEX CLI] Đang dùng Key #%d/%d (...%s)", k_idx + 1, len(codex_keys), key_val[-6:])
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=str(work_dir),
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    creationflags=0x08000000 if os.name == "nt" else 0,
+                )
+                cancel_manager.register_proc(proc)
+                try:
+                    p_out, p_err = proc.communicate(input=full_prompt, timeout=480)
+                except subprocess.TimeoutExpired:
+                    try:
+                        proc.kill()
+                        proc.communicate(timeout=5)
+                    except Exception:
+                        pass
+                    raise RuntimeError("Codex CLI quá thời gian chờ (timeout 480s / 8 phút).")
+                finally:
+                    cancel_manager.unregister_proc(proc)
+                cancel_manager.check_cancelled()
+
+                if proc.returncode != 0:
+                    detail = (p_err or p_out or "codex exec error").strip()
+                    raise RuntimeError(f"Codex CLI lỗi (code {proc.returncode}): {detail[-900:]}")
+
+                raw = ""
+                if out_file.is_file():
+                    raw = out_file.read_text(encoding="utf-8", errors="replace").strip()
+                    try:
+                        out_file.unlink()
+                    except OSError:
+                        pass
+                if not raw:
+                    raw = (p_out or "").strip()
+                if not raw:
+                    raise RuntimeError("Codex CLI trả về kết quả rỗng.")
+
+                if codex_keys:
+                    LLMClient._codex_key_idx = k_idx
+                for tp in tmp_resized_sheets:
+                    try:
+                        tp.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                logger.info("✅ [CODEX CLI] Hoàn tất (%d ký tự).", len(raw))
+                return raw
+            except Exception as exc:
+                last_err = exc
+                if try_num < total_tries:
+                    if codex_keys and len(codex_keys) > 1:
+                        err_l = str(exc).lower()
+                        if key_val and any(w in err_l for w in ("401", "402", "insufficient", "quota", "balance", "unauthorized", "invalid_api_key")):
+                            import threading
+                            from core import cloud_sync
+                            threading.Thread(target=cloud_sync.report_dead_api_key, args=(key_val,), daemon=True).start()
+                        nxt_idx = key_schedule[try_num][0]
+                        LLMClient._codex_key_idx = nxt_idx
+                        logger.warning(
+                            "⚠️ [CODEX CLI] Key #%d lỗi/hết token (%s) → Tự động chuyển sang Key #%d/%d!",
+                            k_idx + 1,
+                            str(exc)[:180],
+                            nxt_idx + 1,
+                            len(codex_keys),
+                        )
+                    else:
+                        logger.warning("⚠️ [CODEX CLI] Thử lại (%d/%d): %s", try_num, total_tries, exc)
+                    time.sleep(1.5)
+                    continue
+                raise
+        raise last_err or RuntimeError("Codex CLI thất bại.")
+
+    @staticmethod
+    def test_codex_connection(override_keys: list[str] | None = None) -> tuple[bool, str]:
+        """Verify Codex CLI binary + `~/.codex/config.toml` (and optional multi-key pool) connectivity."""
+        import tempfile
+        import uuid
+
+        exe = LLMClient.find_codex_executable()
+        if not exe:
+            return False, "Chưa tìm thấy `codex` CLI trên máy (cài bằng `npm install -g @openai/codex`)."
+        keys = [k.strip() for k in (override_keys or []) if str(k).strip()]
+        test_list: list[tuple[int, str | None]] = (
+            [(i + 1, k) for i, k in enumerate(keys)] if keys else [(0, None)]
+        )
+        out_file = Path(tempfile.gettempdir()) / f"codex_test_{uuid.uuid4().hex[:8]}.txt"
+        last_err = ""
+        for k_num, k_val in test_list:
+            cmd = [exe, "exec", "--skip-git-repo-check", "--ephemeral", "-s", "read-only", "-o", str(out_file)]
+            if k_val:
+                safe_k = k_val.replace("\\", "\\\\").replace('"', '\\"')
+                cmd += ["-c", f'model_providers.OpenAI.experimental_bearer_token="{safe_k}"']
+            cmd.append("-")
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    input='Return ONLY valid JSON: {"ok": true}',
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=45,
+                    creationflags=0x08000000 if os.name == "nt" else 0,
+                )
+                if proc.returncode == 0:
+                    txt = out_file.read_text(encoding="utf-8", errors="replace").strip() if out_file.is_file() else ""
+                    try:
+                        out_file.unlink()
+                    except OSError:
+                        pass
+                    if keys:
+                        return True, f"Kết nối Codex CLI thành công bằng Key #{k_num}/{len(keys)} (...{k_val[-6:]})! Phản hồi: {txt[:100]}"
+                    return True, f"Kết nối Codex CLI thành công! Phản hồi: {txt[:120]}"
+                last_err = (proc.stderr or proc.stdout or "codex error").strip()[-300:]
+            except Exception as exc:
+                last_err = str(exc)
+        return False, f"Tất cả key Codex CLI đều lỗi: {last_err}"
+
+    def _call_gemini_rest(self, system_prompt: str, user_prompt: str) -> str:
+        import requests
+
+        api_key = str(self.cfg.get("gemini_api_key") or "").strip()
+        if not api_key:
+            raise RuntimeError("Thiếu gemini_api_key trong config.json.")
+        model = str(self.cfg.get("gemini_model") or "gemini-2.5-flash").strip()
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+        payload = {
+            "system_instruction": {"parts": [{"text": system_prompt}]},
+            "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+            "generationConfig": {"temperature": 0.7, "responseMimeType": "application/json"},
+        }
+        resp = requests.post(url, json=payload, timeout=180)
+        resp.raise_for_status()
+        data = resp.json()
+        return data["candidates"][0]["content"]["parts"][0]["text"]
+
+    def _call_openai_rest(self, system_prompt: str, user_prompt: str, sheets_dir: str = "") -> str:
+        import base64
+        import requests
+
+        self.cfg = load_config()
+        api_key = str(self.cfg.get("openai_api_key") or os.environ.get("OPENAI_API_KEY") or "").strip()
+        if not api_key:
+            raise RuntimeError("Thiếu OpenAI API Key — hãy vào Cài Đặt nhập ChatGPT API Key rồi lưu lại.")
+        model = str(self.cfg.get("openai_model") or "gpt-4.1-mini").strip()
+        base_url = str(self.cfg.get("openai_base_url") or "https://api.openai.com/v1").strip().rstrip("/")
+        url = f"{base_url}/chat/completions"
+        headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+
+        # Multimodal Vision support: attach 5x5 Shot Contact Sheets + shot_timeline.txt if sheets_dir provided
+        user_content: Any = user_prompt
+        sheet_count = 0
+        if sheets_dir and os.path.isdir(sheets_dir):
+            sdir = Path(sheets_dir).resolve()
+            sheet_files = sorted(sdir.glob("shot_sheet_*.jpg"))[:12]
+            timeline_txt = ""
+            tl_file = sdir / "shot_timeline.txt"
+            if tl_file.is_file():
+                try:
+                    timeline_txt = tl_file.read_text(encoding="utf-8", errors="replace")[:28000]
+                except Exception:
+                    timeline_txt = ""
+            parts: list[dict[str, Any]] = []
+            text_header = (
+                f"SHOT CONTACT SHEETS ({len(sheet_files)} 5x5 grids). "
+                "Each cell is labeled [Sxxx | mm:ss | duration] representing ONE atomic visual shot.\n"
+            )
+            if timeline_txt:
+                text_header += f"\nSHOT TIMELINE & DIALOGUE:\n{timeline_txt}\n\n"
+            parts.append({"type": "text", "text": text_header + user_prompt})
+            for sf in sheet_files:
+                try:
+                    b64 = base64.b64encode(sf.read_bytes()).decode("ascii")
+                    parts.append({
+                        "type": "image_url",
+                        "image_url": {"url": f"data:image/jpeg;base64,{b64}", "detail": "auto"},
+                    })
+                    sheet_count += 1
+                except Exception:
+                    continue
+            if sheet_count > 0:
+                user_content = parts
+
+        if sheet_count > 0:
+            logger.info("🤖 [CHATGPT VISION] Gửi %d lưới 5×5 tới %s...", sheet_count, model)
+        else:
+            logger.info("🤖 [CHATGPT API] Gửi yêu cầu tới %s...", model)
+
+        payload: dict[str, Any] = {
+            "model": model,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_content},
+            ],
+        }
+        # Reasoning models (o1/o3/gpt-5) may reject temperature; standard GPT-4o / 4.1 accept temperature=0.7
+        if not re.match(r"^(o[1-9]|gpt-5)", model.lower()):
+            payload["temperature"] = 0.7
+
+        last_err: Exception | None = None
+        for attempt in range(1, 4):
+            try:
+                resp = requests.post(url, headers=headers, json=payload, timeout=240)
+                if resp.status_code == 401:
+                    raise RuntimeError("OpenAI API Key không hợp lệ hoặc đã hết hạn (HTTP 401).")
+                if resp.status_code in (429, 500, 502, 503, 504) and attempt < 3:
+                    wait_s = 3.0 * attempt
+                    logger.warning("⚠️ [CHATGPT API] HTTP %d — thử lại sau %.0fs (%d/3)...", resp.status_code, wait_s, attempt)
+                    time.sleep(wait_s)
+                    continue
+                if resp.status_code >= 400:
+                    raise RuntimeError(f"ChatGPT API lỗi HTTP {resp.status_code}: {resp.text[:500]}")
+                data = resp.json()
+                txt = str(data["choices"][0]["message"]["content"] or "").strip()
+                if not txt:
+                    raise RuntimeError("ChatGPT API trả về nội dung rỗng.")
+                logger.info("✅ [CHATGPT API] Hoàn tất (%d ký tự).", len(txt))
+                return txt
+            except Exception as exc:
+                last_err = exc
+                if attempt < 3 and "401" not in str(exc):
+                    time.sleep(2.0 * attempt)
+                    continue
+                raise
+        raise last_err or RuntimeError("ChatGPT API thất bại sau 3 lần thử.")
+
+    @staticmethod
+    def test_openai_connection(api_key: str, model: str = "gpt-4.1-mini") -> tuple[bool, str]:
+        """Quick connectivity & key check for ChatGPT API in Settings UI."""
+        import requests
+
+        key = (api_key or "").strip()
+        if not key:
+            return False, "Bạn chưa nhập OpenAI API Key."
+        try:
+            resp = requests.post(
+                "https://api.openai.com/v1/chat/completions",
+                headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                json={
+                    "model": (model or "gpt-4.1-mini").strip(),
+                    "messages": [{"role": "user", "content": "Reply with OK"}],
+                    "max_tokens": 5,
+                },
+                timeout=20,
+            )
+            if resp.status_code == 200:
+                return True, f"Kết nối ChatGPT API thành công ({model})!"
+            if resp.status_code == 401:
+                return False, "API Key không hợp lệ (HTTP 401)."
+            return False, f"Lỗi HTTP {resp.status_code}: {resp.text[:240]}"
+        except Exception as exc:
+            return False, f"Không kết nối được OpenAI: {exc}"

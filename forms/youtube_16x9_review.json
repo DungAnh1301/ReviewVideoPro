@@ -1,0 +1,68 @@
+{
+  "name": "youtube_16x9_review",
+  "description": "Form YouTube ngang 16:9 Full HD (1920x1080) chuyên Review Phim / Video / Câu Chuyện.",
+  "canvas": {
+    "width": 1920,
+    "height": 1080,
+    "fps": 30,
+    "fit_mode": "cover",
+    "blur_bg_sigma": 28,
+    "crop_box": null,
+    "blur_masks": []
+  },
+  "voice": {
+    "provider": "edge",
+    "voice_id": "vi-VN-NamMinhNeural",
+    "rate": 1.06,
+    "language": "vi"
+  },
+  "content": {
+    "target_duration_sec": 300,
+    "allow_original_inserts": true,
+    "max_original_inserts": 4
+  },
+  "editing": {
+    "min_shot_sec": 2.4,
+    "max_shot_sec": 4.5,
+    "zoom_min": 1.03,
+    "zoom_max": 1.06,
+    "speed_jitter_min": 1.02,
+    "speed_jitter_max": 1.06,
+    "mirror_probability": 0.25,
+    "crossfade_sec": 0.0
+  },
+  "color": {
+    "capcut_look": "None",
+    "adjust": {
+      "brightness": 0,
+      "contrast": 6,
+      "saturation": 6,
+      "sharpen": 12,
+      "exposure": 0,
+      "highlights": 0,
+      "shadows": 0,
+      "temp": 0,
+      "hue": 0,
+      "fade": 0,
+      "vignette": 0
+    },
+    "lut_path": ""
+  },
+  "subtitles": {
+    "burn_in": true,
+    "export_srt": true,
+    "font_name": "Segoe UI",
+    "font_size": 44,
+    "primary_hex": "#FFFFFF",
+    "outline_hex": "#000000",
+    "outline_width": 3,
+    "margin_v": 54,
+    "max_chars_per_line": 54
+  },
+  "audio": {
+    "target_lufs": -14.0,
+    "bgm_enabled": true,
+    "bgm_volume_db": -22.0,
+    "original_insert_volume_db": 0.0
+  }
+}

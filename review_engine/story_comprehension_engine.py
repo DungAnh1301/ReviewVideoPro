@@ -1,0 +1,600 @@
+"""Pass 1 — Shot-First Story & Visual Comprehension Engine.
+
+Reads the 5x5 high-res labeled Shot Contact Sheets (S001..Sxxx) + shot_timeline.txt
+from ShotIndexer so AI tags real atomic `shot_ids` instead of guessing timestamps.
+Automatically supports both:
+- `chronological`: movies, stories, narrated videos with clear timeline progression.
+- `non_linear`: visual-only / silent / music-only / highlight videos where content
+  can be written freely and paired with the best matching visual shots from anywhere.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+from pathlib import Path
+from typing import Any
+
+from core.config_manager import atomic_write_json
+from review_engine.llm_client import LLMClient
+
+logger = logging.getLogger("StoryComprehension")
+
+
+def parse_srt_cues(srt_path: str | Path) -> list[dict[str, Any]]:
+    """Parse an SRT file into [{start, end, text}]."""
+    p = Path(srt_path)
+    if not p.is_file():
+        return []
+    raw = p.read_text(encoding="utf-8", errors="replace")
+    blocks = re.split(r"\r?\n\r?\n+", raw.strip())
+    cues: list[dict[str, Any]] = []
+    ts_re = re.compile(
+        r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{3})"
+    )
+    for b in blocks:
+        lines = [ln.strip() for ln in b.splitlines() if ln.strip()]
+        if len(lines) < 2:
+            continue
+        m = None
+        text_idx = 0
+        for i, ln in enumerate(lines[:3]):
+            m = ts_re.search(ln)
+            if m:
+                text_idx = i + 1
+                break
+        if not m:
+            continue
+        t0 = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3)) + int(m.group(4)) / 1000.0
+        t1 = int(m.group(5)) * 3600 + int(m.group(6)) * 60 + int(m.group(7)) + int(m.group(8)) / 1000.0
+        txt = " ".join(lines[text_idx:]).strip()
+        txt = re.sub(r"<[^>]+>", "", txt)
+        txt = re.sub(r"\[(?:music|applause|laughter|âm nhạc|vỗ tay)\]", "", txt, flags=re.IGNORECASE).strip()
+        if txt:
+            cues.append({"start": round(t0, 2), "end": round(t1, 2), "text": txt})
+    return cues
+
+
+def format_transcript_window(cues: list[dict[str, Any]], start_sec: float, end_sec: float, max_chars: int = 18000) -> str:
+    """Format transcript cues inside [start_sec, end_sec] with [mm:ss] timestamps."""
+    lines: list[str] = []
+    total = 0
+    for c in cues:
+        if c["end"] < start_sec or c["start"] > end_sec:
+            continue
+        mm = int(c["start"] // 60)
+        ss = int(c["start"] % 60)
+        line = f"[{mm:02d}:{ss:02d}] {c['text']}"
+        if total + len(line) > max_chars:
+            break
+        lines.append(line)
+        total += len(line) + 1
+    return "\n".join(lines) if lines else "(Video không có lời thoại — dựa 100% vào hình ảnh các lưới shot 5×5.)"
+
+
+class StoryComprehensionEngine:
+    """Pass 1 of the Shot-First Adaptive Brain."""
+
+    def __init__(self, llm: LLMClient | None = None):
+        self.llm = llm or LLMClient()
+
+    def analyze(
+        self,
+        job_dir: str | Path,
+        video_duration_sec: float,
+        shot_catalog: dict[str, Any],
+        srt_path: str | Path = "",
+        source_title: str = "",
+        language: str = "vi",
+        mode_override: str = "auto",
+        force: bool = False,
+    ) -> dict[str, Any]:
+        job_path = Path(job_dir)
+        lang_tag = (language or "en").strip().lower().replace("-", "_")
+        mode_tag = (mode_override or "auto").strip().lower()
+        out_file = job_path / f"comprehension_v3_{lang_tag}.json"
+        if out_file.is_file() and not force:
+            try:
+                cached = json.loads(out_file.read_text(encoding="utf-8"))
+                if (
+                    cached.get("schema_version", 1) >= 2
+                    and cached.get("language") == lang_tag
+                    and cached.get("mode_override") == mode_tag
+                    and cached.get("shot_groups")
+                    and cached.get("content_profile")
+                ):
+                    logger.info("♻️ Tái sử dụng kết quả Pass 1 Shot-First (%s).", out_file.name)
+                    return cached
+            except Exception:
+                pass
+
+        cues = parse_srt_cues(srt_path) if srt_path else []
+        dur = max(10.0, float(video_duration_sec or 0.0))
+        eff_mode = (
+            mode_override.lower()
+            if mode_override and mode_override.lower() in ("chronological", "non_linear")
+            else str(shot_catalog.get("detected_mode") or "chronological")
+        )
+        sheets_dir = str(shot_catalog.get("sheets_dir") or "")
+
+        usable_shots = [s for s in (shot_catalog.get("shots") or []) if s.get("usable")]
+        shot_index_compact = "\n".join(
+            f"{s['shot_id']} ({s['start']:.1f}s-{s['end']:.1f}s, {s['duration']:.1f}s)"
+            + (f": {s['srt_text'][:140]}" if s.get("srt_text") else "")
+            for s in usable_shots[:240]
+        )
+
+        transcript_text = format_transcript_window(cues, 0.0, dur, max_chars=20000)
+
+        mode_hint = (
+            "CHẾ ĐỘ PHI TUYẾN TÍNH — TUYỂN CHỌN CẢNH HAY (Video không tiếng / ít lời thoại): "
+            "Video này gần như không có lời thoại -> đặt `narrative_mode: \"non_linear\"`. "
+            "Chấm `visual_appeal` (1–10) cho từng nhóm cảnh và loại sạch mọi cảnh rác/quảng cáo/logo/intro/outro."
+            if eff_mode == "non_linear"
+            else "TỰ ĐÁNH GIÁ CHẾ ĐỘ KỂ (`narrative_mode` — BẠN QUYẾT ĐỊNH TỰ ĐỘNG DỰA TRÊN HÌNH + LỜI):\n"
+            "- Đặt `narrative_mode: \"chronological\"` CHỈ KHI video có **CỐT TRUYỆN LIỀN MẠCH RÕ RÀNG** (phim truyện, anime, tài liệu, 1 trận đấu duy nhất từ hiệp 1 đến kết thúc, 1 thử thách/câu chuyện mà đảo thứ tự sẽ mất logic).\n"
+            "- Đặt `narrative_mode: \"non_linear\"` KHI video **KHÔNG CÓ CỐT TRUYỆN LIỀN MẠCH** dù có rất nhiều tiếng nói/bình luận (VD: clip tổng hợp đấm nhau/MMA/boxing/highlight nhiều pha rời rạc mà bình luận viên chỉ hét/bình luận theo từng pha, top khoảnh khắc, showcase sản phẩm/ẩm thực/xăm/du lịch nói chuyện rời rạc, reaction).\n"
+            "Đồng thời chấm `visual_appeal` (1–10) cho từng nhóm cảnh và loại sạch mọi cảnh logo, intro/outro, quảng cáo/sponsor, QR code, nút Subscribe, credit vào `unusable_shot_ids`."
+        )
+
+        system_prompt = (
+            "Bạn là chuyên gia phân tích hình ảnh & nội dung video (Shot-First Analyst). "
+            "Nhiệm vụ của bạn là xem các tấm lưới 5×5 (`shot_sheet_*.jpg`) và danh sách `S001..Sxxx` "
+            "để lập bản đồ kho cảnh chính xác tuyệt đối theo mã `shot_id`.\n"
+            "LƯU Ý ĐỌC ẢNH: Các ô dài hoặc chuyển động mạnh được ghép 2–3 khung hình liên tiếp (ngăn bằng vạch vàng từ trái sang phải = đầu → giữa → cuối của cùng 1 shot) để bạn thấy trọn chuỗi hành động!\n"
+            "TUYỆT ĐỐI KHÔNG bịa đặt mã shot không tồn tại và KHÔNG bịa chi tiết trái với hình ảnh/lời thoại.\n"
+            "Chỉ trả về DUY NHẤT 1 JSON object hợp lệ."
+        )
+
+        user_prompt = f"""
+TIÊU ĐỀ NGUỒN: {source_title or 'Unknown'}
+TỔNG THỜI LƯỢNG: {dur:.1f} giây | TỔNG SHOT DÙNG ĐƯỢC: {len(usable_shots)}
+NGÔN NGỮ: {language}
+{mode_hint}
+
+DANH SÁCH ATOMIC SHOTS (mã Sxxx khớp với nhãn vàng trên lưới ảnh 5×5):
+{shot_index_compact}
+
+PHỤ ĐỀ / LỜI THOẠI GỐC (nếu có):
+{transcript_text}
+
+TRẢ VỀ JSON ĐÚNG SCHEMA:
+{{
+  "content_profile": {{
+    "detected_genre": "thể loại chính xác (phim hành động, kinh dị, công nghệ, ẩm thực, thể thao, đời sống, highlight...)",
+    "sub_genre": "nhánh phụ",
+    "source_audio_type": "movie_dialogue | narrated_video | silent_or_music",
+    "narrative_mode": "chronological | non_linear (tự đánh giá chuẩn theo bản chất video)",
+    "narrative_mode_reason": "lý do ngắn gọn 1 câu vì sao chọn chronological (có cốt truyện) hay non_linear (highlight/bình luận rời rạc/không tiếng)",
+    "recommended_tone": "văn phong phù hợp nhất với chủ đề video này (VD: đời thường pha hài hước cà khịa | gần gũi đồng cảm dễ hiểu | tò mò khâm phục tay nghề | hồi hộp kịch tính | trầm lắng giàu cảm xúc)",
+    "humor_allowed": true,
+    "core_premise": "tóm tắt bản chất cốt lõi của video trong 2-3 câu",
+    "emotional_palette": ["cảm xúc 1", "cảm xúc 2"],
+    "target_audience": "nhóm khán giả mục tiêu",
+    "character_bible": [
+      {{"name": "tên nhân vật / chủ thể chính", "role": "vai trò & đặc điểm nhận diện hình ảnh"}}
+    ],
+    "best_hook_shot_ids": ["S120", "S185", "S095"],
+    "unusable_shot_ids": ["S001", "S179"]
+  }},
+  "shot_groups": [
+    {{
+      "group_id": 1,
+      "shot_ids": ["S003", "S004", "S005"],
+      "visual_summary": "mô tả chính xác những gì thực sự nhìn thấy trên các shot này",
+      "story_meaning": "ý nghĩa trong mạch nội dung / hành động chính",
+      "visual_appeal": 8,
+      "is_junk_or_promo": false,
+      "intensity": 7,
+      "mood": "suspense | funny | emotional | action | informative | dramatic | calm",
+      "best_quote": {{
+        "has_punchline": false,
+        "start": 0.0,
+        "end": 0.0,
+        "quote": ""
+      }}
+    }}
+  ]
+}}
+
+YÊU CẦU BẮT BUỘC:
+- `shot_groups` phải phủ đều các cảnh ĐÁNG XEM của video (khoảng 18 đến 45 nhóm cảnh), mỗi nhóm gom 1–6 `shot_ids` cùng một hành động/bối cảnh cụ thể.
+- CHẤM ĐIỂM `visual_appeal` (1–10) & `intensity` (1–10) THẬT NGHIÊM KHẮC ĐỂ CHẮT LỌC TINH HOA:
+  * **9–10 điểm (TIER S — Gây sốc / Cao trào / Đắt giá nhất):** Pha hành động bùng nổ, cú twist/sự cố bất ngờ, biểu cảm sốc/đau đớn/vỡ òa cực mạnh, khoảnh khắc lột xác/thành phẩm mãn nhãn nhất.
+  * **7–8 điểm (TIER A — Rất hay):** Hành động chính rõ nét, xung đột căng thẳng, thao tác kỹ thuật đẹp mắt.
+  * **3–5 điểm (TIER B — Nối mạch / Bình thường):** Cảnh đứng nói chuyện, đi lại, chuẩn bị, chờ đợi — TUYỆT ĐỐI không cho điểm cao!
+- `best_hook_shot_ids`: BẮT BUỘC chọn **4–6 mã shot TIER S (9–10 điểm) GÂY SỐC & MÃN NHÃN NHẤT** toàn video (đủ đa dạng để mở đầu nhiều pha liên tiếp hoặc xoay vòng khi tạo bản #2/#3). **CẤM TUYỆT ĐỐI** đưa cảnh người đứng nói/chào kênh/chuẩn bị đầu video vào `best_hook_shot_ids`!
+- `recommended_tone` & `humor_allowed`: Phân tích kỹ sắc thái thật của video — đặt `humor_allowed: false` với chủ đề bi kịch/đau thương/kinh dị nặng/bệnh lý nhạy cảm; đặt `humor_allowed: true` với thể thao/võ thuật/drama/hài/thử thách/đời sống vui.
+- CỰC KỲ NGHIÊM KHẮC VỚI CẢNH RÁC: Đưa TOÀN BỘ các shot có logo kênh, intro/outro, biển quảng cáo, sponsor, màn hình chữ/title card, QR code, thông tin liên hệ/MXH, nút Subscribe/End-screen, cảnh chào kênh đứng nói không có hành động hay vào `unusable_shot_ids` (và nếu lỡ nằm trong nhóm nào thì đặt `is_junk_or_promo: true`).
+"""
+        raw = self.llm.ask_json(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            job_dir=str(job_path),
+            sheets_dir=sheets_dir,
+            prefer_tier="low",
+        )
+        sanitized = self._sanitize(raw, shot_catalog, eff_mode)
+        sanitized["language"] = lang_tag
+        sanitized["mode_override"] = mode_tag
+        mode_final = sanitized.get("narrative_mode", eff_mode)
+        mode_reason = str((sanitized.get("content_profile") or {}).get("narrative_mode_reason") or "").strip()
+        logger.info(
+            "🧭 [AI Tự Đánh Giá Chế Độ] %s%s",
+            "Tuyển chọn cảnh hay (non_linear)" if mode_final == "non_linear" else "Kể theo cốt truyện (chronological)",
+            f" — {mode_reason}" if mode_reason else "",
+        )
+        atomic_write_json(out_file, sanitized)
+        return sanitized
+
+    @staticmethod
+    def _sanitize(data: dict[str, Any], shot_catalog: dict[str, Any], default_mode: str) -> dict[str, Any]:
+        valid_ids = {s["shot_id"]: s for s in (shot_catalog.get("shots") or []) if s.get("usable")}
+        prof = data.get("content_profile") if isinstance(data.get("content_profile"), dict) else {}
+        # If ShotIndexer detected non_linear (no/sparse speech), lock to non_linear so AI never forces dull timeline recap!
+        if default_mode == "non_linear":
+            prof["narrative_mode"] = "non_linear"
+        else:
+            prof["narrative_mode"] = str(prof.get("narrative_mode") or default_mode).strip().lower()
+            if prof["narrative_mode"] not in ("chronological", "non_linear"):
+                prof["narrative_mode"] = default_mode
+
+        unusable_set = {sid for sid in (prof.get("unusable_shot_ids") or []) if sid in valid_ids}
+
+        junk_keywords = (
+            "logo", "intro card", "title card", "outro", "end screen", "end-screen",
+            "subscribe", "sponsor", "quảng cáo", "advertisement", "promo", "qr code",
+            "watermark", "credits", "credit roll", "follow us", "instagram", "tiktok handle",
+            "channel bumper", "chào kênh", "màn hình chữ", "màn hình kết thúc",
+        )
+
+        groups_in = data.get("shot_groups") if isinstance(data.get("shot_groups"), list) else []
+        clean_groups: list[dict[str, Any]] = []
+        for idx, g in enumerate(groups_in, start=1):
+            if not isinstance(g, dict):
+                continue
+            vis_txt = str(g.get("visual_summary") or "")
+            story_txt = str(g.get("story_meaning") or "")
+            blob = f"{vis_txt} {story_txt}".lower()
+            is_junk = bool(g.get("is_junk_or_promo")) or any(kw in blob for kw in junk_keywords)
+            raw_sids = [sid for sid in (g.get("shot_ids") or []) if sid in valid_ids]
+            if is_junk:
+                unusable_set.update(raw_sids)
+                continue
+            sids = [sid for sid in raw_sids if sid not in unusable_set]
+            if not sids:
+                continue
+            starts = [valid_ids[sid]["start"] for sid in sids]
+            ends = [valid_ids[sid]["end"] for sid in sids]
+            v_app = int(max(1, min(10, int(g.get("visual_appeal") or g.get("intensity") or 6))))
+            inten = int(max(1, min(10, int(g.get("intensity") or 5))))
+            peak_score = round(v_app * 0.65 + inten * 0.35, 1)
+            tier = "S" if peak_score >= 8.0 else ("A" if peak_score >= 6.5 else "B")
+            clean_groups.append({
+                "group_id": len(clean_groups) + 1,
+                "shot_ids": sids,
+                "start": round(min(starts), 2),
+                "end": round(max(ends), 2),
+                "total_dur": round(sum(valid_ids[sid]["duration"] for sid in sids), 2),
+                "visual_summary": vis_txt,
+                "story_meaning": story_txt,
+                "visual_appeal": v_app,
+                "intensity": inten,
+                "peak_score": peak_score,
+                "tier": tier,
+                "mood": str(g.get("mood") or "dramatic").strip().lower(),
+                "best_quote": g.get("best_quote") if isinstance(g.get("best_quote"), dict) else {},
+            })
+
+        prof["unusable_shot_ids"] = sorted(unusable_set)
+
+        # Validate best_hook_shot_ids (top jaw-dropping shots for 00:00 opening; fallback to highest visual_appeal groups)
+        best_hooks = [
+            sid for sid in (prof.get("best_hook_shot_ids") or [])
+            if sid in valid_ids and sid not in unusable_set
+        ]
+        if not best_hooks and clean_groups:
+            dur_total = float(shot_catalog.get("duration_sec") or 0.0)
+            ranked = sorted(
+                clean_groups,
+                key=lambda g: (
+                    g.get("visual_appeal", 6),
+                    1 if (dur_total > 60 and g.get("start", 0.0) >= dur_total * 0.15) else 0,
+                    g.get("intensity", 5),
+                ),
+                reverse=True,
+            )
+            for g in ranked[:5]:
+                if g.get("shot_ids"):
+                    best_hooks.append(g["shot_ids"][0])
+        prof["best_hook_shot_ids"] = best_hooks[:6]
+
+        # Fallback grouping if AI returned empty groups
+        if not clean_groups:
+            usable_list = [s for s in (shot_catalog.get("shots") or []) if s.get("usable") and s["shot_id"] not in unusable_set]
+            chunk_sz = max(2, len(usable_list) // 16)
+            for i in range(0, len(usable_list), chunk_sz):
+                ch = usable_list[i : i + chunk_sz]
+                clean_groups.append({
+                    "group_id": len(clean_groups) + 1,
+                    "shot_ids": [s["shot_id"] for s in ch],
+                    "start": ch[0]["start"],
+                    "end": ch[-1]["end"],
+                    "total_dur": round(sum(s["duration"] for s in ch), 2),
+                    "visual_summary": " ".join(s.get("srt_text", "") for s in ch)[:200] or f"Nhóm cảnh {len(clean_groups) + 1}",
+                    "story_meaning": "",
+                    "intensity": 5,
+                    "mood": "dramatic",
+                    "best_quote": {},
+                })
+
+        return {
+            "schema_version": 2,
+            "duration_sec": shot_catalog.get("duration_sec", 0.0),
+            "narrative_mode": prof["narrative_mode"],
+            "content_profile": prof,
+            "shot_groups": clean_groups,
+        }
+
+    @staticmethod
+    def _pack_batches(
+        uncached_indices: list[int],
+        sheet_counts: dict[int, int],
+        max_sheets: int = 8,
+        max_videos: int = 8,
+    ) -> list[list[int]]:
+        """Pack uncached videos into the fewest possible batches up to `max_sheets` / `max_videos`."""
+        batches: list[list[int]] = []
+        cur: list[int] = []
+        cur_sheets = 0
+        for i in uncached_indices:
+            sc = max(1, int(sheet_counts.get(i, 1)))
+            if cur and (cur_sheets + sc > max_sheets or len(cur) >= max_videos):
+                batches.append(cur)
+                cur = []
+                cur_sheets = 0
+            cur.append(i)
+            cur_sheets += sc
+        if cur:
+            batches.append(cur)
+        return batches
+
+    def analyze_batch(
+        self,
+        items: list[dict[str, Any]],
+        batch_work_dir: str | Path,
+        language: str = "en",
+        mode_override: str = "auto",
+        max_sheets_per_batch: int = 8,
+        max_videos_per_batch: int = 8,
+        force: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Batch-analyze multiple source videos in as few CLI/API calls as possible (saves tokens & time).
+
+        - Reuses individual `comprehension_v3_{lang}.json` cache for already-analyzed videos (0 tokens).
+        - Packs uncached videos up to `max_sheets_per_batch` (default 8 sheets) per call.
+        - Saves individual cache files per video after each batch so future runs stay instant.
+        - Automatically falls back to single-video `analyze()` for any video missing from a batch response.
+        """
+        import shutil
+
+        lang_tag = (language or "en").strip().lower().replace("-", "_")
+        mode_tag = (mode_override or "auto").strip().lower()
+        results: list[dict[str, Any] | None] = [None] * len(items)
+        uncached_indices: list[int] = []
+        sheet_counts: dict[int, int] = {}
+
+        # Step 1: Load valid individual caches first (0 tokens!)
+        for i, it in enumerate(items):
+            jdir = Path(it["job_dir"])
+            out_file = jdir / f"comprehension_v3_{lang_tag}.json"
+            if out_file.is_file() and not force:
+                try:
+                    cached = json.loads(out_file.read_text(encoding="utf-8"))
+                    if (
+                        cached.get("schema_version", 1) >= 2
+                        and cached.get("language") == lang_tag
+                        and cached.get("mode_override") == mode_tag
+                        and cached.get("shot_groups")
+                        and cached.get("content_profile")
+                    ):
+                        results[i] = cached
+                        continue
+                except Exception:
+                    pass
+            uncached_indices.append(i)
+            sdir = Path(str((it.get("shot_catalog") or {}).get("sheets_dir") or ""))
+            sheets = sorted(sdir.glob("shot_sheet_*.jpg")) if sdir.is_dir() else []
+            sheet_counts[i] = max(1, len(sheets))
+
+        cached_cnt = len(items) - len(uncached_indices)
+        if cached_cnt > 0:
+            logger.info("♻️ [Batch Pass 1] Tái sử dụng cache cho %d/%d video (0 token).", cached_cnt, len(items))
+        if not uncached_indices:
+            return [r for r in results if r is not None]
+
+        # Step 2: Pack uncached videos into max-density batches
+        batches = self._pack_batches(
+            uncached_indices,
+            sheet_counts,
+            max_sheets=max_sheets_per_batch,
+            max_videos=max_videos_per_batch,
+        )
+        logger.info(
+            "⚡ [Batch Pass 1] Gộp %d video chưa có cache thành %d lượt gọi AI (tối đa %d lưới/lượt để tiết kiệm token & thời gian)...",
+            len(uncached_indices),
+            len(batches),
+            max_sheets_per_batch,
+        )
+
+        bw_dir = Path(batch_work_dir)
+        bw_dir.mkdir(parents=True, exist_ok=True)
+
+        for b_num, b_indices in enumerate(batches, start=1):
+            if len(b_indices) == 1:
+                idx = b_indices[0]
+                it = items[idx]
+                results[idx] = self.analyze(
+                    job_dir=it["job_dir"],
+                    video_duration_sec=it["video_duration_sec"],
+                    shot_catalog=it["shot_catalog"],
+                    srt_path=it.get("srt_path") or "",
+                    source_title=it.get("source_title") or "",
+                    language=language,
+                    mode_override=mode_override,
+                    force=force,
+                )
+                continue
+
+            # Multi-video batch directory with sequentially numbered shot_sheet_XX.jpg
+            b_dir = bw_dir / f"pass1_batch_{b_num:02d}"
+            if b_dir.exists():
+                shutil.rmtree(b_dir, ignore_errors=True)
+            b_dir.mkdir(parents=True, exist_ok=True)
+
+            sheet_seq = 0
+            timeline_sections: list[str] = []
+            video_prompt_blocks: list[str] = []
+            key_to_idx: dict[str, int] = {}
+
+            for local_pos, idx in enumerate(b_indices, start=1):
+                bkey = f"B{local_pos}"
+                key_to_idx[bkey] = idx
+                it = items[idx]
+                cat = it["shot_catalog"]
+                dur = max(10.0, float(it.get("video_duration_sec") or 0.0))
+                title = str(it.get("source_title") or f"Video {local_pos}")[:90]
+                sdir = Path(str(cat.get("sheets_dir") or ""))
+                src_sheets = sorted(sdir.glob("shot_sheet_*.jpg")) if sdir.is_dir() else []
+                assigned_names: list[str] = []
+                for sf in src_sheets:
+                    sheet_seq += 1
+                    dst_name = f"shot_sheet_{sheet_seq:02d}.jpg"
+                    shutil.copy2(sf, b_dir / dst_name)
+                    assigned_names.append(dst_name)
+
+                usable_shots = [s for s in (cat.get("shots") or []) if s.get("usable")]
+                shot_lines = "\n".join(
+                    f"  {s['shot_id']} ({s['start']:.1f}s-{s['end']:.1f}s, {s['duration']:.1f}s)"
+                    + (f": {s['srt_text'][:110]}" if s.get("srt_text") else "")
+                    for s in usable_shots[:80]
+                )
+                cues = parse_srt_cues(it.get("srt_path") or "") if it.get("srt_path") else []
+                tr_txt = format_transcript_window(cues, 0.0, dur, max_chars=2800)
+
+                sec_hdr = f"=== {bkey}: {title} | Thời lượng: {dur:.1f}s | Lưới ảnh: {', '.join(assigned_names) or 'none'} ==="
+                timeline_sections.append(f"{sec_hdr}\n{shot_lines}\n")
+                video_prompt_blocks.append(
+                    f"{sec_hdr}\nSHOTS ({len(usable_shots)}):\n{shot_lines}\nLỜI THOẠI GỐC:\n{tr_txt}\n"
+                )
+
+            (b_dir / "shot_timeline.txt").write_text("\n".join(timeline_sections), encoding="utf-8")
+
+            sys_p = (
+                "Bạn là chuyên gia phân tích hình ảnh & nội dung video (Shot-First Batch Analyst). "
+                "Bạn nhận được NHIỀU video cùng lúc (B1, B2, ...), mỗi video gắn với đúng các tấm lưới 5×5 (`shot_sheet_XX.jpg`) đã chỉ rõ. "
+                "Hãy xem kỹ từng lưới ảnh của từng video (ô có vạch vàng ngăn 2–3 khung hình = đầu → giữa → cuối của cùng 1 shot), "
+                "lập bản đồ `content_profile` & `shot_groups` chính xác theo đúng `shot_id` (`S001..Sxxx`) của TỪNG video riêng biệt. "
+                "TUYỆT ĐỐI KHÔNG trộn mã shot giữa các video khác nhau, KHÔNG bịa mã shot, loại sạch logo/quảng cáo/outro vào `unusable_shot_ids`. "
+                "Chỉ trả về DUY NHẤT 1 JSON object hợp lệ."
+            )
+            keys_list = ", ".join(f'"{k}"' for k in key_to_idx.keys())
+            usr_p = (
+                f"NGÔN NGỮ: {language}\n"
+                f"PHÂN TÍCH ĐỒNG THỜI {len(b_indices)} VIDEO ({keys_list}):\n\n"
+                + "\n".join(video_prompt_blocks)
+                + f"""
+TRẢ VỀ JSON ĐÚNG SCHEMA (bắt buộc có đủ các khóa {keys_list}):
+{{
+  "videos": {{
+    "B1": {{
+      "content_profile": {{
+        "detected_genre": "thể loại",
+        "sub_genre": "nhánh phụ",
+        "source_audio_type": "movie_dialogue | narrated_video | silent_or_music",
+        "narrative_mode": "chronological | non_linear",
+        "narrative_mode_reason": "lý do ngắn 1 câu",
+        "recommended_tone": "văn phong phù hợp nhất",
+        "humor_allowed": true,
+        "core_premise": "tóm tắt cốt lõi 1-2 câu",
+        "emotional_palette": ["cảm xúc 1", "cảm xúc 2"],
+        "target_audience": "khán giả mục tiêu",
+        "character_bible": [{{"name": "tên/mô tả", "role": "vai trò", "traits": "đặc điểm"}}],
+        "best_hook_shot_ids": ["Sxxx", "Syyy"],
+        "unusable_shot_ids": ["Szzz"]
+      }},
+      "shot_groups": [
+        {{
+          "group_id": 1,
+          "shot_ids": ["S001", "S002"],
+          "visual_summary": "mô tả đúng điều thấy trên hình",
+          "story_meaning": "ý nghĩa hành động/câu chuyện",
+          "visual_appeal": 8,
+          "intensity": 7,
+          "mood": "dramatic",
+          "is_junk_or_promo": false,
+          "best_quote": {{"text": "", "start": 0.0, "end": 0.0}}
+        }}
+      ]
+    }}
+  }}
+}}
+"""
+            )
+
+            logger.info(
+                "🚀 [Batch Pass 1 — Lô %d/%d] Gửi gộp %d video (%d lưới ảnh 5×5) trong 1 lượt gọi AI...",
+                b_num,
+                len(batches),
+                len(b_indices),
+                sheet_seq,
+            )
+            try:
+                raw_batch = self.llm.ask_json(
+                    system_prompt=sys_p,
+                    user_prompt=usr_p,
+                    job_dir=str(b_dir),
+                    sheets_dir=str(b_dir),
+                    prefer_tier="low",
+                )
+                vids_map = raw_batch.get("videos") if isinstance(raw_batch, dict) else None
+                if not isinstance(vids_map, dict):
+                    vids_map = raw_batch if isinstance(raw_batch, dict) else {}
+
+                for bkey, idx in key_to_idx.items():
+                    v_data = vids_map.get(bkey)
+                    if isinstance(v_data, dict) and isinstance(v_data.get("shot_groups"), list) and v_data.get("shot_groups"):
+                        it = items[idx]
+                        cat = it["shot_catalog"]
+                        eff_m = (
+                            mode_override.lower()
+                            if mode_override and mode_override.lower() in ("chronological", "non_linear")
+                            else str(cat.get("detected_mode") or "chronological")
+                        )
+                        sanitized = self._sanitize(v_data, cat, eff_m)
+                        sanitized["language"] = lang_tag
+                        sanitized["mode_override"] = mode_tag
+                        out_file = Path(it["job_dir"]) / f"comprehension_v3_{lang_tag}.json"
+                        atomic_write_json(out_file, sanitized)
+                        results[idx] = sanitized
+            except Exception as exc:
+                logger.warning("⚠️ [Batch Pass 1 — Lô %d/%d] Gửi gộp lỗi (%s) → Tự fallback phân tích lẻ cho các video chưa xong.", b_num, len(batches), exc)
+
+            # Fallback single-video analysis ONLY for any item missing from this batch
+            for idx in b_indices:
+                if results[idx] is None:
+                    it = items[idx]
+                    logger.info("🔄 [Fallback Pass 1] Phân tích riêng nguồn: %s", str(it.get("source_title") or "")[:55])
+                    results[idx] = self.analyze(
+                        job_dir=it["job_dir"],
+                        video_duration_sec=it["video_duration_sec"],
+                        shot_catalog=it["shot_catalog"],
+                        srt_path=it.get("srt_path") or "",
+                        source_title=it.get("source_title") or "",
+                        language=language,
+                        mode_override=mode_override,
+                        force=force,
+                    )
+
+        return [r for r in results if r is not None]

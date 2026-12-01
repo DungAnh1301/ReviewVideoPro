@@ -1,0 +1,68 @@
+{
+  "name": "short_9x16_capcut",
+  "description": "Form dọc 9:16 (1080x1920) kiểu CapCut cho Shorts / TikTok / Reels, nền mờ + chữ nổi giữa dưới.",
+  "canvas": {
+    "width": 1080,
+    "height": 1920,
+    "fps": 30,
+    "fit_mode": "blur_bg",
+    "blur_bg_sigma": 30,
+    "crop_box": null,
+    "blur_masks": []
+  },
+  "voice": {
+    "provider": "edge",
+    "voice_id": "vi-VN-NamMinhNeural",
+    "rate": 1.12,
+    "language": "vi"
+  },
+  "content": {
+    "target_duration_sec": 90,
+    "allow_original_inserts": true,
+    "max_original_inserts": 2
+  },
+  "editing": {
+    "min_shot_sec": 1.8,
+    "max_shot_sec": 3.4,
+    "zoom_min": 1.04,
+    "zoom_max": 1.08,
+    "speed_jitter_min": 1.03,
+    "speed_jitter_max": 1.07,
+    "mirror_probability": 0.3,
+    "crossfade_sec": 0.0
+  },
+  "color": {
+    "capcut_look": "None",
+    "adjust": {
+      "brightness": 2,
+      "contrast": 10,
+      "saturation": 10,
+      "sharpen": 15,
+      "exposure": 0,
+      "highlights": 0,
+      "shadows": 0,
+      "temp": 0,
+      "hue": 0,
+      "fade": 0,
+      "vignette": 0
+    },
+    "lut_path": ""
+  },
+  "subtitles": {
+    "burn_in": true,
+    "export_srt": true,
+    "font_name": "Segoe UI",
+    "font_size": 58,
+    "primary_hex": "#FFF200",
+    "outline_hex": "#000000",
+    "outline_width": 4,
+    "margin_v": 340,
+    "max_chars_per_line": 26
+  },
+  "audio": {
+    "target_lufs": -14.0,
+    "bgm_enabled": true,
+    "bgm_volume_db": -20.0,
+    "original_insert_volume_db": 0.0
+  }
+}

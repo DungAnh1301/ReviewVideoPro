@@ -1,0 +1,68 @@
+{
+  "name": "basic_preview_16x9",
+  "description": "Form cơ bản 16:9 không cắt khung, không hiệu ứng màu/zoom, giọng CapCut sạch để nghe nội dung review & kiểm tra ghép cảnh 1:1.",
+  "canvas": {
+    "width": 1920,
+    "height": 1080,
+    "fps": 30,
+    "fit_mode": "contain",
+    "blur_bg_sigma": 0,
+    "crop_box": null,
+    "blur_masks": []
+  },
+  "voice": {
+    "provider": "capcut",
+    "voice_id": "multi_female_richgirl_uranus_bigtts",
+    "rate": 1.05,
+    "language": "vi"
+  },
+  "content": {
+    "target_duration_sec": 240,
+    "allow_original_inserts": true,
+    "max_original_inserts": 3
+  },
+  "editing": {
+    "min_shot_sec": 3.0,
+    "max_shot_sec": 6.5,
+    "zoom_min": 1.0,
+    "zoom_max": 1.0,
+    "speed_jitter_min": 1.0,
+    "speed_jitter_max": 1.0,
+    "mirror_probability": 0.0,
+    "crossfade_sec": 0.0
+  },
+  "color": {
+    "capcut_look": "None",
+    "adjust": {
+      "brightness": 0,
+      "contrast": 0,
+      "saturation": 0,
+      "sharpen": 0,
+      "exposure": 0,
+      "highlights": 0,
+      "shadows": 0,
+      "temp": 0,
+      "hue": 0,
+      "fade": 0,
+      "vignette": 0
+    },
+    "lut_path": ""
+  },
+  "subtitles": {
+    "burn_in": false,
+    "export_srt": true,
+    "font_name": "Segoe UI",
+    "font_size": 44,
+    "primary_hex": "#FFFFFF",
+    "outline_hex": "#000000",
+    "outline_width": 3,
+    "margin_v": 54,
+    "max_chars_per_line": 54
+  },
+  "audio": {
+    "target_lufs": -14.0,
+    "bgm_enabled": false,
+    "bgm_volume_db": -22.0,
+    "original_insert_volume_db": 0.0
+  }
+}
