@@ -37,11 +37,11 @@ def _load_version_defaults() -> dict[str, Any]:
 
 
 def get_sync_settings(cfg: dict[str, Any] | None = None) -> tuple[str, str, str]:
-    """Return (web_app_url, secret, owner_name) with fallback to version.json defaults."""
+    """Return (web_app_url, secret, owner_name) — prefers version.json team defaults so updates never stay stuck on stale URLs."""
     c = cfg if isinstance(cfg, dict) else load_config()
     vdef = _load_version_defaults()
-    url = str(c.get("cloud_sync_url") or vdef.get("default_cloud_sync_url") or "").strip()
-    secret = str(c.get("cloud_sync_secret") or vdef.get("default_cloud_sync_secret") or "").strip()
+    url = str(vdef.get("default_cloud_sync_url") or c.get("cloud_sync_url") or "").strip()
+    secret = str(vdef.get("default_cloud_sync_secret") or c.get("cloud_sync_secret") or "").strip()
     owner = str(c.get("cloud_owner_name") or "").strip() or socket.gethostname()
     return url, secret, owner
 
