@@ -37,7 +37,7 @@ def _load_version_defaults() -> dict[str, Any]:
 
 
 def get_sync_settings(cfg: dict[str, Any] | None = None) -> tuple[str, str, str]:
-    """Return (web_app_url, secret, owner_name) — prefers version.json team defaults so updates never stay stuck on stale URLs."""
+    """Return (web_app_url, secret, owner_name) — always prefer `version.json` default URL/secret so updates propagate to all PCs."""
     c = cfg if isinstance(cfg, dict) else load_config()
     vdef = _load_version_defaults()
     url = str(vdef.get("default_cloud_sync_url") or c.get("cloud_sync_url") or "").strip()
