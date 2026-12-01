@@ -314,6 +314,7 @@ class ReviewPipeline:
         force: bool = False,
         on_media_ready: Any = None,
         final_speed: float = 1.0,
+        max_quality_ai: bool = False,
     ) -> dict[str, Any]:
         """Run Ingestion + ShotIndex (cached per source) -> Brain (Unique Variant or Reuse latest)."""
         form = load_form(form_name)
@@ -343,27 +344,30 @@ class ReviewPipeline:
             final_speed=final_speed,
             min_final_sec=60.0,
         )
+        spd_comp = max(1.0, float(final_speed or 1.0))
         if duration_percent is not None and float(duration_percent) > 0:
             pct = max(3.0, min(85.0, float(duration_percent)))
-            dur_target = max(60.0, src_dur * (pct / 100.0))
+            final_goal = max(60.0, src_dur * (pct / 100.0))
+            dur_target = final_goal * spd_comp
             logger.info(
-                "⏱️ [Thời lượng ước lượng] Video gốc %.1f phút × %.0f%% ≈ %.1f phút (trong khoảng %.1f–%.1f phút)",
+                "⏱️ [Thời lượng ước lượng] Video gốc %.1f phút × %.0f%% → Thành phẩm mục tiêu ≈ %.1f phút (kịch bản 1.0x bù tốc độ %.2fx ≈ %.1f phút)",
                 src_dur / 60.0,
                 pct,
+                final_goal / 60.0,
+                spd_comp,
                 dur_target / 60.0,
-                max(0.25, dur_target * 0.80 / 60.0),
-                dur_target * 1.20 / 60.0,
             )
         else:
-            dur_target = float(target_duration_sec or content_cfg.get("target_duration_sec") or 180)
+            dur_target = float(target_duration_sec or content_cfg.get("target_duration_sec") or 180) * spd_comp
         eff_max_ins = int(max_original_inserts if max_original_inserts is not None else content_cfg.get("max_original_inserts", 3))
 
-        # STEP 1 (Cached per source, 0 tokens): Atomic Shot Indexing + 5x5 labeled sheets
+        # STEP 1 (Cached per source, 0 tokens): Atomic Shot Indexing + 5x5 (or 4x4 Full HD in Max Quality AI)
         shot_catalog = ShotIndexer.build_catalog(
             proxy_video_path=media["proxy_video"],
             duration_sec=media["duration_sec"],
             job_dir=source_dir,
             srt_path=media.get("srt_path") or "",
+            max_quality_ai=max_quality_ai,
             force=force,
         )
 
@@ -428,6 +432,7 @@ class ReviewPipeline:
             available_voices=avail_voices,
             srt_cues=srt_cues,
             fast_brain=fast_brain,
+            max_quality_ai=max_quality_ai,
             variant_history=history,
             run_index=run_index,
             force=True,
@@ -483,6 +488,7 @@ class ReviewPipeline:
         random_mirror: bool = False,
         on_media_ready: Any = None,
         fast_brain: bool = False,
+        max_quality_ai: bool = False,
         force: bool = False,
     ) -> dict[str, Any]:
         """Run full automated Shot-First pipeline with AI auto-voice selection & 4-mode Hook."""
@@ -514,6 +520,7 @@ class ReviewPipeline:
             auto_voice_by_ai=auto_voice_by_ai,
             unique_variant=unique_variant,
             fast_brain=fast_brain,
+            max_quality_ai=max_quality_ai,
             force=force,
             on_media_ready=_media_hook if callable(on_media_ready) else None,
             final_speed=final_speed,
@@ -739,6 +746,7 @@ class ReviewPipeline:
         random_mirror: bool = False,
         on_media_ready: Any = None,
         fast_brain: bool = False,
+        max_quality_ai: bool = False,
         force: bool = False,
     ) -> dict[str, Any]:
         """Synthesize 2+ source videos into ONE cohesive, best-moments compilation review video."""
@@ -770,6 +778,7 @@ class ReviewPipeline:
                 frame_transform=frame_transform,
                 on_media_ready=on_media_ready,
                 fast_brain=fast_brain,
+                max_quality_ai=max_quality_ai,
                 force=force,
             )
 
@@ -844,6 +853,7 @@ class ReviewPipeline:
                 random_mirror=random_mirror,
                 on_media_ready=on_media_ready,
                 fast_brain=fast_brain,
+                max_quality_ai=max_quality_ai,
                 force=force,
             )
 
@@ -923,9 +933,9 @@ class ReviewPipeline:
             "shots": merged_shots,
         }
 
-        # Step 2B: Pack ALL usable shots from V1..Vn into 3-4 dense 5x5 sheets (0 wasted black cells!) & run ONE single CLI Pass 1 call!
-        packed_dir = combo_dir / "packed_sheets"
-        ShotIndexer.build_packed_multi_sheets(kept_items, packed_dir, max_total_shots=150)
+        # Step 2B: Pack ALL usable shots from V1..Vn into dense 5x5 (or 4x4 Full HD in Max Quality AI) sheets & run ONE single CLI Pass 1 call!
+        packed_dir = combo_dir / ("packed_sheets_hq" if max_quality_ai else "packed_sheets")
+        ShotIndexer.build_packed_multi_sheets(kept_items, packed_dir, max_total_shots=150, max_quality_ai=max_quality_ai)
         merged_comprehension = comp_engine.analyze_packed_multi(
             combo_dir=combo_dir,
             packed_sheets_dir=packed_dir,
@@ -938,20 +948,22 @@ class ReviewPipeline:
         merged_groups = merged_comprehension.get("shot_groups") or []
         merged_unusable = list(merged_prof.get("unusable_shot_ids") or [])
 
-        # Compute clean estimated target duration for multi-source compilation
+        # Compute exact speed-compensated target duration so final MP4 matches the user's requested % AFTER final_speed!
+        spd_comp = max(1.0, float(final_speed or 1.0))
         if duration_percent is not None and float(duration_percent) > 0:
             pct = max(3.0, min(85.0, float(duration_percent)))
-            # Reasonable cap (60s..480s) so 5 long videos produce a tight, punchy compilation!
-            dur_target = max(55.0, min(480.0, total_src_dur * (pct / 100.0)))
+            final_goal = max(60.0, min(900.0, total_src_dur * (pct / 100.0)))
+            dur_target = final_goal * spd_comp
         else:
-            dur_target = float(target_duration_sec or min(360.0, max(90.0, len(clean_sources) * 45.0)))
+            final_goal = float(target_duration_sec or min(360.0, max(90.0, len(clean_sources) * 45.0)))
+            dur_target = final_goal * spd_comp
         logger.info(
-            "⏱️ [Tổng hợp %d video] Tổng nguồn %.1f phút → Ước lượng đầu ra ≈ %.1f phút (khoảng %.1f–%.1f phút)",
+            "⏱️ [Tổng hợp %d video] Tổng nguồn %.1f phút → Thành phẩm mục tiêu ≈ %.1f phút (kịch bản 1.0x bù tốc độ %.2fx ≈ %.1f phút)",
             len(clean_sources),
             total_src_dur / 60.0,
+            final_goal / 60.0,
+            spd_comp,
             dur_target / 60.0,
-            max(0.5, dur_target * 0.80 / 60.0),
-            dur_target * 1.20 / 60.0,
         )
 
         history = self._load_variant_history(combo_dir)
@@ -980,6 +992,7 @@ class ReviewPipeline:
             variant_history=history,
             run_index=run_index,
             fast_brain=fast_brain,
+            max_quality_ai=max_quality_ai,
             force=True,
         )
         script = story_res["script"]

@@ -770,6 +770,7 @@ class PipelineWorker(QThread):
                     final_volume_pct=float(snap.get("final_volume_pct", 100.0)),
                     frame_transform=snap.get("frame_transform") if pause_for_frame else None,
                     random_mirror=bool(snap.get("random_mirror", False)),
+                    max_quality_ai=bool(snap.get("max_quality_ai", False)),
                     on_media_ready=_on_media_ready,
                 )
                 if len(sources_list) >= 2:
@@ -1316,6 +1317,11 @@ class ReviewVideoApp(QMainWindow):
         self.chk_random_mirror.setChecked(bool(self.cfg.get("default_random_mirror", False)))
         self.chk_random_mirror.toggled.connect(self._refresh_active_cfg_summary)
         l4.addWidget(self.chk_random_mirror)
+
+        self.chk_max_quality_ai = QCheckBox("Chất lượng AI Tối Đa (Max Quality — lưới 4×4 Full HD, tư duy sâu + kiểm duyệt chuốt lời Pass 3B)")
+        self.chk_max_quality_ai.setChecked(bool(self.cfg.get("max_quality_ai", False)))
+        self.chk_max_quality_ai.toggled.connect(self._refresh_active_cfg_summary)
+        l4.addWidget(self.chk_max_quality_ai)
         lay.addWidget(c4)
 
         # Save Video Config as Default
@@ -1578,8 +1584,9 @@ class ReviewVideoApp(QMainWindow):
         extra_n = self.spn_auto_extra.value() if hasattr(self, "spn_auto_extra") else 0
         extra_txt = f"  •  +{extra_n} cùng kênh" if extra_n > 0 else ""
         mir_txt = "  •  Lật gương" if (hasattr(self, "chk_random_mirror") and self.chk_random_mirror.isChecked()) else ""
+        mq_txt = "  •  Max AI" if (hasattr(self, "chk_max_quality_ai") and self.chk_max_quality_ai.isChecked()) else ""
         self.lbl_active_cfg.setText(
-            f"Cấu hình:  {ai_lbl}  •  {loc}  •  {pct}%{extra_txt}  •  {fr}{mir_txt}  •  {v_txt}  •  Hook: {h_txt}  •  {spd:.2f}x / {vol}%  •  {o_txt}"
+            f"Cấu hình:  {ai_lbl}{mq_txt}  •  {loc}  •  {pct}%{extra_txt}  •  {fr}{mir_txt}  •  {v_txt}  •  Hook: {h_txt}  •  {spd:.2f}x / {vol}%  •  {o_txt}"
         )
 
     def _save_video_config(self, silent: bool = False):
@@ -1596,6 +1603,7 @@ class ReviewVideoApp(QMainWindow):
         self.cfg["default_frame_transform"] = self.frame_transform
         self.cfg["default_pause_for_frame_edit"] = self.chk_pause_frame.isChecked()
         self.cfg["default_random_mirror"] = self.chk_random_mirror.isChecked() if hasattr(self, "chk_random_mirror") else False
+        self.cfg["max_quality_ai"] = self.chk_max_quality_ai.isChecked() if hasattr(self, "chk_max_quality_ai") else False
         save_config(self.cfg)
         self._refresh_active_cfg_summary()
         if not silent:
@@ -1674,6 +1682,7 @@ class ReviewVideoApp(QMainWindow):
             "frame_transform": dict(self.frame_transform),
             "pause_for_frame_edit": self.chk_pause_frame.isChecked(),
             "random_mirror": self.chk_random_mirror.isChecked() if hasattr(self, "chk_random_mirror") else False,
+            "max_quality_ai": self.chk_max_quality_ai.isChecked() if hasattr(self, "chk_max_quality_ai") else False,
             "output_mode": "capcut_draft" if self.out_grp.checkedId() == 1 else "render_form",
             "capcut_drafts_dir": self.edt_cc_dir.text().strip(),
             "cookie_mode": self._current_cookie_mode(),

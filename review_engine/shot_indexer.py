@@ -227,11 +227,13 @@ class ShotIndexer:
         max_sheet_shots: int = 200,
         multi_source_mode: bool = False,
         skip_sheets: bool = False,
+        max_quality_ai: bool = False,
         force: bool = False,
     ) -> dict[str, Any]:
         job_path = Path(job_dir)
-        catalog_path = job_path / ("shot_catalog_multi.json" if multi_source_mode else "shot_catalog.json")
-        sheets_dir = job_path / "shot_sheets"
+        suffix = "_hq" if (max_quality_ai and not skip_sheets) else ""
+        catalog_path = job_path / (f"shot_catalog_multi{suffix}.json" if multi_source_mode else f"shot_catalog{suffix}.json")
+        sheets_dir = job_path / ("shot_sheets_hq" if max_quality_ai else "shot_sheets")
 
         if catalog_path.is_file() and not force:
             try:
@@ -317,7 +319,10 @@ class ShotIndexer:
             else:
                 sampled = usable_thumbs
 
-            sheet_paths = _render_5x5_contact_sheets(sampled, sheets_dir)
+            if max_quality_ai:
+                sheet_paths = _render_5x5_contact_sheets(sampled, sheets_dir, grid_cols=4, grid_rows=4, cell_w=480, cell_h=270)
+            else:
+                sheet_paths = _render_5x5_contact_sheets(sampled, sheets_dir)
 
             # Write a compact human/AI-readable text index right inside shot_sheets/ for agy CLI
             timeline_lines = []
@@ -360,6 +365,7 @@ class ShotIndexer:
         kept_items: list[dict[str, Any]],
         out_dir: str | Path,
         max_total_shots: int = 150,
+        max_quality_ai: bool = False,
     ) -> tuple[list[str], int]:
         """Pack ALL usable shots from multiple videos (V1..Vn) into dense 5x5 contact sheets (0 wasted black cells!).
 
@@ -414,12 +420,18 @@ class ShotIndexer:
                 cap.release()
             timeline_lines.append("")
 
-        sheet_paths = _render_5x5_contact_sheets(packed_thumbs, out_path)
+        if max_quality_ai:
+            sheet_paths = _render_5x5_contact_sheets(packed_thumbs, out_path, grid_cols=4, grid_rows=4, cell_w=480, cell_h=270)
+            grid_lbl = "4×4 Full HD"
+        else:
+            sheet_paths = _render_5x5_contact_sheets(packed_thumbs, out_path)
+            grid_lbl = "5×5"
         (out_path / "shot_timeline.txt").write_text("\n".join(timeline_lines), encoding="utf-8")
         logger.info(
-            "📦 [Packed Multi-Sheets] Đã nén %d cảnh của %d video vào đúng %d lưới 5×5 kín ô (0 ô thừa)!",
+            "📦 [Packed Multi-Sheets] Đã nén %d cảnh của %d video vào đúng %d lưới %s kín ô (0 ô thừa)!",
             len(packed_thumbs),
             len(kept_items),
             len(sheet_paths),
+            grid_lbl,
         )
         return sheet_paths, len(packed_thumbs)

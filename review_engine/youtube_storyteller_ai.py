@@ -103,6 +103,7 @@ class AdaptiveStorytellerAI:
         available_voices: list[dict[str, Any]] | None = None,
         srt_cues: list[dict[str, Any]] | None = None,
         fast_brain: bool = False,
+        max_quality_ai: bool = False,
         variant_history: list[dict[str, Any]] | None = None,
         run_index: int = 1,
         force: bool = False,
@@ -113,7 +114,7 @@ class AdaptiveStorytellerAI:
         script_file = job_path / "script_beats_v3.json"
 
         src_dur = float(comprehension.get("duration_sec") or 60.0)
-        eff_target = max(35.0, min(float(target_duration_sec), max(45.0, src_dur * 0.85)))
+        eff_target = max(35.0, min(float(target_duration_sec), max(45.0, src_dur * 1.15)))
         wps = WORDS_PER_SEC.get(language.lower(), 3.2)
         target_words = int(round(eff_target * wps))
 
@@ -130,8 +131,9 @@ class AdaptiveStorytellerAI:
             eff_allow_inserts = False
         history = variant_history or []
 
-        # --- PASS 2: EDITORIAL STRATEGIST (HIGH TIER — short & creative, guaranteed distinct per run) ---
-        logger.info("🧠 [Pass 2 - High | Bản #%d] Bộ óc Biên tập viên đang sáng tạo góc nhìn MỚI (mode=%s, pacing=%s)...", run_index, narrative_mode, pacing_preset)
+        # --- PASS 2: EDITORIAL STRATEGIST (HIGH/MAX TIER — short & creative, guaranteed distinct per run) ---
+        p2_tier = "max" if max_quality_ai else "high"
+        logger.info("🧠 [Pass 2 - %s | Bản #%d] Bộ óc Biên tập viên đang sáng tạo góc nhìn MỚI (mode=%s, pacing=%s)...", p2_tier.upper(), run_index, narrative_mode, pacing_preset)
         editorial_plan = self._pass2_editorial_strategist(
             job_dir=str(job_path),
             comprehension=comprehension,
@@ -143,11 +145,13 @@ class AdaptiveStorytellerAI:
             available_voices=available_voices,
             variant_history=history,
             run_index=run_index,
+            max_quality_ai=max_quality_ai,
         )
         atomic_write_json(plan_file, editorial_plan)
 
-        # --- PASS 3A: MICRO-BEAT WRITER + DIRECT SHOT PICKER (LOW TIER — fast & clean JSON) ---
-        logger.info("✍️ [Pass 3A - Low | Bản #%d] Đang viết Micro-Beats & chọn shot_ids mới (~%d từ)...", run_index, target_words)
+        # --- PASS 3A: MICRO-BEAT WRITER + DIRECT SHOT PICKER ---
+        p3a_tier = "high" if max_quality_ai else "low"
+        logger.info("✍️ [Pass 3A - %s | Bản #%d] Đang viết Micro-Beats & chọn shot_ids mới (~%d từ)...", p3a_tier.upper(), run_index, target_words)
         draft_script = self._pass3a_write_beats(
             job_dir=str(job_path),
             comprehension=comprehension,
@@ -162,16 +166,17 @@ class AdaptiveStorytellerAI:
             pacing_preset=pacing_preset,
             variant_history=history,
             run_index=run_index,
+            max_quality_ai=max_quality_ai,
         )
 
-        # --- PASS 3B: SELF-CRITIC (auto-skipped for strong Codex/OpenAI models & fast_brain to save 3–6 mins + 35% tokens!) ---
+        # --- PASS 3B: SELF-CRITIC (always ON in Max Quality AI mode; auto-skipped on standard Codex/fast_brain) ---
         is_codex_backend = str(getattr(self.llm, "backend", "") or "").lower() in ("codex", "openai")
-        if fast_brain or is_codex_backend:
+        if (fast_brain or is_codex_backend) and not max_quality_ai:
             if is_codex_backend and not fast_brain:
                 logger.info("⚡ [Tối ưu tốc độ] Bỏ qua Pass 3B thừa trên Codex CLI (tiết kiệm 3–6 phút & ~35% token) → Chuyển thẳng sang tạo giọng & dựng hình!")
             final_script = draft_script
         else:
-            logger.info("🔍 [Pass 3B - Low] Bộ óc Tự phản biện đang kiểm duyệt văn nói & độ khớp shot_ids...")
+            logger.info("🔍 [Pass 3B - %s] Bộ óc Đạo diễn Kiểm duyệt đang chuốt văn nói & kiểm tra chéo hình–lời...", "MAX QUALITY" if max_quality_ai else "Standard")
             final_script = self._pass3b_self_critic(
                 job_dir=str(job_path),
                 comprehension=comprehension,
@@ -180,6 +185,7 @@ class AdaptiveStorytellerAI:
                 narrative_mode=narrative_mode,
                 target_words=target_words,
                 language=language,
+                compact_patch=is_codex_backend,
             )
 
         final_script = self._sanitize_script(
@@ -209,6 +215,7 @@ class AdaptiveStorytellerAI:
         available_voices: list[dict[str, Any]] | None = None,
         variant_history: list[dict[str, Any]] | None = None,
         run_index: int = 1,
+        max_quality_ai: bool = False,
     ) -> dict[str, Any]:
         profile = comprehension.get("content_profile") or {}
         raw_groups = comprehension.get("shot_groups") or []
@@ -334,8 +341,14 @@ class AdaptiveStorytellerAI:
                 "- Mã cảnh có tiền tố nguồn (`V1_Sxxx`, `V2_Sxxx`...): Beat đang kể về nguồn nào BẮT BUỘC chọn đúng mã cảnh của nguồn đó!\n"
             )
 
+        max_q_angle_note = (
+            "\n🌟 CHẾ ĐỘ CHẤT LƯỢNG TỐI ĐA (MAX QUALITY): Trước khi chốt `angle`, hãy tự phác 3 góc tiếp cận khác hẳn nhau trong `candidate_angles` "
+            "(ví dụ: tâm lý/nỗi sợ vs thực tế, kỹ thuật/tay nghề, cú lật phản ứng), tự chấm điểm độ giữ chân và chọn ĐÚNG góc cuốn hút nhất để triển khai!\n"
+            if max_quality_ai
+            else ""
+        )
         usr_p = f"""
-CHẾ ĐỘ: {mode_rule}{multi_block}{history_block}{voice_block}
+CHẾ ĐỘ: {mode_rule}{multi_block}{max_q_angle_note}{history_block}{voice_block}
 HỒ SƠ VIDEO: {json.dumps(profile, ensure_ascii=False)}
 ⭐ CẢNH ĐỈNH ƯU TIÊN CHO MỞ ĐẦU BẢN #{run_index} (chưa dùng ở bản trước): {fresh_hooks}
 ⭐ NHÓM CẢNH ĐẮT GIÁ / CAO TRÀO (TIER S): group_ids={tier_s_ids}
@@ -368,7 +381,7 @@ TRẢ VỀ JSON:
   ]
 }}
 """
-        return self.llm.ask_json(sys_p, usr_p, job_dir=job_dir, prefer_tier="high")
+        return self.llm.ask_json(sys_p, usr_p, job_dir=job_dir, prefer_tier=("max" if max_quality_ai else "high"))
 
     def _pass3a_write_beats(
         self,
@@ -385,6 +398,7 @@ TRẢ VỀ JSON:
         pacing_preset: str = "review",
         variant_history: list[dict[str, Any]] | None = None,
         run_index: int = 1,
+        max_quality_ai: bool = False,
     ) -> dict[str, Any]:
         raw_groups = comprehension.get("shot_groups") or []
         high_groups = [
@@ -507,6 +521,14 @@ TRẢ VỀ JSON:
                 "- ✂️ CHỐNG LẶP CẢNH & LỜI DÀI: Mỗi Beat chỉ dài **10–18 từ (~3.5–5.5 giây)**, chọn **2–3 shot liên tiếp xuôi thời gian** và KHÔNG BAO GIỜ dùng lại `shot_id` đã chọn ở Beat khác!"
             )
 
+        avg_wpb = 15.0 if narrative_mode == "multi_compilation" else 18.0
+        min_beats = max(6, int(round(min_w / avg_wpb)))
+        max_beats = max(min_beats + 4, int(round(max_w / avg_wpb)))
+        beat_budget_line = f"BẮT BUỘC viết ĐỦ **{min_w}–{max_w} từ** (tương đương **{min_beats}–{max_beats} Beat**, CẤM viết hụt dưới {min_w} từ hay ít hơn {min_beats} Beat!)"
+        if multi_src and int(multi_src.get("count") or 0) >= 2:
+            per_v = max(2, int(round(((min_beats + max_beats) / 2.0) / int(multi_src["count"]))))
+            beat_budget_line += f" — trung bình khoảng **{per_v} Beat cho mỗi video** (dồn nhiều Beat nhất cho khối `is_climax` hay nhất của từng video!)."
+
         usr_p = f"""
 CHIẾN LƯỢC PASS 2 (PHIÊN BẢN #{run_index}): {json.dumps(editorial_plan, ensure_ascii=False)}
 CHARACTER BIBLE: {json.dumps(profile.get("character_bible", []), ensure_ascii=False)}
@@ -514,7 +536,7 @@ KHO NHÓM CẢNH HỢP LỆ (CHỈ chọn shot_ids nằm trong danh sách này):
 {json.dumps(groups, ensure_ascii=False)}
 
 QUY TẮC:
-- Ngôn ngữ: {language} | Độ dài ƯỚC LƯỢNG trong khoảng ~{min_w}–{max_w} từ (~{min_sec:.0f}s–{max_sec:.0f}s) — hoàn toàn linh hoạt theo mạch truyện và độ dài cảnh, tuyệt đối không nhồi chữ thừa hay cắt cụt ý!
+- Ngôn ngữ: {language} | ĐỘ DÀI MỤC TIÊU (~{min_sec:.0f}s–{max_sec:.0f}s ở tốc độ đọc 1.0x): {beat_budget_line}
 - TƯ DUY CHỌN CẢNH: Xây câu chuyện xoay quanh các cảnh đắt giá `tier: "S"` và `tier: "A"`, giữ những chi tiết bối cảnh gọn gàng cần thiết để mạch nguyên nhân → hệ quả tự nhiên và rõ ràng.{multi_p3_note}
 - {order_rule}
 - {insert_rule}{avoid_block}
@@ -527,7 +549,7 @@ TRẢ VỀ JSON:
     {{
       "beat_id": 1,
       "section": "Tên phần",
-      "narration": "1-2 câu văn nói siêu gọn, sắc, cuốn (10-18 từ, ~3.5-5.5 giây), không chứa [SFX] hay markdown.",
+      "narration": "1-2 câu văn nói siêu gọn, sắc, cuốn (12-20 từ, ~4-6 giây), không chứa [SFX] hay markdown.",
       "shot_ids": ["S004", "S005"],
       "visual_focus": "Hình ảnh chính đang được kể trong Beat này",
       "mood": "suspense | funny | emotional | action | informative | dramatic | calm",
@@ -536,7 +558,7 @@ TRẢ VỀ JSON:
   ]
 }}
 """
-        return self.llm.ask_json(sys_p, usr_p, job_dir=job_dir, prefer_tier="low")
+        return self.llm.ask_json(sys_p, usr_p, job_dir=job_dir, prefer_tier=("high" if max_quality_ai else "low"))
 
     def _pass3b_self_critic(
         self,
@@ -547,10 +569,52 @@ TRẢ VỀ JSON:
         narrative_mode: str,
         target_words: int,
         language: str,
+        compact_patch: bool = False,
     ) -> dict[str, Any]:
         beats = draft_script.get("beats") or []
         cur_words = sum(len(str(b.get("narration") or "").split()) for b in beats)
         groups = comprehension.get("shot_groups") or []
+
+        if compact_patch:
+            # Fast compact patch mode (~40-60s on Codex CLI): only return improved beats instead of echoing 17KB JSON!
+            compact_beats = [
+                {"beat_id": b.get("beat_id"), "narration": b.get("narration"), "shot_ids": b.get("shot_ids")}
+                for b in beats
+            ]
+            compact_groups = [
+                {"shots": g["shot_ids"], "vis": str(g.get("visual_summary") or "")[:110]}
+                for g in groups
+            ]
+            sys_p = (
+                "Bạn là Đạo diễn Kiểm duyệt Kịch bản YouTube/TikTok triệu view (chế độ Vá Nhanh — chỉ sửa những Beat chưa đủ hay/chưa khớp hình).\n"
+                "Kiểm tra từng Beat với `vis` tương ứng và CHỈ trả về các Beat cần nâng cấp (viết lại thành văn nói đời thường cuốn hút, bỏ giọng tả camera an ninh, sửa mọi chi tiết lệch hình, giữ nguyên tổng số từ >= mục tiêu và thứ tự video V1→Vn).\n"
+                "Trả về JSON: {\"patches\": [{\"beat_id\": 3, \"narration\": \"câu mới sắc hơn\", \"shot_ids\": [\"V1_S004\"]}]}. Nếu tất cả đã ổn, trả {\"patches\": []}."
+            )
+            usr_p = (
+                f"NGÔN NGỮ: {language} | CHẾ ĐỘ: {narrative_mode} | TỪ HIỆN TẠI: {cur_words} / MỤC TIÊU: ~{target_words}\n"
+                f"KHO CẢNH: {json.dumps(compact_groups, ensure_ascii=False)}\n"
+                f"BẢN NHÁP: {json.dumps(compact_beats, ensure_ascii=False)}"
+            )
+            try:
+                patched = self.llm.ask_json(sys_p, usr_p, job_dir=job_dir, prefer_tier="low")
+                patches = (patched.get("patches") if isinstance(patched, dict) else None) or []
+                if isinstance(patches, list) and patches:
+                    by_id = {int(b.get("beat_id") or 0): b for b in beats}
+                    applied = 0
+                    for p in patches:
+                        if not isinstance(p, dict):
+                            continue
+                        bid = int(p.get("beat_id") or 0)
+                        if bid in by_id:
+                            if str(p.get("narration") or "").strip():
+                                by_id[bid]["narration"] = str(p["narration"]).strip()
+                            if isinstance(p.get("shot_ids"), list) and p["shot_ids"]:
+                                by_id[bid]["shot_ids"] = p["shot_ids"]
+                            applied += 1
+                    logger.info("✨ [Pass 3B Max Quality] Đã chuốt & nâng cấp %d/%d Beat!", applied, len(beats))
+            except Exception as exc:
+                logger.warning("Pass 3B Max Quality patch lỗi (%s), giữ bản nháp 3A.", exc)
+            return draft_script
 
         multi_src = comprehension.get("multi_source_info") or {}
         multi_critic_note = ""

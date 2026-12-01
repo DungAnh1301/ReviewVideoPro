@@ -112,8 +112,9 @@ class LLMClient:
         prefer_tier: str = "low",
     ) -> str:
         if self.backend == "agy":
+            agy_tier = "high" if (prefer_tier or "low").lower() in ("high", "max") else "low"
             if sheets_dir and os.path.isdir(sheets_dir):
-                return self._analyze_shot_sheets_via_agy(system_prompt, user_prompt, sheets_dir, prefer_tier=prefer_tier)
+                return self._analyze_shot_sheets_via_agy(system_prompt, user_prompt, sheets_dir, prefer_tier=agy_tier)
             if video_proxy_path:
                 return AntigravityProcessor.analyze_local_video(
                     system_prompt=system_prompt,
@@ -125,7 +126,7 @@ class LLMClient:
                 system_prompt=system_prompt,
                 user_prompt=user_prompt,
                 job_dir=job_dir,
-                prefer_tier=prefer_tier,
+                prefer_tier=agy_tier,
             )
 
         if self.backend == "codex":
@@ -337,10 +338,11 @@ class LLMClient:
         timeline_txt = ""
         if sheets_dir and os.path.isdir(sheets_dir):
             sdir = Path(sheets_dir).resolve()
-            raw_sheets = sorted(sdir.glob("shot_sheet_*.jpg"))[:8]
-            # When sending multiple 5x5 grids to Codex Vision, downscale gently to 1280x720 (Q82)
-            # so labels stay crisp while cutting Vision payload & latency by ~60% (prevents 300s timeouts!).
-            if len(raw_sheets) >= 2:
+            raw_sheets = sorted(sdir.glob("shot_sheet_*.jpg"))[:10]
+            keep_full_hd = bool(load_config().get("max_quality_ai", False))
+            # Standard mode: downscale multi-sheet Vision to 1280x720 (Q82) for speed.
+            # Max Quality AI mode: keep native 1920x1080 Full HD (4x4 grids) so AI reads micro-expressions & fine details!
+            if (not keep_full_hd) and len(raw_sheets) >= 2:
                 try:
                     from PIL import Image
                     for sf in raw_sheets:
@@ -382,7 +384,8 @@ class LLMClient:
             + f"\n\nSYSTEM INSTRUCTIONS:\n{system_prompt}\n\nUSER INPUT:\n{user_prompt}\n"
         )
 
-        reasoning_effort = "low" if (prefer_tier or "low").lower() == "low" else "medium"
+        tier_l = (prefer_tier or "low").lower()
+        reasoning_effort = "high" if tier_l == "max" else ("medium" if tier_l == "high" else "low")
         base_cmd = [
             exe, "exec",
             "--skip-git-repo-check",
