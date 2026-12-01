@@ -412,6 +412,16 @@ class BeatLockedEditor:
                     return safe_s, safe_e
                 return None
 
+        # Pre-compute shots reserved by LATER Beats so an earlier Beat NEVER steals a shot that a later Beat explicitly requested!
+        future_reserved_by_idx: list[set[str]] = []
+        for idx_i in range(len(beats)):
+            res_set: set[str] = set()
+            for later_b in beats[idx_i + 1:]:
+                for sid in (later_b.get("shot_ids") or []):
+                    if sid in shot_map:
+                        res_set.add(sid)
+            future_reserved_by_idx.append(res_set)
+
         for beat_idx, beat in enumerate(beats, start=1):
             is_opening_hook_beat = (beat_idx == 1)
             need_dur = float(beat.get("audio_duration_sec") or 0.0)
@@ -419,6 +429,7 @@ class BeatLockedEditor:
                 continue
 
             pref_ids = [sid for sid in (beat.get("shot_ids") or []) if sid in shot_map]
+            reserved_later = future_reserved_by_idx[beat_idx - 1] - set(pref_ids)
             # STRICT MULTI-SOURCE ISOLATION: Lock every shot/neighbor/filler in this Beat to the EXACT SAME source_video!
             # Prevents V1 Beats from ever bleeding into V2/V3/V4 clips!
             beat_src_video = str(shot_map[pref_ids[0]].get("source_video") or "") if pref_ids else ""
@@ -443,21 +454,35 @@ class BeatLockedEditor:
 
             if cand_ids and cand_ids[-1] in id_to_idx:
                 base_i = id_to_idx[cand_ids[-1]]
-                neighbors = []
-                for offset in (1, 2, -1, 3, -2, 4, 5):
+                # Strictly prefer FORWARD neighbors first (+1,+2,+3,+4,+5) and NEVER steal shots reserved for later Beats!
+                neighbors_fwd: list[str] = []
+                neighbors_bwd: list[str] = []
+                for offset in (1, 2, 3, 4, 5, -1, -2, -3):
                     ni = base_i + offset
                     if 0 <= ni < len(ordered_ids):
                         nsid = ordered_ids[ni]
-                        # NEVER cross into a different source_video!
-                        if nsid in same_src_ids and nsid not in cand_ids and nsid not in used_shot_ids:
-                            neighbors.append(nsid)
+                        if (
+                            nsid in same_src_ids
+                            and nsid not in cand_ids
+                            and nsid not in used_shot_ids
+                            and nsid not in reserved_later
+                        ):
+                            if offset > 0:
+                                neighbors_fwd.append(nsid)
+                            else:
+                                neighbors_bwd.append(nsid)
                 if self.variant_index > 1:
-                    neighbors.sort(key=lambda sid: (1 if sid in avoid_set else 0))
-                cand_ids.extend(neighbors)
+                    neighbors_fwd.sort(key=lambda sid: (1 if sid in avoid_set else 0))
+                    neighbors_bwd.sort(key=lambda sid: (1 if sid in avoid_set else 0))
+                cand_ids.extend(neighbors_fwd)
+                cand_ids.extend(neighbors_bwd)
             if not cand_ids:
-                cand_ids = [sid for sid in ordered_ids if sid in same_src_ids and sid not in used_shot_ids] or [
-                    sid for sid in ordered_ids if sid in same_src_ids
-                ] or list(ordered_ids)
+                cand_ids = (
+                    [sid for sid in ordered_ids if sid in same_src_ids and sid not in used_shot_ids and sid not in reserved_later]
+                    or [sid for sid in ordered_ids if sid in same_src_ids and sid not in used_shot_ids]
+                    or [sid for sid in ordered_ids if sid in same_src_ids]
+                    or list(ordered_ids)
+                )
 
             first_sh = shot_map[cand_ids[0]]
             first_clean_dur = max(0.2, (first_sh["end"] - 0.04) - (first_sh["start"] + 0.04))
@@ -499,33 +524,49 @@ class BeatLockedEditor:
             while total_avail < need_dur * SPEED_MIN and len(chosen_shots_meta) < 4 and chosen_shots_meta:
                 last_sh = chosen_shots_meta[-1]
                 cur_ids = {s["shot_id"] for s in chosen_shots_meta}
-                # Priority 1: Unused shot in the EXACT SAME semantic shot_group (same source video)
+                # Priority 1: Unused & unreserved shot in the EXACT SAME semantic shot_group (same source video)
                 cands_extra = [
                     s for s in same_group_pool
                     if s["shot_id"] not in cur_ids
                     and s["shot_id"] not in used_shot_ids
+                    and s["shot_id"] not in reserved_later
                     and (s["end"] - s["start"]) >= max(1.6, (need_dur * SPEED_MIN - total_avail) * 0.7)
                 ]
                 if not cands_extra:
                     cands_extra = [
                         s for s in same_group_pool
-                        if s["shot_id"] not in cur_ids and s["shot_id"] not in used_shot_ids
+                        if s["shot_id"] not in cur_ids
+                        and s["shot_id"] not in used_shot_ids
+                        and s["shot_id"] not in reserved_later
+                        and (s["end"] - s["start"]) >= 1.2
                     ]
-                # Priority 2: Unused shot from the EXACT SAME source video (never bleed into V2/V3!)
+                # Priority 2: Unused & unreserved shot from the EXACT SAME source video (prefer FORWARD in time!)
                 if not cands_extra:
                     cands_extra = [
                         s for s in same_src_shots
                         if s["shot_id"] not in cur_ids
                         and s["shot_id"] not in used_shot_ids
+                        and s["shot_id"] not in reserved_later
+                        and (s["end"] - s["start"]) >= 1.2
                     ]
                 if not cands_extra:
                     break
                 if cands_extra[0] in same_group_pool:
-                    nxt = max(cands_extra, key=lambda s: float(s.get("motion_score") or 0.0))
+                    nxt = min(
+                        cands_extra,
+                        key=lambda s: (0 if s["start"] >= last_sh["end"] - 0.1 else 1, abs(s["start"] - last_sh["end"])),
+                    )
                 else:
-                    nxt = min(cands_extra, key=lambda s: abs(s["start"] - last_sh["end"]))
+                    nxt = min(
+                        cands_extra,
+                        key=lambda s: (0 if s["start"] >= last_sh["end"] - 0.1 else 1, abs(s["start"] - last_sh["end"])),
+                    )
                 chosen_shots_meta.append(nxt)
                 total_avail += max(0.3, nxt["end"] - nxt["start"] - 0.08)
+
+            # ALWAYS sort chosen shots chronologically inside the Beat so footage NEVER plays backwards!
+            if len(chosen_shots_meta) > 1:
+                chosen_shots_meta.sort(key=lambda s: float(s.get("start") or 0.0))
 
             # Split voice duration across chosen shots at real speech pauses (never cut mid-word!)
             target_durs = _find_voice_pause_splits(
@@ -559,10 +600,10 @@ class BeatLockedEditor:
                     "same_group" if shot_to_group.get(chosen_sh["shot_id"]) in beat_group_ids else "fallback_outside"
                 )
                 if found is None:
-                    # Tier 1: Unused shot in the EXACT SAME semantic shot_group
+                    # Tier 1: Unused & unreserved shot in the EXACT SAME semantic shot_group (prefer forward)
                     same_grp_unused = sorted(
-                        [s for s in same_group_pool if s["shot_id"] not in used_shot_ids],
-                        key=lambda s: abs(s["start"] - sh["start"]),
+                        [s for s in same_group_pool if s["shot_id"] not in used_shot_ids and s["shot_id"] not in reserved_later],
+                        key=lambda s: (0 if s["start"] >= sh["start"] else 1, abs(s["start"] - sh["start"])),
                     )
                     for alt in same_grp_unused:
                         a_s = round(alt["start"] + 0.04, 3)
@@ -574,11 +615,11 @@ class BeatLockedEditor:
                             match_level = "same_group"
                             break
 
-                    # Tier 2: Nearest unused shot inside the EXACT SAME source video (NEVER cross into V2/V3!)
+                    # Tier 2: Nearest unused & unreserved shot inside the EXACT SAME source video (prefer forward, NEVER cross into V2/V3!)
                     if found is None:
                         alt_pool = sorted(
-                            [s for s in same_src_shots if s["shot_id"] not in used_shot_ids],
-                            key=lambda s: abs(s["start"] - sh["start"]),
+                            [s for s in same_src_shots if s["shot_id"] not in used_shot_ids and s["shot_id"] not in reserved_later],
+                            key=lambda s: (0 if s["start"] >= sh["start"] else 1, abs(s["start"] - sh["start"])),
                         )
                         for alt in alt_pool:
                             a_s = round(alt["start"] + 0.04, 3)
@@ -658,17 +699,25 @@ class BeatLockedEditor:
                 if gap > 0.12:
                     fill_pool = [
                         s for s in same_group_pool
-                        if s["shot_id"] not in used_shot_ids and (s["end"] - s["start"]) >= max(0.5, gap * SPEED_MIN)
-                    ] or [
-                        s for s in same_src_shots
                         if s["shot_id"] not in used_shot_ids
+                        and s["shot_id"] not in reserved_later
                         and (s["end"] - s["start"]) >= max(0.5, gap * SPEED_MIN)
                     ] or [
                         s for s in same_src_shots
                         if s["shot_id"] not in used_shot_ids
+                        and s["shot_id"] not in reserved_later
+                        and (s["end"] - s["start"]) >= max(0.5, gap * SPEED_MIN)
+                    ] or [
+                        s for s in same_src_shots
+                        if s["shot_id"] not in used_shot_ids and s["shot_id"] != chosen_sh["shot_id"]
+                    ] or [
+                        s for s in same_src_shots if s["shot_id"] != chosen_sh["shot_id"]
                     ] or same_src_shots
                     if fill_pool:
-                        fsh = min(fill_pool, key=lambda s: abs(s["start"] - chosen_sh["end"]))
+                        fsh = min(
+                            fill_pool,
+                            key=lambda s: (0 if s["start"] >= chosen_sh["end"] - 0.1 else 1, abs(s["start"] - chosen_sh["end"])),
+                        )
                         f_s = round(fsh["start"] + 0.04, 3)
                         f_e = round(min(max(f_s + 0.3, fsh["end"] - 0.04), f_s + gap), 3)
                         f_dur = max(0.2, f_e - f_s)
@@ -687,6 +736,10 @@ class BeatLockedEditor:
                         })
                         used_shot_ids.add(fsh["shot_id"])
                         used_intervals.append((f_src, f_s, f_e))
+
+            # Guarantee forward chronological flow inside every Beat (NEVER jump backwards 51s -> 38s -> 29s!)
+            if len(planned_shots) > 1 and len({p["source_video"] for p in planned_shots}) == 1:
+                planned_shots.sort(key=lambda p: float(p.get("src_start") or 0.0))
 
             entry = dict(beat)
             entry["planned_shots"] = planned_shots

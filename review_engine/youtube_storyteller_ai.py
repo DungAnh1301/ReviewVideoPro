@@ -469,8 +469,9 @@ TRẢ VỀ JSON:
             order_chain = " → ".join(f"V{i+1}" for i in range(n_src))
             multi_p3_note = (
                 f"\n- ⭐ LINK #1 (`V1`) LÀ LINK HOOK CHÍNH: BẮT BUỘC BEAT 1 (Mở đầu / Hook) phải chọn cảnh đắt giá, hút mắt nhất từ **`V1_Sxxx`**!\n"
-                f"- 📋 TỔNG HỢP {n_src} VIDEO ĐÚNG THỨ TỰ ({order_chain}): Các Beat BẮT BUỘC đi lần lượt đúng thứ tự **{order_chain}** (review xong V1 rồi mới sang V2 → V3 → ... → V{n_src}, TUYỆT ĐỐI KHÔNG nhảy lùi hay đảo thứ tự link!). "
-                "Đảm bảo MỌI nguồn đều xuất hiện rõ ràng, có câu nối chuyển mượt giữa các video, và Beat kể về video nào chỉ dùng `shot_ids` mang đúng tiền tố `Vk_Sxxx` của video đó!"
+                f"- 📋 TỔNG HỢP {n_src} VIDEO ĐÚNG THỨ TỰ & ĐÚNG MÔ-TÍP ({order_chain}): Các Beat BẮT BUỘC đi lần lượt đúng thứ tự **{order_chain}** (xong V1 mới sang V2 → V3 → ... → V{n_src}, KHÔNG đảo thứ tự link!).\n"
+                "- ⏩ BẮT BUỘC KỂ XUÔI THỜI GIAN TRONG TỪNG VIDEO (`V1..Vn`): Chỉ DUY NHẤT Beat 1 (Hook của V1) được phép mượn cảnh cao trào; còn lại TẤT CẢ các video `V1..Vn` BẮT BUỘC đi theo đúng mô-típ mạch lạc: **Thử thách/tình huống (đầu) → Khoảnh khắc căng thẳng nhất (giữa) → Kết quả & phản ứng (cuối)** — mã `shot_ids` trong từng video PHẢI tăng dần xuôi thời gian (ví dụ `V3_S002, V3_S003` → `V3_S005`). TUYỆT ĐỐI CẤM chiếu cảnh cuối trước rồi quay ngược lại cảnh đầu ở `V2..Vn`!\n"
+                "- ✂️ CHỐNG LẶP CẢNH & LỜI DÀI: Mỗi Beat chỉ dài **10–18 từ (~3.5–5.5 giây)**, chọn **2–3 shot liên tiếp xuôi thời gian** và KHÔNG BAO GIỜ dùng lại `shot_id` đã chọn ở Beat khác!"
             )
 
         usr_p = f"""
@@ -493,7 +494,7 @@ TRẢ VỀ JSON:
     {{
       "beat_id": 1,
       "section": "Tên phần",
-      "narration": "1-2 câu văn nói tự nhiên (16-28 từ), không chứa [SFX] hay markdown.",
+      "narration": "1-2 câu văn nói siêu gọn, sắc, cuốn (10-18 từ, ~3.5-5.5 giây), không chứa [SFX] hay markdown.",
       "shot_ids": ["S004", "S005"],
       "visual_focus": "Hình ảnh chính đang được kể trong Beat này",
       "mood": "suspense | funny | emotional | action | informative | dramatic | calm",
