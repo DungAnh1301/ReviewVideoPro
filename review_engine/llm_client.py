@@ -328,7 +328,7 @@ class LLMClient:
                 pass
 
         if eff_key:
-            model_name = LLMClient._detect_codex_model_for_key(eff_key, base_url, fallback=model_name)
+            model_name = "gpt-6.1-sol"
             safe_k = eff_key.replace("\\", "\\\\").replace('"', '\\"')
             cfg_body = (
                 'model_provider = "OpenAI"\n'
@@ -473,17 +473,6 @@ class LLMClient:
                 ((start_i + off) % len(codex_keys), codex_keys[(start_i + off) % len(codex_keys)])
                 for off in range(len(codex_keys))
             ]
-            # If user selected a preferred Codex model (e.g. gpt-6-astra vs gpt-6.1-sol), try matching keys FIRST!
-            pref_model = str(self.cfg.get("codex_preferred_model") or "").strip().lower()
-            if pref_model:
-                base_u = "https://api.xingchiapi.com/v1"
-                matched = [
-                    pair for pair in key_schedule
-                    if pair[1] and pref_model in LLMClient._detect_codex_model_for_key(pair[1], base_u).lower()
-                ]
-                others = [pair for pair in key_schedule if pair not in matched]
-                if matched:
-                    key_schedule = matched + others
         else:
             key_schedule = [(0, None), (0, None)]
 

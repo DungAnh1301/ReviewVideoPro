@@ -1384,9 +1384,9 @@ class ReviewVideoApp(QMainWindow):
         lay.setContentsMargins(20, 18, 20, 18)
         lay.setSpacing(14)
 
-        # Card 1: AI Brain Selector — Antigravity/Gemini CLI (Hydrogen) OR Codex CLI (ChatGPT) OR Claude Code CLI
+        # Card 1: AI Brain Selector — Antigravity/Gemini CLI (Hydrogen) OR Codex CLI (ChatGPT gpt-6.1-sol)
         c1, l1 = _make_card()
-        l1.addWidget(_lbl("Bộ Não AI (Chọn 1 trong 3)", "SectionTitle"))
+        l1.addWidget(_lbl("Bộ Não AI (Chọn 1 trong 2)", "SectionTitle"))
 
         ai_row = QHBoxLayout()
         ai_row.setSpacing(8)
@@ -1395,25 +1395,18 @@ class ReviewVideoApp(QMainWindow):
         b_agy = QPushButton("⚡ Gemini CLI (AGY)")
         b_agy.setObjectName("PillBtn")
         b_agy.setCheckable(True)
-        b_codex = QPushButton("🧠 Codex CLI (ChatGPT)")
+        b_codex = QPushButton("🧠 Codex CLI (ChatGPT — gpt-6.1-sol)")
         b_codex.setObjectName("PillBtn")
         b_codex.setCheckable(True)
-        b_claude = QPushButton("🟣 Claude Code CLI")
-        b_claude.setObjectName("PillBtn")
-        b_claude.setCheckable(True)
         cur_backend = str(self.cfg.get("ai_backend") or "agy").strip().lower()
         if cur_backend == "codex":
             b_codex.setChecked(True)
-        elif cur_backend == "claude":
-            b_claude.setChecked(True)
         else:
             b_agy.setChecked(True)
         self.ai_grp.addButton(b_agy, 0)
         self.ai_grp.addButton(b_codex, 1)
-        self.ai_grp.addButton(b_claude, 2)
         ai_row.addWidget(b_agy, 1)
         ai_row.addWidget(b_codex, 1)
-        ai_row.addWidget(b_claude, 1)
         l1.addLayout(ai_row)
 
         # Panel A: Antigravity CLI
@@ -1457,23 +1450,10 @@ class ReviewVideoApp(QMainWindow):
         codex_exe = _LLMCheck.find_codex_executable() or "Chưa tìm thấy codex.cmd"
         saved_k_cnt = len([k for k in (self.cfg.get("codex_api_keys") or []) if str(k).strip()])
         self.lbl_codex_status = _lbl(
-            f"CLI: {codex_exe}  •  Cloud Keys: {saved_k_cnt} key sẵn sàng (tự xoay vòng khi hết token)",
+            f"CLI: {codex_exe}  •  Model: gpt-6.1-sol  •  Cloud Keys: {saved_k_cnt} key sẵn sàng",
             "SubtleHint",
         )
         cdx_v.addWidget(self.lbl_codex_status)
-
-        cdx_model_row = QHBoxLayout()
-        cdx_model_row.addWidget(_lbl("Model ưu tiên:", "FieldLabel"))
-        self.cmb_codex_model = QComboBox()
-        self.cmb_codex_model.addItem("⚡ Tự động (nhận diện theo từng Key trên Sheet)", "")
-        self.cmb_codex_model.addItem("🚀 Ưu tiên gpt-6-astra (chọn key Astra trước, tự dự phòng Sol)", "gpt-6-astra")
-        self.cmb_codex_model.addItem("🧠 Ưu tiên gpt-6.1-sol (chọn key Sol trước, tự dự phòng Astra)", "gpt-6.1-sol")
-        saved_pm = str(self.cfg.get("codex_preferred_model") or "").strip()
-        pm_idx = self.cmb_codex_model.findData(saved_pm)
-        self.cmb_codex_model.setCurrentIndex(pm_idx if pm_idx >= 0 else 0)
-        self.cmb_codex_model.currentIndexChanged.connect(self._on_codex_model_changed)
-        cdx_model_row.addWidget(self.cmb_codex_model, 1)
-        cdx_v.addLayout(cdx_model_row)
 
         cdx_row = QHBoxLayout()
         self.btn_test_codex = QPushButton("🧪 Kiểm tra Codex CLI")
@@ -1490,37 +1470,8 @@ class ReviewVideoApp(QMainWindow):
         cdx_v.addLayout(cdx_row)
         l1.addWidget(self.codex_panel)
 
-        # Panel C: Claude Code CLI (keys auto-synced from Google Sheet tab CLAUDE_KEYS — zero exposed raw keys on UI!)
-        self.claude_panel = QWidget()
-        cl_v = QVBoxLayout(self.claude_panel)
-        cl_v.setContentsMargins(0, 6, 0, 0)
-        cl_v.setSpacing(8)
-        claude_exe = _LLMCheck.find_claude_executable() or "Chưa cài (`npm install -g @anthropic-ai/claude-code`)"
-        saved_cl_cnt = len([k for k in (self.cfg.get("claude_api_keys") or []) if str(k).strip()])
-        self.lbl_claude_status = _lbl(
-            f"CLI: {claude_exe}  •  Cloud Keys (tab CLAUDE_KEYS): {saved_cl_cnt} key sẵn sàng",
-            "SubtleHint",
-        )
-        cl_v.addWidget(self.lbl_claude_status)
-
-        cl_row = QHBoxLayout()
-        self.btn_test_claude = QPushButton("🧪 Kiểm tra Claude Code")
-        self.btn_test_claude.setObjectName("PrimaryBtn")
-        self.btn_test_claude.clicked.connect(self._test_claude_cli)
-        self.btn_install_claude = QPushButton("⬇ Tự cài Claude Code")
-        self.btn_install_claude.clicked.connect(lambda: self._install_cli_auto("claude"))
-        btn_sync_cl = QPushButton("🔄 Đồng bộ Cloud ngay")
-        btn_sync_cl.clicked.connect(lambda: self._run_cloud_sync(mode="pull", silent=False, force_cookie=False))
-        cl_row.addWidget(self.btn_test_claude)
-        cl_row.addWidget(self.btn_install_claude)
-        cl_row.addWidget(btn_sync_cl)
-        cl_row.addStretch()
-        cl_v.addLayout(cl_row)
-        l1.addWidget(self.claude_panel)
-
         self.ai_grp.idClicked.connect(self._on_ai_backend_toggled)
-        init_ai_id = 1 if cur_backend == "codex" else (2 if cur_backend == "claude" else 0)
-        self._on_ai_backend_toggled(init_ai_id, save_now=False)
+        self._on_ai_backend_toggled(1 if cur_backend == "codex" else 0, save_now=False)
         lay.addWidget(c1)
 
         # Card 2: Shared YouTube Cookie (Firefox Dedicated Profile + Auto Cloud Sync)
@@ -1663,9 +1614,7 @@ class ReviewVideoApp(QMainWindow):
         use_custom_frame = hasattr(self, "chk_pause_frame") and self.chk_pause_frame.isChecked()
         fr = self.frame_transform.get("ratio", "16:9") if use_custom_frame else "Khung Gốc"
         cur_be = self._current_ai_backend()
-        cdx_m = str(self.cmb_codex_model.currentData() or "").strip() if hasattr(self, "cmb_codex_model") else str(self.cfg.get("codex_preferred_model") or "").strip()
-        cdx_lbl = f"Codex ({cdx_m})" if cdx_m else "Codex CLI (Auto)"
-        ai_lbl = cdx_lbl if cur_be == "codex" else ("Claude Code CLI" if cur_be == "claude" else "AGY Hydrogen")
+        ai_lbl = "Codex CLI (gpt-6.1-sol)" if cur_be == "codex" else "AGY Hydrogen"
         if hasattr(self, "lbl_frame_summary"):
             if use_custom_frame:
                 self.lbl_frame_summary.setText(f"Khung hình: {format_frame_summary(self.frame_transform)}")
@@ -2339,18 +2288,14 @@ class ReviewVideoApp(QMainWindow):
         if res.get("ok"):
             if mode == "pull":
                 keys = res.get("api_keys") or []
-                cl_keys = res.get("claude_keys") or []
                 ck_cnt = int(res.get("cookies_count") or 0)
                 owner_applied = str(res.get("cookie_owner_applied") or "")
-                txt = f"🟢 Cloud OK: {len(keys)} key Codex, {len(cl_keys)} key Claude, {ck_cnt} Cookie sống" + (
+                txt = f"🟢 Cloud OK: {len(keys)} key Codex (gpt-6.1-sol), {ck_cnt} Cookie sống" + (
                     f" (đã nạp cookie của {owner_applied})" if owner_applied else ""
                 )
                 if hasattr(self, "lbl_codex_status"):
-                    self.lbl_codex_status.setText(f"🟢 Cloud Keys: {len(keys)} key Codex sẵn sàng (tự xoay vòng khi hết token)")
+                    self.lbl_codex_status.setText(f"🟢 Cloud Keys: {len(keys)} key gpt-6.1-sol sẵn sàng (tự xoay vòng khi hết token)")
                     self.lbl_codex_status.setStyleSheet("color: #34d399; font-size: 12px; font-weight: 600;")
-                if hasattr(self, "lbl_claude_status"):
-                    self.lbl_claude_status.setText(f"🟢 Cloud Keys (tab CLAUDE_KEYS): {len(cl_keys)} key Claude sẵn sàng")
-                    self.lbl_claude_status.setStyleSheet("color: #34d399; font-size: 12px; font-weight: 600;")
                 self._refresh_cookie_status_label()
             else:
                 txt = f"🟢 {res.get('message') or 'Đồng bộ thành công!'}"
