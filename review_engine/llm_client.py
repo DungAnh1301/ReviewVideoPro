@@ -241,13 +241,24 @@ class LLMClient:
 
     @classmethod
     def _detect_codex_model_for_key(cls, api_key: str, base_url: str, fallback: str = "gpt-6.1-sol") -> str:
-        """Auto-detect the exact model slug (e.g., gpt-6-astra vs gpt-6.1-sol) assigned to a XingchiAPI/Codex key (cached per key)."""
+        """Auto-detect the exact model slug (e.g., gpt-6-astra vs gpt-6.1-sol) for a key — persisted in config.json so each key is checked ONLY ONCE ever!"""
         k = (api_key or "").strip()
         if not k:
             return fallback
         if k in cls._codex_key_model_cache:
             return cls._codex_key_model_cache[k]
+        # Check persistent cache in config.json first (0ms, 0 network calls after first detection!)
+        try:
+            saved_map = load_config().get("codex_key_models") or {}
+            if isinstance(saved_map, dict) and str(saved_map.get(k) or "").strip():
+                cached_m = str(saved_map[k]).strip()
+                cls._codex_key_model_cache[k] = cached_m
+                return cached_m
+        except Exception:
+            pass
+
         detected = fallback
+        found_live = False
         try:
             import requests
 
@@ -259,13 +270,23 @@ class LLMClient:
                 gpt_ids = [m for m in ids if not m.lower().startswith("claude")]
                 pool = gpt_ids or ids
                 if pool:
-                    # Prefer astra if present, else first available model for this key's group
                     astra = [m for m in pool if "astra" in m.lower()]
                     detected = astra[0] if astra else pool[0]
-                    logger.info("🎯 [CODEX CLI] Tự nhận diện model cho Key (...%s) → %s", k[-6:] if len(k) >= 6 else "***", detected)
+                    found_live = True
+                    logger.info("🎯 [CODEX CLI] Tự nhận diện & lưu nhớ model cho Key (...%s) → %s", k[-6:] if len(k) >= 6 else "***", detected)
         except Exception:
             pass
         cls._codex_key_model_cache[k] = detected
+        if found_live:
+            try:
+                from core.config_manager import save_config
+                cfg = load_config()
+                m_map = dict(cfg.get("codex_key_models") or {})
+                m_map[k] = detected
+                cfg["codex_key_models"] = m_map
+                save_config(cfg)
+            except Exception:
+                pass
         return detected
 
     @staticmethod
