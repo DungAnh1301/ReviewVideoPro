@@ -292,7 +292,7 @@ class AdaptiveStorytellerAI:
         if narrative_mode == "multi_compilation":
             mode_rule = (
                 "CHẾ ĐỘ TỔNG HỢP NHIỀU LINK (MULTI-COMPILATION — LỌC ĐOẠN CHÁN, GIỮ LIỀN KHỐI CẢNH HAY): "
-                "Đi tuần tự đúng thứ tự V1 → V2 → ... → Vn (CHỈ Link #1 làm Hook mở đầu). "
+                "Đi tuần tự đúng thứ tự V1 → V2 → ... → Vn (CHỈ Link #1 làm Hook chính và cho Link #1 thời lượng nhỉnh hơn một chút ~1.5x so với mỗi link phụ). "
                 "Trong MỖI video Vk: CẮT BỎ đoạn chuẩn bị/chào hỏi nhàm chán ở đầu, "
                 "DỒN 60–75% THỜI LƯỢNG cho ĐÚNG KHỐI HAY NHẤT (`climax: true` / `tier: S`) bằng cách giữ liền mạch 2–4 shot kế tiếp nhau, "
                 "rồi chốt gọn 1 nhịp ngắn cho phản ứng/kết quả. TUYỆT ĐỐI KHÔNG đảo ngược thời gian trong từng video!"
@@ -576,8 +576,14 @@ TRẢ VỀ JSON:
 
         beat_budget_line = f"BẮT BUỘC trả về mảng `beats` đầy đủ gồm **{min_beats}–{max_beats} Beat** (mỗi Beat **{wpb_lo}–{wpb_hi} từ**, tổng ~**{min_w}–{max_w} từ**, CẤM trả về `beats` rỗng!)."
         if multi_src and int(multi_src.get("count") or 0) >= 2:
-            per_v = max(2, int(round(ideal_beats / int(multi_src["count"]))))
-            beat_budget_line += f" — trung bình khoảng **{per_v} Beat cho mỗi video** (dồn nhiều thời lượng nhất cho khối `is_climax` hay nhất của từng video!)."
+            n_vids = int(multi_src["count"])
+            # Give Link #1 (V1 — hero/hook link) slightly more screen time (~1.5x-1.7x each other link, i.e. +1-2 Beats)
+            other_v = max(2, int(round(ideal_beats / (n_vids + 0.6))))
+            v1_beats = max(other_v + 1, int(round(other_v * 1.6)))
+            beat_budget_line += (
+                f" — trong đó **Link #1 (`V1` — link chủ chốt)** chiếm thời lượng nhỉnh hơn một chút (**{v1_beats} Beat**), "
+                f"còn mỗi link phụ (`V2..V{n_vids}`) gọn gàng khoảng **{other_v} Beat** (dồn nhiều thời lượng nhất cho khối `is_climax` hay nhất của từng video!)."
+            )
 
         # Compact Pass 2 strategy so Pass 3A prompt stays fast & clean (skip bloated candidate_angles/rationale!)
         hook_candidates: list[str] = []

@@ -303,8 +303,8 @@ def export_to_capcut_draft(
     subtitle_fragments: list[dict[str, Any]] = []
 
     eff_speed = max(0.5, min(2.0, float(playback_speed or 1.0)))
-    # Safe anti-clip cap in CapCut (1.0 = 0dB, up to 2.2 = ~+6.8dB clean without distortion)
-    eff_vol = max(0.1, min(2.2, float(audio_volume if audio_volume is not None else 1.0)))
+    # CapCut PC audio volume: 1.0 = 0 dB, 2.0 = +6 dB, 4.0 = +12 dB, 10.0 = +20 dB (CapCut max slider!)
+    eff_vol = max(0.1, min(10.0, float(audio_volume if audio_volume is not None else 1.0)))
     cursor_us = 0
 
     if mode == "multi_track" and segment_manifest:

@@ -1381,7 +1381,7 @@ class BeatLockedEditor:
         srt_path = job_path / "review.srt"
 
         eff_speed = max(0.5, min(2.0, float(final_speed or 1.0)))
-        eff_vol_pct = max(10.0, min(300.0, float(final_volume_pct if final_volume_pct is not None else 100.0)))
+        eff_vol_pct = max(10.0, min(1000.0, float(final_volume_pct if final_volume_pct is not None else 100.0)))
         has_speed = abs(eff_speed - 1.0) > 0.005
         has_vol = abs(eff_vol_pct - 100.0) > 0.5
 
