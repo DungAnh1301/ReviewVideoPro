@@ -30,6 +30,8 @@ INCLUDE_FILES = [
     "version.json",
     "requirements.txt",
     "ReviewVideoPro.exe",
+    "CAI_DAT_MAY_MOI.bat",
+    "CHAY_APP_DEBUG.bat",
     "google_apps_script_sync.gs",
 ]
 INCLUDE_DIRS = [
@@ -38,6 +40,8 @@ INCLUDE_DIRS = [
     "studios",
     "forms",
     "assets",
+    "vendor",
+    "luts",
 ]
 EXCLUDE_DIR_NAMES = {"__pycache__", ".git", ".pytest_cache", "data", "temp", "output", "runtime", "release_out"}
 EXCLUDE_FILE_NAMES = {"config.json", "hardware_profile.json", "youtube_cookies.txt", ".env"}
