@@ -149,10 +149,22 @@ class AdaptiveStorytellerAI:
         )
         atomic_write_json(plan_file, editorial_plan)
 
-        # --- PASS 3A: MICRO-BEAT WRITER + DIRECT SHOT PICKER (with automatic retry if beats is empty!) ---
+        # --- PASS 3A: MICRO-BEAT WRITER + DIRECT SHOT PICKER (with automatic retry if beats is empty OR Beat 1 missed climax hook!) ---
         p3a_tier = "high" if max_quality_ai else "low"
         logger.info("✍️ [Pass 3A - %s | Bản #%d] Đang viết Micro-Beats & chọn shot_ids mới (~%d từ)...", p3a_tier.upper(), run_index, target_words)
+        shot_start_map = {
+            str(s.get("shot_id")): float(s.get("start") or 0.0)
+            for s in (shot_catalog.get("shots") or [])
+            if isinstance(s, dict) and s.get("shot_id")
+        }
+        cand_hooks: list[str] = []
+        for sid in list(editorial_plan.get("hook_shot_ids") or []) + list(prof.get("best_hook_shot_ids") or []):
+            if sid in shot_start_map and sid not in cand_hooks:
+                cand_hooks.append(sid)
+        non_intro_hooks = [sid for sid in cand_hooks if src_dur >= 90.0 and shot_start_map[sid] >= src_dur * 0.15]
+
         draft_script: dict[str, Any] = {}
+        hook_retry_warning = ""
         for p3_try in range(1, 3):
             draft_script = self._pass3a_write_beats(
                 job_dir=str(job_path),
@@ -169,10 +181,34 @@ class AdaptiveStorytellerAI:
                 variant_history=history,
                 run_index=run_index,
                 max_quality_ai=(max_quality_ai if p3_try == 1 else False),
+                hook_retry_warning=hook_retry_warning,
             )
-            if isinstance(draft_script, dict) and isinstance(draft_script.get("beats"), list) and len(draft_script["beats"]) >= 3:
-                break
-            logger.warning("⚠️ [Pass 3A] Lần %d trả về %d Beat (quá ít/rỗng) → Tự động gọi lại Pass 3A...", p3_try, len((draft_script or {}).get("beats") or []))
+            beats_out = draft_script.get("beats") if isinstance(draft_script, dict) and isinstance(draft_script.get("beats"), list) else []
+            if len(beats_out) < 3:
+                logger.warning("⚠️ [Pass 3A] Lần %d trả về %d Beat (quá ít/rỗng) → Tự động gọi lại Pass 3A...", p3_try, len(beats_out))
+                continue
+            # Verify Beat 1 actually opens with a climax hook (NOT boring 0:00–15% intro) on single-link videos >= 90s!
+            if (
+                p3_try == 1
+                and narrative_mode in ("chronological", "non_linear")
+                and non_intro_hooks
+                and isinstance(beats_out[0], dict)
+            ):
+                b1_sids = [sid for sid in (beats_out[0].get("shot_ids") or []) if sid in shot_start_map]
+                if b1_sids and all(shot_start_map[sid] < src_dur * 0.15 for sid in b1_sids):
+                    logger.warning(
+                        "⚠️ [Pass 3A] Beat 1 lại mở đầu bằng cảnh đầu video %s (%.1fs) thay vì cảnh cao trào Hook %s → Tự động gọi lại Pass 3A ép Hook mở đầu!",
+                        b1_sids,
+                        shot_start_map[b1_sids[0]],
+                        non_intro_hooks[:3],
+                    )
+                    hook_retry_warning = (
+                        f"LẦN TRƯỚC BẠN ĐÃ MẮC LỖI: Beat 1 lại lấy {b1_sids} (đoạn đầu nhàm chán của video)! "
+                        f"LẦN NÀY BẮT BUỘC BEAT 1 (và BEAT 2 nếu cần) PHẢI chọn shot từ danh sách cao trào {non_intro_hooks[:4]} "
+                        f"và viết lời giật tít (flash-forward) đúng về cảnh cao trào đó, RỒI MỚI quay về diễn biến chính từ Beat 2/3!"
+                    )
+                    continue
+            break
 
         # --- PASS 3B: SELF-CRITIC (always ON in Max Quality AI mode when Pass 3A produced valid beats) ---
         is_codex_backend = str(getattr(self.llm, "backend", "") or "").lower() in ("codex", "openai")
@@ -222,6 +258,7 @@ class AdaptiveStorytellerAI:
         variant_history: list[dict[str, Any]] | None = None,
         run_index: int = 1,
         max_quality_ai: bool = False,
+        hook_retry_warning: str = "",
     ) -> dict[str, Any]:
         profile = comprehension.get("content_profile") or {}
         raw_groups = comprehension.get("shot_groups") or []
@@ -405,6 +442,7 @@ TRẢ VỀ JSON:
         variant_history: list[dict[str, Any]] | None = None,
         run_index: int = 1,
         max_quality_ai: bool = False,
+        hook_retry_warning: str = "",
     ) -> dict[str, Any]:
         raw_groups = comprehension.get("shot_groups") or []
         high_groups = [
@@ -542,16 +580,32 @@ TRẢ VỀ JSON:
             beat_budget_line += f" — trung bình khoảng **{per_v} Beat cho mỗi video** (dồn nhiều thời lượng nhất cho khối `is_climax` hay nhất của từng video!)."
 
         # Compact Pass 2 strategy so Pass 3A prompt stays fast & clean (skip bloated candidate_angles/rationale!)
+        hook_candidates: list[str] = []
+        for sid in list(editorial_plan.get("hook_shot_ids") or []) + list(profile.get("best_hook_shot_ids") or []):
+            if sid and sid not in hook_candidates:
+                hook_candidates.append(str(sid))
+        hook_candidates = hook_candidates[:5]
+
         compact_plan = {
             "chosen_angle": editorial_plan.get("chosen_angle") or editorial_plan.get("angle") or "",
             "voice_persona": editorial_plan.get("voice_persona") or "",
             "banned_cliches": (editorial_plan.get("banned_cliches") or [])[:8],
-            "hook_shot_ids": (editorial_plan.get("hook_shot_ids") or [])[:4],
+            "hook_shot_ids": hook_candidates,
             "sections": editorial_plan.get("sections") or [],
         }
 
+        hook_enforce_block = ""
+        if hook_candidates and narrative_mode in ("chronological", "non_linear"):
+            hook_enforce_block = (
+                f"\n🔥 HOOK_SHOT_IDS_BẮT_BUỘC (1–2 cảnh cao trào hay nhất): {json.dumps(hook_candidates, ensure_ascii=False)}\n"
+                "- ⭐ QUY TẮC MỞ ĐẦU BẮT BUỘC (FLASH-FORWARD HOOK): **BEAT 1 (và BEAT 2 nếu phần mở đầu có 2 cảnh)** BẮT BUỘC phải chọn `shot_ids` nằm trong `HOOK_SHOT_IDS_BẮT_BUỘC` ở trên và viết lời dẫn giật tít trực tiếp về khoảnh khắc cao trào đó! "
+                "❌ CẤM TUYỆT ĐỐI mở đầu Beat 1 bằng cảnh chào hỏi/nói chuyện đầu video (`S001..S010`). Từ Beat 2 hoặc Beat 3 trở đi mới quay lại diễn biến chính và kể xuôi thời gian!\n"
+            )
+        if hook_retry_warning:
+            hook_enforce_block += f"\n🚨 CẢNH BÁO SỬA LỖI NGAY: {hook_retry_warning}\n"
+
         usr_p = f"""
-CHIẾN LƯỢC PASS 2 (PHIÊN BẢN #{run_index}): {json.dumps(compact_plan, ensure_ascii=False)}
+CHIẾN LƯỢC PASS 2 (PHIÊN BẢN #{run_index}): {json.dumps(compact_plan, ensure_ascii=False)}{hook_enforce_block}
 CHARACTER BIBLE: {json.dumps(profile.get("character_bible", []), ensure_ascii=False)}
 KHO NHÓM CẢNH HỢP LỆ (CHỈ chọn shot_ids nằm trong danh sách này):
 {json.dumps(groups, ensure_ascii=False)}
@@ -571,7 +625,7 @@ TRẢ VỀ ĐÚNG JSON SAU (BẮT BUỘC có mảng `beats` ít nhất {min_beat
       "beat_id": 1,
       "section": "Tên phần",
       "narration": "1-2 câu văn nói sắc, cuốn ({wpb_lo}-{wpb_hi} từ), không chứa [SFX] hay markdown.",
-      "shot_ids": ["S004", "S005"],
+      "shot_ids": ["<chọn từ HOOK_SHOT_IDS_BẮT_BUỘC cho Beat 1>"],
       "visual_focus": "Hình ảnh chính đang được kể trong Beat này",
       "mood": "suspense | funny | emotional | action | informative | dramatic | calm",
       "original_insert": {{"enabled": false, "start": 0.0, "end": 0.0, "reason": ""}}
