@@ -1580,9 +1580,86 @@ class BeatLockedEditor:
         qa_report = self._run_post_render_qa(out_mp4_path, planned)
         out_w = int(ft["canvas_w"]) if has_custom_frame else int(self.width)
         out_h = int(ft["canvas_h"]) if has_custom_frame else int(self.height)
+
+        # Save sidecar SRT + full QA JSON report right next to output MP4 for instant objective review!
+        out_srt_sidecar = out_mp4_path.with_suffix(".srt")
+        if srt_path.is_file():
+            try:
+                shutil.copy2(srt_path, out_srt_sidecar)
+            except Exception:
+                pass
+
+        # Measure real audio mean/max dBFS via fast ffmpeg volumedetect (~0.3s)
+        audio_stats: dict[str, Any] = {}
+        try:
+            vd_res = subprocess.run(
+                ["ffmpeg", "-hide_banner", "-i", str(out_mp4_path), "-vn", "-af", "volumedetect", "-f", "null", "-"],
+                capture_output=True, text=True, timeout=25,
+                creationflags=0x08000000 if os.name == "nt" else 0,
+            )
+            import re as _re
+            m_mean = _re.search(r"mean_volume:\s*([-\d.]+)\s*dB", vd_res.stderr or "")
+            m_max = _re.search(r"max_volume:\s*([-\d.]+)\s*dB", vd_res.stderr or "")
+            if m_mean:
+                audio_stats["mean_volume_db"] = float(m_mean.group(1))
+            if m_max:
+                audio_stats["max_volume_db"] = float(m_max.group(1))
+        except Exception:
+            pass
+
+        app_ver = ""
+        try:
+            app_ver = str(json.loads((Path(__file__).resolve().parent.parent / "version.json").read_text(encoding="utf-8-sig")).get("version") or "")
+        except Exception:
+            pass
+
+        out_qa_json = out_mp4_path.with_name(f"{out_mp4_path.stem}_qa.json")
+        try:
+            qa_bundle = {
+                "app_version": app_ver,
+                "output_mp4": str(out_mp4_path),
+                "output_srt": str(out_srt_sidecar) if out_srt_sidecar.is_file() else str(srt_path),
+                "qa": qa_report,
+                "audio_stats": audio_stats,
+                "render_settings": {
+                    "resolution": f"{out_w}x{out_h}",
+                    "has_burned_subs": bool(ass_filter),
+                    "random_mirror": bool(random_mirror),
+                    "final_speed": eff_speed,
+                    "final_volume_pct": eff_vol_pct,
+                },
+                "beats_timeline": [
+                    {
+                        "beat_id": b.get("beat_id"),
+                        "section": b.get("section", ""),
+                        "narration": b.get("narration", ""),
+                        "assigned_shot_ids": b.get("shot_ids") or [],
+                        "planned_shots": [
+                            {
+                                "shot_id": s.get("shot_id"),
+                                "source_video": Path(str(s.get("source_video") or "")).name,
+                                "src_start": s.get("src_start"),
+                                "src_end": s.get("src_end"),
+                                "out_duration": s.get("out_duration"),
+                                "speed": s.get("speed"),
+                                "match_level": s.get("match_level"),
+                                "mirror": bool(s.get("mirror", False)),
+                            }
+                            for s in (b.get("planned_shots") or [])
+                        ],
+                    }
+                    for b in planned
+                ],
+            }
+            out_qa_json.write_text(json.dumps(qa_bundle, ensure_ascii=False, indent=2), encoding="utf-8")
+            logger.info("📄 [QA Report] Đã lưu bộ chấm điểm: %s + %s", out_srt_sidecar.name, out_qa_json.name)
+        except Exception:
+            pass
+
         return {
             "output_mp4": str(out_mp4_path),
-            "srt_path": str(srt_path),
+            "srt_path": str(out_srt_sidecar) if out_srt_sidecar.is_file() else str(srt_path),
+            "qa_json_path": str(out_qa_json) if out_qa_json.is_file() else "",
             "duration_sec": qa_report["duration_sec"],
             "beat_count": len(planned),
             "encoder": self.hw.get("encoder", "libx264"),
