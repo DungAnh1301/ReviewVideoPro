@@ -223,10 +223,13 @@ class LLMClient:
 
     @staticmethod
     def find_codex_executable() -> str:
-        """Locate the installed official OpenAI Codex CLI binary (`codex` / `codex.cmd`)."""
+        """Locate bundled `bin/codex.exe` first, then system-installed official OpenAI Codex CLI (`codex` / `codex.cmd`)."""
         import shutil
 
+        root_dir = Path(__file__).resolve().parent.parent
         cands = [
+            str(root_dir / "bin" / "codex.exe"),
+            str(root_dir / "bin" / "codex.cmd"),
             shutil.which("codex") or "",
             shutil.which("codex.cmd") or "",
             os.path.join(os.environ.get("APPDATA", ""), "npm", "codex.cmd"),

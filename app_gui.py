@@ -837,6 +837,23 @@ class UpdateCheckWorker(QThread):
             self.finished_check.emit(False, {}, str(exc))
 
 
+class UpdateDownloadWorker(QThread):
+    finished_download = Signal(bool, str, dict, str)
+
+    def __init__(self, manifest: dict):
+        super().__init__()
+        self.manifest = manifest
+
+    def run(self):
+        from core import update_manager
+
+        try:
+            pkg = update_manager.download_update(self.manifest)
+            self.finished_download.emit(True, str(pkg), self.manifest, "")
+        except Exception as exc:
+            self.finished_download.emit(False, "", self.manifest, str(exc))
+
+
 class CliInstallWorker(QThread):
     finished_install = Signal(str, bool, str)
 
@@ -1866,6 +1883,18 @@ class ReviewVideoApp(QMainWindow):
     def _on_queue_finished(self, ok_cnt: int, err_cnt: int):
         self.lbl_status.setText(f"Hoàn tất: {ok_cnt} thành công, {err_cnt} lỗi.")
         self._refresh_queue_table()
+        pending = getattr(self, "_pending_update", None)
+        if pending:
+            self._pending_update = None
+            try:
+                from core import update_manager
+                pkg_path, new_ver, rt_upd = pending
+                self._append_log(f"🚀 Hàng chờ đã xong → Tự động lên bản v{new_ver} và khởi động lại...")
+                update_manager.launch_updater(pkg_path, new_ver, runtime_update=rt_upd)
+                QApplication.quit()
+                return
+            except Exception:
+                pass
         QMessageBox.information(self, "Hoàn tất", f"Đã chạy xong!\nThành công: {ok_cnt}\nLỗi: {err_cnt}")
 
     # ------------------------------------------------------------------ SETTINGS HANDLERS
@@ -2341,26 +2370,45 @@ class ReviewVideoApp(QMainWindow):
                 )
             return
         new_ver = str(manifest.get("version") or "")
-        notes = str(manifest.get("release_notes") or "")[:400]
-        ans = QMessageBox.question(
-            self,
-            f"Có bản cập nhật mới v{new_ver}",
-            f"Phiên bản hiện tại: v{manifest.get('current_version')}\n"
-            f"Phiên bản mới: v{new_ver}\n\n{notes}\n\nBạn có muốn tải và tự động cập nhật ngay không?",
+        # Tự động tải bản cập nhật ở luồng nền (không làm đơ app, không cần tải tay!)
+        self.btn_check_update.setEnabled(False)
+        self.btn_check_update.setText(f"⬇️ Đang tự lên v{new_ver}...")
+        self._append_log(f"🔄 Phát hiện bản mới v{new_ver} trên GitHub → Đang tự động tải cập nhật...")
+        self._update_dl_worker = UpdateDownloadWorker(manifest)
+        self._update_dl_worker.finished_download.connect(
+            lambda dl_ok, pkg_path, mf, dl_err: self._on_update_downloaded(dl_ok, pkg_path, mf, dl_err, silent=silent)
         )
-        if ans != QMessageBox.StandardButton.Yes:
+        self._update_dl_worker.start()
+
+    def _on_update_downloaded(self, ok: bool, pkg_path: str, manifest: dict[str, Any], err: str, silent: bool = False):
+        from core import update_manager
+
+        new_ver = str(manifest.get("version") or "")
+        if not ok or not pkg_path:
+            self.btn_check_update.setEnabled(True)
+            self.btn_check_update.setText(f"🔄  Cập nhật (v{update_manager.current_version()})")
+            self._append_log(f"⚠️ Tự động tải bản v{new_ver} thất bại: {err}")
+            if not silent:
+                QMessageBox.warning(self, "Lỗi cập nhật", f"Tải bản cập nhật v{new_ver} thất bại:\n{err}")
             return
+
+        active_worker = getattr(self, "worker", None)
+        if active_worker is not None and active_worker.isRunning():
+            self._pending_update = (Path(pkg_path), new_ver, bool(manifest.get("runtime_update")))
+            self.btn_check_update.setEnabled(True)
+            self.btn_check_update.setText(f"🔄 Xong job sẽ lên v{new_ver}")
+            self._append_log(f"✅ Đã tải sẵn bản v{new_ver} — sẽ tự áp dụng ngay sau khi video hiện tại xong!")
+            return
+
         try:
-            self.btn_check_update.setEnabled(False)
-            self.btn_check_update.setText("⬇️ Đang tải...")
-            QApplication.processEvents()
-            pkg = update_manager.download_update(manifest)
-            update_manager.launch_updater(pkg, new_ver, runtime_update=bool(manifest.get("runtime_update")))
+            self._append_log(f"🚀 Đang tự động áp dụng bản v{new_ver} và khởi động lại ReviewVideo Pro...")
+            update_manager.launch_updater(Path(pkg_path), new_ver, runtime_update=bool(manifest.get("runtime_update")))
             QApplication.quit()
         except Exception as exc:
             self.btn_check_update.setEnabled(True)
             self.btn_check_update.setText(f"🔄  Cập nhật (v{update_manager.current_version()})")
-            QMessageBox.warning(self, "Lỗi cập nhật", f"Tải/cài đặt bản cập nhật thất bại:\n{exc}")
+            if not silent:
+                QMessageBox.warning(self, "Lỗi cập nhật", f"Cài đặt bản cập nhật thất bại:\n{exc}")
 
     def _save_settings(self):
         ck_exists = (DATA_DIR / "youtube_cookies.txt").is_file()
