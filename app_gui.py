@@ -738,6 +738,8 @@ class PipelineWorker(QThread):
 
                 sources_list = list(job.get("sources")) if isinstance(job.get("sources"), list) else [src]
                 auto_extra = int(snap.get("auto_channel_extra_count") or 0)
+                if auto_extra <= 0 and len(sources_list) == 1:
+                    auto_extra = int(live_cfg.get("default_auto_channel_extra_count") or 0)
                 if auto_extra > 0 and sources_list and str(sources_list[0]).strip().lower().startswith("http"):
                     from core.downloader_processor import DownloaderProcessor
 
@@ -753,6 +755,11 @@ class PipelineWorker(QThread):
                     )
                     if extra_urls:
                         sources_list = sources_list + extra_urls
+                    else:
+                        self.log_msg.emit(
+                            "⚠️ [Tự Gom Cùng Kênh] Không tìm thêm được video cùng kênh (kênh bị chặn/rỗng) — đang chạy với link gốc.",
+                            logging.WARNING,
+                        )
 
                 common_kwargs = dict(
                     form_name="basic_preview_16x9",
@@ -1774,7 +1781,9 @@ class ReviewVideoApp(QMainWindow):
             r = self.q_table.rowCount()
             self.q_table.insertRow(r)
             self.q_table.setItem(r, 0, QTableWidgetItem(str(j.get("status", "pending"))))
-            meta = f"{snap.get('country_locale', 'en-US')} • {snap.get('duration_percent', 15)}% • {snap.get('hook_placement', 'start_and_middle')}"
+            extra_n = int(snap.get("auto_channel_extra_count") or 0)
+            extra_tag = f" • +{extra_n} kênh" if extra_n > 0 else ""
+            meta = f"{snap.get('country_locale', 'en-US')} • {snap.get('duration_percent', 15)}%{extra_tag} • {snap.get('hook_placement', 'start_and_middle')}"
             self.q_table.setItem(r, 1, QTableWidgetItem(meta))
             it = QTableWidgetItem(str(j.get("source", "")))
             it.setData(Qt.ItemDataRole.UserRole, j.get("id"))
