@@ -1462,6 +1462,19 @@ class ReviewVideoApp(QMainWindow):
         )
         cdx_v.addWidget(self.lbl_codex_status)
 
+        cdx_model_row = QHBoxLayout()
+        cdx_model_row.addWidget(_lbl("Model ưu tiên:", "FieldLabel"))
+        self.cmb_codex_model = QComboBox()
+        self.cmb_codex_model.addItem("⚡ Tự động (nhận diện theo từng Key trên Sheet)", "")
+        self.cmb_codex_model.addItem("🚀 Ưu tiên gpt-6-astra (chọn key Astra trước, tự dự phòng Sol)", "gpt-6-astra")
+        self.cmb_codex_model.addItem("🧠 Ưu tiên gpt-6.1-sol (chọn key Sol trước, tự dự phòng Astra)", "gpt-6.1-sol")
+        saved_pm = str(self.cfg.get("codex_preferred_model") or "").strip()
+        pm_idx = self.cmb_codex_model.findData(saved_pm)
+        self.cmb_codex_model.setCurrentIndex(pm_idx if pm_idx >= 0 else 0)
+        self.cmb_codex_model.currentIndexChanged.connect(self._on_codex_model_changed)
+        cdx_model_row.addWidget(self.cmb_codex_model, 1)
+        cdx_v.addLayout(cdx_model_row)
+
         cdx_row = QHBoxLayout()
         self.btn_test_codex = QPushButton("🧪 Kiểm tra Codex CLI")
         self.btn_test_codex.setObjectName("PrimaryBtn")
@@ -1650,7 +1663,9 @@ class ReviewVideoApp(QMainWindow):
         use_custom_frame = hasattr(self, "chk_pause_frame") and self.chk_pause_frame.isChecked()
         fr = self.frame_transform.get("ratio", "16:9") if use_custom_frame else "Khung Gốc"
         cur_be = self._current_ai_backend()
-        ai_lbl = "Codex CLI (ChatGPT)" if cur_be == "codex" else ("Claude Code CLI" if cur_be == "claude" else "AGY Hydrogen")
+        cdx_m = str(self.cmb_codex_model.currentData() or "").strip() if hasattr(self, "cmb_codex_model") else str(self.cfg.get("codex_preferred_model") or "").strip()
+        cdx_lbl = f"Codex ({cdx_m})" if cdx_m else "Codex CLI (Auto)"
+        ai_lbl = cdx_lbl if cur_be == "codex" else ("Claude Code CLI" if cur_be == "claude" else "AGY Hydrogen")
         if hasattr(self, "lbl_frame_summary"):
             if use_custom_frame:
                 self.lbl_frame_summary.setText(f"Khung hình: {format_frame_summary(self.frame_transform)}")
@@ -2258,6 +2273,14 @@ class ReviewVideoApp(QMainWindow):
             lbl.setText(f"🔴 {msg}")
             lbl.setStyleSheet("color: #f87171; font-size: 12px; font-weight: 600;")
             QMessageBox.warning(self, "Cài Đặt Thất Bại", msg)
+
+    def _on_codex_model_changed(self):
+        if not hasattr(self, "cmb_codex_model"):
+            return
+        self.cfg = load_config()
+        self.cfg["codex_preferred_model"] = str(self.cmb_codex_model.currentData() or "").strip()
+        save_config(self.cfg)
+        self._refresh_active_cfg_summary()
 
     def _open_codex_config(self):
         cfg_file = Path.home() / ".codex" / "config.toml"
