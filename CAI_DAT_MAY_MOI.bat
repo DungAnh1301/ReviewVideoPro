@@ -134,6 +134,7 @@ echo   - Codex CLI da co san, bo qua.
 :: HOAN TAT
 :: ============================================================
 :done_install
+set "PATH=%LOCALAPPDATA%\Microsoft\WinGet\Links;%USERPROFILE%\.deno\bin;C:\Program Files\nodejs;%APPDATA%\npm;%PATH%"
 echo.
 echo ============================================================
 echo   CAI DAT HOAN TAT! DANG MO REVIEWVIDEO PRO...

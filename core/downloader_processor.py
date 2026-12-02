@@ -205,19 +205,32 @@ class DownloaderProcessor:
         """
         Tự động định vị đường dẫn file thực thi Deno JS engine trong dự án hoặc hệ thống.
         Ưu tiên:
-        1. system_data/js_engine/deno.exe
-        2. bin/deno.exe
-        3. Deno cài sẵn trong PATH hệ thống
+        1. system_data/js_engine/deno.exe, bin/deno.exe
+        2. Deno cài sẵn trong PATH hệ thống
+        3. Các thư mục cài đặt chuẩn của WinGet / Deno trên Windows
         """
+        local_app = Path(os.environ.get("LOCALAPPDATA", ""))
+        user_prof = Path(os.environ.get("USERPROFILE", ""))
         candidates = [
             ROOT_DIR / "system_data" / "js_engine" / "deno.exe",
             ROOT_DIR / "bin" / "deno.exe",
             Path("system_data/js_engine/deno.exe"),
             Path("bin/deno.exe"),
+            local_app / "Microsoft" / "WinGet" / "Links" / "deno.exe",
+            user_prof / ".deno" / "bin" / "deno.exe",
+            Path(r"C:\Program Files\Deno\deno.exe"),
         ]
+        # Quét thêm thư mục WinGet Packages (phòng trường hợp chưa tạo symlink hoặc chưa refresh PATH)
+        wg_pkg = local_app / "Microsoft" / "WinGet" / "Packages"
+        if wg_pkg.is_dir():
+            try:
+                for p in wg_pkg.glob("DenoLand.Deno*/**/deno.exe"):
+                    candidates.append(p)
+            except Exception:
+                pass
         for c in candidates:
             try:
-                if c.is_file():
+                if c and str(c) and c.is_file():
                     return str(c.resolve())
             except Exception:
                 pass
@@ -228,21 +241,42 @@ class DownloaderProcessor:
         return ""
 
     @classmethod
+    def _get_node_path(cls) -> str:
+        import shutil
+        for c in (
+            Path(r"C:\Program Files\nodejs\node.exe"),
+            Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "nodejs" / "node.exe",
+        ):
+            try:
+                if c.is_file():
+                    return str(c.resolve())
+            except Exception:
+                pass
+        return shutil.which("node") or ""
+
+    @classmethod
     def apply_cookies_to_opts(cls, opts: dict = None) -> dict:
         """
         Tự động cấu hình bộ thông số mạng và cookie tối ưu cho yt-dlp:
-        1. Chỉ định chính xác Deno JS Engine để vượt BotGuard / PO-Token
+        1. Chỉ định chính xác Deno JS Engine (hoặc Node.js dự phòng) để vượt BotGuard / PO-Token
         2. Ép dùng IPv4 (0.0.0.0) để dùng chung IP sạch của modem
         3. Mặc định player_client dùng mobile/web để né cổng TV bị siết
         4. Nạp cookie nếu có
         """
         opts_copy = dict(opts or {})
 
-        # 1. Tự động cấu hình JS Runtime (Deno) nội bộ + EJS challenge solver
+        # 1. Tự động cấu hình JS Runtime (Deno ưu tiên, fallback Node.js) + EJS challenge solver
         deno_path = cls.get_deno_path()
         if deno_path and os.path.isfile(deno_path):
             opts_copy["js_runtimes"] = {"deno": {"path": deno_path}}
             opts_copy.setdefault("remote_components", ["ejs:github"])
+        else:
+            node_path = cls._get_node_path()
+            if node_path and os.path.isfile(node_path):
+                opts_copy["js_runtimes"] = {"node": {"path": node_path}}
+                opts_copy.setdefault("remote_components", ["ejs:github"])
+            else:
+                logger.warning("⚠️ [JS Runtime] Không tìm thấy Deno hoặc Node.js! YouTube có thể chặn tải 1080p (Requested format is not available).")
 
         # 2. Ép dùng IPv4 chung modem (tránh IPv6 riêng của từng máy bị dính cooldown/bot check)
         opts_copy["source_address"] = "0.0.0.0"

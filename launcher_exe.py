@@ -92,8 +92,12 @@ def main() -> int:
 
     env = os.environ.copy()
     bin_dir = str(root / "bin")
+    local_app = Path(os.environ.get("LOCALAPPDATA", ""))
+    user_prof = Path(os.environ.get("USERPROFILE", ""))
     extra_bins = [
         bin_dir,
+        str(local_app / "Microsoft" / "WinGet" / "Links"),
+        str(user_prof / ".deno" / "bin"),
         r"C:\Program Files\nodejs",
         str(Path(os.environ.get("APPDATA", "")) / "npm"),
     ]
