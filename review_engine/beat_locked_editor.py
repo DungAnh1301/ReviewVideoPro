@@ -487,6 +487,50 @@ class BeatLockedEditor:
             first_sh = shot_map[cand_ids[0]]
             first_clean_dur = max(0.2, (first_sh["end"] - 0.04) - (first_sh["start"] + 0.04))
 
+            # 1 BEAT (1 CÂU THOẠI) = 1 ĐOẠN VIDEO LIỀN MẠCH DUY NHẤT (tránh cắt vụn 3-4 shot ngắn loạn xạ!)
+            # Tạo đúng 1 khung thời gian liên tục [win_s..win_e] trong cùng video nguồn, khớp tròn độ dài câu thoại
+            # để khi xuất sang CapCut PC mỗi câu nói nằm gọn trên 1 thanh video mượt mà, dễ cắt xén chỉnh sửa!
+            src_min_s = min(float(s["start"]) for s in same_src_shots)
+            src_max_e = max(float(s["end"]) for s in same_src_shots)
+            anchor_src = str(first_sh.get("source_video") or "")
+            win_s = round(max(src_min_s + 0.04, float(first_sh["start"]) + 0.04), 3)
+            win_e = round(min(src_max_e - 0.04, win_s + need_dur), 3)
+            if win_e - win_s < need_dur:
+                win_s = round(max(src_min_s + 0.04, win_e - need_dur), 3)
+            # Nudge forward cleanly if overlapping an already-used range in the same source video
+            if _overlaps_used(anchor_src, win_s, win_e):
+                for _u_src, _u_s, _u_e in sorted(used_intervals, key=lambda x: x[1]):
+                    if _u_src == anchor_src and win_s < _u_e - 0.1 and win_e > _u_s + 0.1:
+                        cand_s = round(_u_e + 0.05, 3)
+                        cand_e = round(min(src_max_e - 0.04, cand_s + need_dur), 3)
+                        if cand_e - cand_s >= need_dur * 0.72 and not _overlaps_used(anchor_src, cand_s, cand_e):
+                            win_s, win_e = cand_s, cand_e
+                            break
+            win_dur = round(max(0.2, win_e - win_s), 3)
+            if win_dur >= need_dur * 0.72 and anchor_src:
+                eff_spd = round(max(0.72, min(1.22, win_dur / max(0.2, need_dur))), 3)
+                if abs(eff_spd - 1.0) <= 0.03:
+                    eff_spd = 1.0
+                planned_shots = [{
+                    "shot_id": first_sh["shot_id"],
+                    "source_video": anchor_src,
+                    "src_start": win_s,
+                    "src_end": win_e,
+                    "out_duration": round(need_dur, 3),
+                    "speed": eff_spd,
+                    "match_level": "exact" if first_sh["shot_id"] in pref_ids else "same_group",
+                    "zoom": round(self.rng.uniform(z_min, z_max), 3),
+                    "mirror": beat_mirror,
+                }]
+                used_intervals.append((anchor_src, win_s, win_e))
+                for _sh in same_src_shots:
+                    if float(_sh["end"]) > win_s + 0.2 and float(_sh["start"]) < win_e - 0.2:
+                        used_shot_ids.add(_sh["shot_id"])
+                entry = dict(beat)
+                entry["planned_shots"] = planned_shots
+                planned_beats.append(entry)
+                continue
+
             chosen_shots_meta: list[dict[str, Any]] = []
             if first_clean_dur >= need_dur * 0.88 and need_dur <= 8.5:
                 chosen_shots_meta = [first_sh]

@@ -520,8 +520,9 @@ TRẢ VỀ JSON:
 
         if narrative_mode == "multi_compilation":
             opening_rule = (
-                "   - CHẾ ĐỘ NHIỀU LINK (MULTI-COMPILATION): Mở đầu bằng **2 Beat Hook cực nhanh & sắc nét (mỗi Beat 8–13 từ ≈ 2.5–3.5 giây)** chiếu **2 khoảnh khắc phản ứng/cao trào KHÁC NHAU của Link #1 (`V1`)** để khán giả thấy ngay nhịp nhanh và lý do phải xem tiếp (KHÔNG đứng lì ở 1 cảnh kéo dài 10 giây!). "
-                "Sau đó đi tuần tự `V1 → V2 → ... → Vn`: với MỖI video `Vk`, **cắt bỏ đoạn chuẩn bị nhàm chán ở đầu**, **dồn thời lượng DÀI NHẤT (60–75%) cho khối `is_climax` / `tier: S` hay nhất** (chọn **2–4 shot LIỀN KỀ xuôi thời gian** từ CÙNG video `Vk` sao cho đủ thời lượng cho lời đọc — KHÔNG viết lời dài hơn hình thật!), rồi chốt gọn phản ứng/kết quả. "
+                "   - CHẾ ĐỘ NHIỀU LINK (MULTI-COMPILATION — HOOK CỰC BẮT MẮT & LIỀN MẠCH): Mở đầu Beat 1 bằng **CẢNH TÁO BẠO, HÚT MẮT & GÂY TÒ MÒ MẠNH NHẤT** của Link #1 (`V1`) từ `best_hook_shot_ids` (ưu tiên cảnh vị trí khó/nhạy cảm, khoảnh khắc chuẩn bị táo bạo, kim/máy chạm da hoặc phản ứng sốc/vỡ òa cực rõ — CẤM mở bằng cảnh nói chuyện/dụng cụ nhạt nhẽo!). "
+                "**LỜI HOOK PHẢI CỰC SẮC, THẲNG THẮN, KÍCH THÍCH TÒ MÒ NGAY CÂU ĐẦU** kiểu creator triệu view (CẤM giọng văn phòng/học thuật rào trước đón sau nhạt nhẽo!). "
+                "Sau đó đi tuần tự `V1 → V2 → ... → Vn`: mỗi Beat là **1 câu thoại trọn ý (~14–22 từ)** gắn liền với **1 đoạn cảnh liên tục duy nhất** của cùng video `Vk` (cắt bỏ đoạn chờ nhàm chán, dồn vào khối `is_climax` hay nhất!). "
                 "**CHỐNG LẶP & KẾT CÓ ĐIỂM RƠI:** Mỗi clip `Vk` BẮT BUỘC phải nêu **1 chi tiết MỚI & CỤ THỂ** nhìn thấy trên hình (CẤM lặp đi lặp lại cùng 1 câu nhận xét chung chung như 'chờ phản ứng / nhìn nét mặt / nhắm mắt' qua nhiều clip, CẤM chèn nhánh lạc chủ đề!). Beat cuối cùng BẮT BUỘC là **câu chốt hạ / đáp án** khép lại câu hỏi ở Beat 1 — CẤM kết lửng lơ kiểu 'hãy chờ xem tiếp theo'!"
             )
         elif narrative_mode == "non_linear":

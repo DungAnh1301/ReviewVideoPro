@@ -204,7 +204,7 @@ YÊU CẦU BẮT BUỘC:
   * **9–10 điểm (TIER S — Gây sốc / Cao trào / Đắt giá nhất):** Pha hành động bùng nổ, cú twist/sự cố bất ngờ, biểu cảm sốc/đau đớn/vỡ òa cực mạnh, khoảnh khắc lột xác/thành phẩm mãn nhãn nhất.
   * **7–8 điểm (TIER A — Rất hay):** Hành động chính rõ nét, xung đột căng thẳng, thao tác kỹ thuật đẹp mắt.
   * **3–5 điểm (TIER B — Nối mạch / Bình thường):** Cảnh đứng nói chuyện, đi lại, chuẩn bị, chờ đợi — TUYỆT ĐỐI không cho điểm cao!
-- `best_hook_shot_ids`: BẮT BUỘC chọn **4–6 mã shot TIER S (9–10 điểm) GÂY SỐC & MÃN NHÃN NHẤT** toàn video (đủ đa dạng để mở đầu nhiều pha liên tiếp hoặc xoay vòng khi tạo bản #2/#3). **CẤM TUYỆT ĐỐI** đưa cảnh người đứng nói/chào kênh/chuẩn bị đầu video vào `best_hook_shot_ids`!
+- `best_hook_shot_ids`: BẮT BUỘC chọn **4–6 mã shot TIER S (9–10 điểm) TÁO BẠO, GÂY TÒ MÒ MẠNH & HÚT MẮT NHẤT** toàn video — **ƯU TIÊN SỐ 1** cho các khung hình có độ tò mò thị giác cao nhất (ví dụ: vị trí nhạy cảm/khó/hiếm gặp như xăm/xỏ gần eo/thắt lưng/hông/kéo áo chuẩn bị thao tác, khoảnh khắc kim/máy chạm da, biểu cảm giật mình/căng thẳng/đỏ mặt/nhăn mặt cực rõ, pha bẻ khớp hoặc cú lật ngoạn mục nhất!). **CẤM TUYỆT ĐỐI** đưa cảnh người ngồi bàn nói chuyện, cảnh dụng cụ vô hồn, cảnh tay đeo găng đơn điệu hay cảnh chào hỏi đầu video vào `best_hook_shot_ids`!
 - `recommended_tone` & `humor_allowed`: Phân tích kỹ sắc thái thật của video — đặt `humor_allowed: false` với chủ đề bi kịch/đau thương/kinh dị nặng/bệnh lý nhạy cảm; đặt `humor_allowed: true` với thể thao/võ thuật/drama/hài/thử thách/đời sống vui.
 - CỰC KỲ NGHIÊM KHẮC VỚI CẢNH RÁC: Đưa TOÀN BỘ các shot có logo kênh, intro/outro, biển quảng cáo, sponsor, màn hình chữ/title card, QR code, thông tin liên hệ/MXH, nút Subscribe/End-screen, cảnh chào kênh đứng nói không có hành động hay vào `unusable_shot_ids` (và nếu lỡ nằm trong nhóm nào thì đặt `is_junk_or_promo: true`).
 """
@@ -647,7 +647,7 @@ TRẢ VỀ JSON ĐÚNG SCHEMA (bắt buộc có đủ các khóa {keys_list}):
             "Bạn là Chuyên gia Phân tích Hình ảnh Video Tổng hợp (Shot-First Multi-Video Vision).\n"
             "BẠN ĐƯỢC CUNG CẤP CÁC LƯỚI ẢNH 5×5 ĐÃ NÉN KÍN CỦA NHIỀU VIDEO (`V1_S001`, `V2_S001`, ..., `Vn_Sxxx`).\n"
             "NHIỆM VỤ: Trả về ĐÚNG 1 JSON GỌN NHẸ duy nhất gồm:\n"
-            "1. `content_profile`: 1 hồ sơ chung cho cả bộ video (chủ đề, văn phong phù hợp, `humor_allowed`, `best_hook_shot_ids` ƯU TIÊN CẢNH ĐỈNH CỦA `V1_Sxxx` lên đầu, `unusable_shot_ids`).\n"
+            "1. `content_profile`: 1 hồ sơ chung cho cả bộ video (chủ đề, văn phong cuốn hút, `humor_allowed`, `best_hook_shot_ids` PHẢI chọn những khung hình TÁO BẠO, GÂY TÒ MÒ MẠNH & HÚT MẮT NHẤT của `V1_Sxxx` — ưu tiên cảnh vị trí khó/nhạy cảm, thao tác chuẩn bị gây tò mò mạnh như kéo áo/gần thắt lưng/hông, khoảnh khắc kim/máy chạm da, hoặc biểu cảm giật mình/vỡ òa cực rõ; CẤM chọn cảnh dụng cụ/tay không/nói chuyện nhạt nhẽo làm Hook!, `unusable_shot_ids`).\n"
             "2. `shot_groups`: Với MỖI video `V1..Vn`, lọc bỏ đoạn chuẩn bị/chờ đợi nhàm chán, chỉ chọn **2–3 khối cảnh HAY NHẤT XUÔI THỜI GIAN** và **BẮT BUỘC đánh dấu `\"is_climax\": true` cho ĐÚNG 1 KHỐI HAY NHẤT / ĐẮT GIÁ NHẤT của từng video `Vk`** (nhóm `is_climax` nên gom 2–4 shot liền mạch nhau để kéo dài đã mắt!). "
             "TUYỆT ĐỐI KHÔNG trộn 2 video khác nhau trong cùng 1 nhóm (`shot_ids` trong 1 nhóm phải cùng 1 tiền tố `Vk_`).\n"
             "3. Mô tả ngắn gọn, chính xác điều thấy trên hình (mỗi câu <= 18 từ). Chỉ trả về JSON hợp lệ."
