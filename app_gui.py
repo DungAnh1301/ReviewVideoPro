@@ -1050,7 +1050,54 @@ class ReviewVideoApp(QMainWindow):
         self.src_input.textChanged.connect(lambda: self._links_save_timer.start())
         l.addWidget(self.src_input)
 
-        # Active config summary strip (updates live when user changes Page 2)
+        # Quick per-run controls right on Page 1: Thời lượng % & Tự gom thêm video cùng kênh
+        q_pct_row = QHBoxLayout()
+        q_pct_row.setSpacing(6)
+        lbl_q_pct = _lbl("Thời lượng:")
+        lbl_q_pct.setWordWrap(False)
+        q_pct_row.addWidget(lbl_q_pct)
+        self.spn_pct = QSpinBox()
+        self.spn_pct.setRange(5, 85)
+        self.spn_pct.setValue(int(self.cfg.get("default_duration_percent", 15)))
+        self.spn_pct.setSuffix("%")
+        self.spn_pct.setFixedWidth(82)
+        self.spn_pct.valueChanged.connect(self._on_quick_run_param_changed)
+        q_pct_row.addWidget(self.spn_pct)
+        for pval in (15, 25, 40, 50):
+            pb = QPushButton(f"{pval}%")
+            pb.setObjectName("QuickPct")
+            pb.clicked.connect(lambda _=False, v=pval: self.spn_pct.setValue(v))
+            q_pct_row.addWidget(pb)
+        q_pct_row.addStretch()
+        l.addLayout(q_pct_row)
+
+        q_ch_row = QHBoxLayout()
+        q_ch_row.setSpacing(6)
+        lbl_q_ch = _lbl("Gom cùng kênh:")
+        lbl_q_ch.setWordWrap(False)
+        q_ch_row.addWidget(lbl_q_ch)
+        self.spn_auto_extra = QSpinBox()
+        self.spn_auto_extra.setRange(0, 15)
+        self.spn_auto_extra.setValue(int(self.cfg.get("default_auto_channel_extra_count", 0)))
+        self.spn_auto_extra.setSpecialValueText("0 (Tắt)")
+        self.spn_auto_extra.setPrefix("+")
+        self.spn_auto_extra.setSuffix(" vid")
+        self.spn_auto_extra.setFixedWidth(104)
+        self.spn_auto_extra.setToolTip(
+            "0 = Chỉ chạy đúng link dán ở trên.\n"
+            "Điền > 0 = Giữ Link #1 làm Hook chính, tự vào đúng kênh YouTube/TikTok đó tìm ngẫu nhiên thêm N video khác rồi gộp chung!"
+        )
+        self.spn_auto_extra.valueChanged.connect(self._on_quick_run_param_changed)
+        q_ch_row.addWidget(self.spn_auto_extra)
+        for nval, nlbl in ((0, "Tắt"), (5, "+5"), (7, "+7"), (10, "+10")):
+            nb = QPushButton(nlbl)
+            nb.setObjectName("QuickPct")
+            nb.clicked.connect(lambda _=False, v=nval: self.spn_auto_extra.setValue(v))
+            q_ch_row.addWidget(nb)
+        q_ch_row.addStretch()
+        l.addLayout(q_ch_row)
+
+        # Active config summary strip (updates live when user changes Page 1/2)
         self.lbl_active_cfg = _lbl("", "SubtleHint")
         self.lbl_active_cfg.setStyleSheet(
             "background:#0b0d12; border:1px solid #1f2433; border-radius:6px; padding:6px 10px; color:#93c5fd; font-size:12px;"
@@ -1134,15 +1181,9 @@ class ReviewVideoApp(QMainWindow):
         lay.setContentsMargins(20, 18, 20, 18)
         lay.setSpacing(14)
 
-        # Card 1: Market & Duration %
+        # Card 1: Market / Language (Duration % & Auto-Channel Fetch live directly on Page 1 for fast per-run tweaks)
         c1, l1 = _make_card()
-        l1.addWidget(_lbl("Thị Trường & Thời Lượng Video", "SectionTitle"))
-        row_cd = QHBoxLayout()
-        row_cd.setSpacing(16)
-
-        c_col = QVBoxLayout()
-        c_col.setSpacing(5)
-        c_col.addWidget(_lbl("Quốc gia / Ngôn ngữ đầu ra"))
+        l1.addWidget(_lbl("Thị Trường & Ngôn Ngữ Đầu Ra", "SectionTitle"))
         self.cmb_country = QComboBox()
         for label, code in COUNTRIES:
             self.cmb_country.addItem(label, code)
@@ -1150,59 +1191,8 @@ class ReviewVideoApp(QMainWindow):
         idx_loc = self.cmb_country.findData(saved_loc)
         self.cmb_country.setCurrentIndex(idx_loc if idx_loc >= 0 else 0)
         self.cmb_country.currentIndexChanged.connect(self._on_country_changed)
-        c_col.addWidget(self.cmb_country)
-
-        d_col = QVBoxLayout()
-        d_col.setSpacing(5)
-        d_col.addWidget(_lbl("Thời lượng ước lượng (% video gốc — linh hoạt trong khoảng ±20% để giữ mạch hay)"))
-        pct_row = QHBoxLayout()
-        pct_row.setSpacing(6)
-        self.spn_pct = QSpinBox()
-        self.spn_pct.setRange(5, 85)
-        self.spn_pct.setValue(int(self.cfg.get("default_duration_percent", 15)))
-        self.spn_pct.setSuffix("%")
-        self.spn_pct.setFixedWidth(94)
-        self.spn_pct.valueChanged.connect(self._refresh_active_cfg_summary)
-        pct_row.addWidget(self.spn_pct)
-        for pval in (10, 15, 25, 40):
-            pb = QPushButton(f"{pval}%")
-            pb.setObjectName("QuickPct")
-            pb.clicked.connect(lambda _=False, v=pval: self.spn_pct.setValue(v))
-            pct_row.addWidget(pb)
-        pct_row.addStretch()
-        d_col.addLayout(pct_row)
-
-        row_cd.addLayout(c_col, 48)
-        row_cd.addLayout(d_col, 52)
-        l1.addLayout(row_cd)
-
-        # Compact single-row: Auto-fetch N random sibling videos from Link #1's channel (0 = Off)
-        auto_ch_row = QHBoxLayout()
-        auto_ch_row.setSpacing(8)
-        lbl_extra = _lbl("Tự gom thêm video cùng kênh (random):")
-        lbl_extra.setWordWrap(False)
-        auto_ch_row.addWidget(lbl_extra)
-        self.spn_auto_extra = QSpinBox()
-        self.spn_auto_extra.setRange(0, 15)
-        self.spn_auto_extra.setValue(int(self.cfg.get("default_auto_channel_extra_count", 0)))
-        self.spn_auto_extra.setSpecialValueText("0 (Tắt)")
-        self.spn_auto_extra.setPrefix("+")
-        self.spn_auto_extra.setSuffix(" video")
-        self.spn_auto_extra.setFixedWidth(130)
-        self.spn_auto_extra.setToolTip(
-            "0 = Chỉ chạy đúng link dán ở giao diện.\n"
-            "Điền > 0 = Giữ Link #1 làm Hook chính, tự vào đúng kênh đó tìm ngẫu nhiên thêm N video khác "
-            "(link Shorts tự tìm trong /shorts, link dài tự tìm trong /videos) rồi gộp chung thành 1 video!"
-        )
-        self.spn_auto_extra.valueChanged.connect(self._refresh_active_cfg_summary)
-        auto_ch_row.addWidget(self.spn_auto_extra)
-        for nval, nlbl in ((0, "Tắt"), (3, "+3"), (5, "+5"), (7, "+7")):
-            nb = QPushButton(nlbl)
-            nb.setObjectName("QuickPct")
-            nb.clicked.connect(lambda _=False, v=nval: self.spn_auto_extra.setValue(v))
-            auto_ch_row.addWidget(nb)
-        auto_ch_row.addStretch()
-        l1.addLayout(auto_ch_row)
+        l1.addWidget(self.cmb_country)
+        l1.addWidget(_lbl("Mẹo: Thời lượng (%) và Tự gom thêm video cùng kênh đã được đặt ngay tại trang Chạy Video để tiện đổi mỗi lần chạy.", "SubtleHint"))
         lay.addWidget(c1)
 
         # Card 2: CapCut Voice (AI Auto vs Manual)
@@ -1627,6 +1617,19 @@ class ReviewVideoApp(QMainWindow):
         self.lbl_active_cfg.setText(
             f"Cấu hình:  {ai_lbl}{mq_txt}  •  {loc}  •  {pct}%{extra_txt}  •  {fr}{mir_txt}  •  {v_txt}  •  Hook: {h_txt}  •  {spd:.2f}x / {vol}%  •  {o_txt}"
         )
+
+    def _on_quick_run_param_changed(self):
+        try:
+            self.cfg = load_config()
+            if hasattr(self, "spn_pct"):
+                self.cfg["default_duration_percent"] = int(self.spn_pct.value())
+            if hasattr(self, "spn_auto_extra"):
+                self.cfg["default_auto_channel_extra_count"] = int(self.spn_auto_extra.value())
+            save_config(self.cfg)
+        except Exception:
+            pass
+        if hasattr(self, "cmb_country"):
+            self._refresh_active_cfg_summary()
 
     def _save_video_config(self, silent: bool = False):
         self.cfg = load_config()
