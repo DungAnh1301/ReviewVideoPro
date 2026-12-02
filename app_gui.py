@@ -738,8 +738,6 @@ class PipelineWorker(QThread):
 
                 sources_list = list(job.get("sources")) if isinstance(job.get("sources"), list) else [src]
                 auto_extra = int(snap.get("auto_channel_extra_count") or 0)
-                if auto_extra <= 0 and len(sources_list) == 1:
-                    auto_extra = int(live_cfg.get("default_auto_channel_extra_count") or 0)
                 if auto_extra > 0 and sources_list and str(sources_list[0]).strip().lower().startswith("http"):
                     from core.downloader_processor import DownloaderProcessor
 
@@ -1736,6 +1734,13 @@ class ReviewVideoApp(QMainWindow):
             self.src_input.setPlainText("\n".join(([cur] if cur else []) + files))
 
     def _collect_snapshot(self) -> dict[str, Any]:
+        for spn_name in ("spn_pct", "spn_auto_extra", "spn_speed", "spn_vol"):
+            spn = getattr(self, spn_name, None)
+            if spn is not None:
+                try:
+                    spn.interpretText()
+                except Exception:
+                    pass
         h_idx = max(0, self.hook_grp.checkedId())
         return {
             "ai_backend": self._current_ai_backend(),
