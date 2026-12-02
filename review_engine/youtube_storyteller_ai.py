@@ -293,7 +293,7 @@ class AdaptiveStorytellerAI:
             mode_rule = (
                 "CHẾ ĐỘ TỔNG HỢP NHIỀU LINK (MULTI-COMPILATION — LỌC ĐOẠN CHÁN, GIỮ LIỀN KHỐI CẢNH HAY): "
                 "Đi tuần tự đúng thứ tự V1 → V2 → ... → Vn (CHỈ Link #1 làm Hook chính và cho Link #1 thời lượng nhỉnh hơn một chút ~1.5x so với mỗi link phụ). "
-                "Trong MỖI video Vk: CẮT BỎ đoạn chuẩn bị/chào hỏi nhàm chán ở đầu, "
+                "Trong MỖI video Vk: CHỈ cắt bỏ đoạn đầu NẾU là chào hỏi/chuẩn bị nhàm chán — **NẾU mở đầu clip ngắn đã có cảnh Hook hay/táo bạo sẵn thì GIỮ LẠI DÙNG LUÔN!** "
                 "DỒN 60–75% THỜI LƯỢNG cho ĐÚNG KHỐI HAY NHẤT (`climax: true` / `tier: S`) bằng cách giữ liền mạch 2–4 shot kế tiếp nhau, "
                 "rồi chốt gọn 1 nhịp ngắn cho phản ứng/kết quả. TUYỆT ĐỐI KHÔNG đảo ngược thời gian trong từng video!"
             )
@@ -522,7 +522,7 @@ TRẢ VỀ JSON:
             opening_rule = (
                 "   - CHẾ ĐỘ NHIỀU LINK (MULTI-COMPILATION — HOOK CỰC BẮT MẮT & LIỀN MẠCH): Mở đầu Beat 1 bằng **CẢNH TÁO BẠO, HÚT MẮT & GÂY TÒ MÒ MẠNH NHẤT** của Link #1 (`V1`) từ `best_hook_shot_ids` (ưu tiên cảnh vị trí khó/nhạy cảm, khoảnh khắc chuẩn bị táo bạo, kim/máy chạm da hoặc phản ứng sốc/vỡ òa cực rõ — CẤM mở bằng cảnh nói chuyện/dụng cụ nhạt nhẽo!). "
                 "**LỜI HOOK PHẢI CỰC SẮC, THẲNG THẮN, KÍCH THÍCH TÒ MÒ NGAY CÂU ĐẦU** kiểu creator triệu view (CẤM giọng văn phòng/học thuật rào trước đón sau nhạt nhẽo!). "
-                "Sau đó đi tuần tự `V1 → V2 → ... → Vn`: mỗi Beat là **1 câu thoại trọn ý (~14–22 từ)** gắn liền với **1 đoạn cảnh liên tục duy nhất** của cùng video `Vk` (cắt bỏ đoạn chờ nhàm chán, dồn vào khối `is_climax` hay nhất!). "
+                "Sau đó đi tuần tự `V1 → V2 → ... → Vn`: mỗi Beat là **1 câu thoại trọn ý (~14–22 từ)** gắn liền với **1 đoạn cảnh liên tục duy nhất** của cùng video `Vk` (CHỈ bỏ đoạn đầu nếu là chờ đợi/chào hỏi nhàm chán — nếu đoạn đầu clip ngắn đã có Hook hay/táo bạo sẵn thì GIỮ LẠI DÙNG LUÔN, và dồn vào khối `is_climax` hay nhất!). "
                 "**CHỐNG LẶP & KẾT CÓ ĐIỂM RƠI:** Mỗi clip `Vk` BẮT BUỘC phải nêu **1 chi tiết MỚI & CỤ THỂ** nhìn thấy trên hình (CẤM lặp đi lặp lại cùng 1 câu nhận xét chung chung như 'chờ phản ứng / nhìn nét mặt / nhắm mắt' qua nhiều clip, CẤM chèn nhánh lạc chủ đề!). Beat cuối cùng BẮT BUỘC là **câu chốt hạ / đáp án** khép lại câu hỏi ở Beat 1 — CẤM kết lửng lơ kiểu 'hãy chờ xem tiếp theo'!"
             )
         elif narrative_mode == "non_linear":

@@ -648,7 +648,7 @@ TRẢ VỀ JSON ĐÚNG SCHEMA (bắt buộc có đủ các khóa {keys_list}):
             "BẠN ĐƯỢC CUNG CẤP CÁC LƯỚI ẢNH 5×5 ĐÃ NÉN KÍN CỦA NHIỀU VIDEO (`V1_S001`, `V2_S001`, ..., `Vn_Sxxx`).\n"
             "NHIỆM VỤ: Trả về ĐÚNG 1 JSON GỌN NHẸ duy nhất gồm:\n"
             "1. `content_profile`: 1 hồ sơ chung cho cả bộ video (chủ đề, văn phong cuốn hút, `humor_allowed`, `best_hook_shot_ids` PHẢI chọn những khung hình TÁO BẠO, GÂY TÒ MÒ MẠNH & HÚT MẮT NHẤT của `V1_Sxxx` — ưu tiên cảnh vị trí khó/nhạy cảm, thao tác chuẩn bị gây tò mò mạnh như kéo áo/gần thắt lưng/hông, khoảnh khắc kim/máy chạm da, hoặc biểu cảm giật mình/vỡ òa cực rõ; CẤM chọn cảnh dụng cụ/tay không/nói chuyện nhạt nhẽo làm Hook!, `unusable_shot_ids`).\n"
-            "2. `shot_groups`: Với MỖI video `V1..Vn`, lọc bỏ đoạn chuẩn bị/chờ đợi nhàm chán, chỉ chọn **2–3 khối cảnh HAY NHẤT XUÔI THỜI GIAN** và **BẮT BUỘC đánh dấu `\"is_climax\": true` cho ĐÚNG 1 KHỐI HAY NHẤT / ĐẮT GIÁ NHẤT của từng video `Vk`** (nhóm `is_climax` nên gom 2–4 shot liền mạch nhau để kéo dài đã mắt!). "
+            "2. `shot_groups`: Với MỖI video `V1..Vn`, CHỈ cắt bỏ đoạn đầu NẾU nó là chờ đợi/chào hỏi/tĩnh nhàm chán — **CÒN NẾU 3–5 giây đầu clip ngắn đã có cảnh Hook táo bạo/hành động hay sẵn thì GIỮ LẠI NGAY!** Chọn **2–3 khối cảnh HAY NHẤT XUÔI THỜI GIAN** và **BẮT BUỘC đánh dấu `\"is_climax\": true` cho ĐÚNG 1 KHỐI HAY NHẤT / ĐẮT GIÁ NHẤT của từng video `Vk`** (nhóm `is_climax` nên gom 2–4 shot liền mạch nhau để kéo dài đã mắt!). "
             "TUYỆT ĐỐI KHÔNG trộn 2 video khác nhau trong cùng 1 nhóm (`shot_ids` trong 1 nhóm phải cùng 1 tiền tố `Vk_`).\n"
             "3. Mô tả ngắn gọn, chính xác điều thấy trên hình (mỗi câu <= 18 từ). Chỉ trả về JSON hợp lệ."
         )
