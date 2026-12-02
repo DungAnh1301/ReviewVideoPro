@@ -77,22 +77,45 @@ def _slugify(text: str, max_len: int = 48) -> str:
     return (s[:max_len].strip("_") or "video")
 
 
+import threading as _threading
+
+_PROXY_ENCODE_SEM = _threading.Semaphore(1)  # Never run >1 proxy FFmpeg at once so CPU never hits 100%!
+
+
 def _make_fast_proxy_360p(src_video: str, out_proxy: str) -> bool:
     import subprocess
-    cmd = [
-        "ffmpeg", "-y", "-i", src_video,
-        "-vf", "scale=-2:360",
-        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28",
-        "-an", "-movflags", "+faststart",
-        out_proxy,
-    ]
-    res = subprocess.run(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        creationflags=0x08000000 if os.name == "nt" else 0,
-    )
-    return res.returncode == 0 and os.path.isfile(out_proxy) and os.path.getsize(out_proxy) > 50_000
+    from core import hardware_manager
+
+    # Below-Normal priority + no console window so Windows & GUI stay 100% smooth during proxy encode
+    cflags = (0x08000000 | 0x00004000) if os.name == "nt" else 0
+    hw = hardware_manager.get_hardware_profile() or {}
+    v_enc = str(hw.get("video_encoder") or "libx264").strip()
+
+    with _PROXY_ENCODE_SEM:
+        if os.path.isfile(out_proxy) and os.path.getsize(out_proxy) > 50_000:
+            return True
+        if v_enc == "h264_nvenc":
+            cmd_gpu = [
+                "ffmpeg", "-y", "-hwaccel", "auto", "-i", src_video,
+                "-vf", "scale=-2:360",
+                "-c:v", "h264_nvenc", "-preset", "p1", "-rc", "vbr", "-cq", "30",
+                "-an", "-movflags", "+faststart",
+                out_proxy,
+            ]
+            res = subprocess.run(cmd_gpu, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=cflags)
+            if res.returncode == 0 and os.path.isfile(out_proxy) and os.path.getsize(out_proxy) > 50_000:
+                return True
+
+        # Safe low-CPU fallback (capped to 2 threads so PC NEVER lags!)
+        cmd_cpu = [
+            "ffmpeg", "-y", "-i", src_video,
+            "-vf", "scale=-2:360",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28", "-threads", "2",
+            "-an", "-movflags", "+faststart",
+            out_proxy,
+        ]
+        res = subprocess.run(cmd_cpu, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=cflags)
+        return res.returncode == 0 and os.path.isfile(out_proxy) and os.path.getsize(out_proxy) > 50_000
 
 
 def _is_url(source: str) -> bool:
