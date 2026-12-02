@@ -237,6 +237,37 @@ class LLMClient:
                 return os.path.abspath(c)
         return ""
 
+    _codex_key_model_cache: dict[str, str] = {}
+
+    @classmethod
+    def _detect_codex_model_for_key(cls, api_key: str, base_url: str, fallback: str = "gpt-6.1-sol") -> str:
+        """Auto-detect the exact model slug (e.g., gpt-6-astra vs gpt-6.1-sol) assigned to a XingchiAPI/Codex key (cached per key)."""
+        k = (api_key or "").strip()
+        if not k:
+            return fallback
+        if k in cls._codex_key_model_cache:
+            return cls._codex_key_model_cache[k]
+        detected = fallback
+        try:
+            import requests
+
+            url = f"{base_url.rstrip('/')}/models"
+            r = requests.get(url, headers={"Authorization": f"Bearer {k}"}, timeout=6)
+            if r.status_code == 200:
+                items = (r.json() or {}).get("data") or []
+                ids = [str(m.get("id") or "").strip() for m in items if isinstance(m, dict) and m.get("id")]
+                gpt_ids = [m for m in ids if not m.lower().startswith("claude")]
+                pool = gpt_ids or ids
+                if pool:
+                    # Prefer astra if present, else first available model for this key's group
+                    astra = [m for m in pool if "astra" in m.lower()]
+                    detected = astra[0] if astra else pool[0]
+                    logger.info("🎯 [CODEX CLI] Tự nhận diện model cho Key (...%s) → %s", k[-6:] if len(k) >= 6 else "***", detected)
+        except Exception:
+            pass
+        cls._codex_key_model_cache[k] = detected
+        return detected
+
     @staticmethod
     def _prepare_clean_codex_home(api_key: str | None = None, reasoning_effort: str = "low") -> tuple[Path, dict[str, str]]:
         """Create a lightweight isolated CODEX_HOME with NO desktop MCP/plugins (prevents node_repl pipe deadlocks & saves ~14k tokens/call!)."""
@@ -276,6 +307,7 @@ class LLMClient:
                 pass
 
         if eff_key:
+            model_name = LLMClient._detect_codex_model_for_key(eff_key, base_url, fallback=model_name)
             safe_k = eff_key.replace("\\", "\\\\").replace('"', '\\"')
             cfg_body = (
                 'model_provider = "OpenAI"\n'
@@ -284,6 +316,7 @@ class LLMClient:
                 "[model_providers.OpenAI]\n"
                 'name = "OpenAI"\n'
                 f'base_url = "{base_url}"\n'
+                f'model_catalog_url = "{base_url.rstrip("/")}/models"\n'
                 'wire_api = "responses"\n'
                 "requires_openai_auth = false\n"
                 f'experimental_bearer_token = "{safe_k}"\n'
