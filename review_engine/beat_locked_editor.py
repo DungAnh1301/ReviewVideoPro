@@ -454,10 +454,10 @@ class BeatLockedEditor:
 
             if cand_ids and cand_ids[-1] in id_to_idx:
                 base_i = id_to_idx[cand_ids[-1]]
-                # Strictly prefer FORWARD neighbors first (+1,+2,+3,+4,+5) and NEVER steal shots reserved for later Beats!
+                # Strictly prefer immediate contiguous neighbors (+1,+2,-1) ONLY so Beat stays locked to its scene (never wanders +5 shots away!)
                 neighbors_fwd: list[str] = []
                 neighbors_bwd: list[str] = []
-                for offset in (1, 2, 3, 4, 5, -1, -2, -3):
+                for offset in (1, 2, -1):
                     ni = base_i + offset
                     if 0 <= ni < len(ordered_ids):
                         nsid = ordered_ids[ni]
@@ -515,7 +515,7 @@ class BeatLockedEditor:
                 if s["shot_id"] in same_src_ids
             ]
 
-            SPEED_MIN = 0.78  # Giảm tốc tối đa 22% khi cảnh hơi ngắn hơn lời đọc (mượt, không giật)
+            SPEED_MIN = 0.72  # Giảm tốc nhẹ tối đa 28% để giữ ĐÚNG cảnh được gán thay vì nhảy sang cảnh dự phòng!
             SPEED_MAX = 1.22  # Tăng tốc tối đa 22% khi cảnh hơi dài hơn lời đọc (giữ trọn hành động, không loạn nhịp)
 
             total_avail = sum(max(0.3, s["end"] - s["start"] - 0.08) for s in chosen_shots_meta)
@@ -1448,7 +1448,7 @@ class BeatLockedEditor:
             post_af_parts.append("asetpts=N/SR/TB")
         if has_vol:
             post_af_parts.append(f"volume={eff_vol_pct / 100.0:.3f}")
-        post_af_parts.append("alimiter=limit=0.95:level=disabled:attack=3:release=50")
+        post_af_parts.append("alimiter=limit=0.89:level=disabled:attack=3:release=50")
         post_af_suffix = "," + ",".join(post_af_parts)
 
         if has_speed or has_vol or has_custom_frame:

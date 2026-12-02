@@ -520,8 +520,9 @@ TRẢ VỀ JSON:
 
         if narrative_mode == "multi_compilation":
             opening_rule = (
-                "   - CHẾ ĐỘ NHIỀU LINK (MULTI-COMPILATION): Mở đầu bằng **1 Beat Hook đắt giá nhất của Link #1 (`V1`)**, sau đó đi tuần tự `V1 → V2 → ... → Vn`. "
-                "Với MỖI video `Vk`, **cắt bỏ đoạn chuẩn bị nhàm chán ở đầu**, **dồn thời lượng DÀI NHẤT (60–75%) cho khối `is_climax` / `tier: S` hay nhất** (chọn 2–3 shot liên tiếp xuôi thời gian), rồi chốt gọn phản ứng/kết quả!"
+                "   - CHẾ ĐỘ NHIỀU LINK (MULTI-COMPILATION): Mở đầu bằng **2 Beat Hook cực nhanh & sắc nét (mỗi Beat 8–13 từ ≈ 2.5–3.5 giây)** chiếu **2 khoảnh khắc phản ứng/cao trào KHÁC NHAU của Link #1 (`V1`)** để khán giả thấy ngay nhịp nhanh và lý do phải xem tiếp (KHÔNG đứng lì ở 1 cảnh kéo dài 10 giây!). "
+                "Sau đó đi tuần tự `V1 → V2 → ... → Vn`: với MỖI video `Vk`, **cắt bỏ đoạn chuẩn bị nhàm chán ở đầu**, **dồn thời lượng DÀI NHẤT (60–75%) cho khối `is_climax` / `tier: S` hay nhất** (chọn **2–4 shot LIỀN KỀ xuôi thời gian** từ CÙNG video `Vk` sao cho đủ thời lượng cho lời đọc — KHÔNG viết lời dài hơn hình thật!), rồi chốt gọn phản ứng/kết quả. "
+                "**CHỐNG LẶP & KẾT CÓ ĐIỂM RƠI:** Mỗi clip `Vk` BẮT BUỘC phải nêu **1 chi tiết MỚI & CỤ THỂ** nhìn thấy trên hình (CẤM lặp đi lặp lại cùng 1 câu nhận xét chung chung như 'chờ phản ứng / nhìn nét mặt / nhắm mắt' qua nhiều clip, CẤM chèn nhánh lạc chủ đề!). Beat cuối cùng BẮT BUỘC là **câu chốt hạ / đáp án** khép lại câu hỏi ở Beat 1 — CẤM kết lửng lơ kiểu 'hãy chờ xem tiếp theo'!"
             )
         elif narrative_mode == "non_linear":
             opening_rule = (
@@ -540,7 +541,8 @@ TRẢ VỀ JSON:
             "2. VAI TRÒ HÌNH – LỜI & BẰNG CHỨNG HÌNH ẢNH (ƯU TIÊN CAO NHẤT):\n"
             "   - Khi hình chiếu hành động cụ thể → lời dẫn kể đúng điều đang xảy ra trên màn hình.\n"
             "   - Khi cần kể bối cảnh hoặc suy nghĩ → chọn hình gợi đúng nhân vật/tình huống, TUYỆT ĐỐI không nói như thể hình đang chiếu chi tiết không có trong shot.\n"
-            "   - Mọi Beat chỉ chọn 1–3 `shot_ids` có thật từ `shot_groups` (không bịa mã shot, không bịa chi tiết trái `shot_groups`).\n"
+            "   - Mọi Beat chỉ chọn 1–4 `shot_ids` có thật từ `shot_groups` (không bịa mã shot, không bịa chi tiết trái `shot_groups`) và **ĐẢM BẢO độ dài lời đọc khớp với tổng thời lượng thật của các `shot_ids` đã chọn** (cảnh ~4–5s thì lời tối đa 12–16 từ; muốn kể dài hơn thì chọn thêm 2–3 shot liền kề từ CÙNG 1 video để không bị thiếu hình phải chèn cảnh dự phòng!).\n"
+            "   - **KẾT THÚC CÓ ĐIỂM RƠI & CHỐNG LẶP:** Không lặp lại cùng một nhận xét chung chung qua nhiều Beat liên tiếp; Beat cuối cùng BẮT BUỘC phải chốt lại bằng đáp án/kết quả/nhận xét đọng lại (CẤM kết lửng kiểu 'chờ xem chuyện gì xảy ra tiếp theo').\n"
             "3. VĂN NÓI CUỐN HÚT, CẤM MÔ TẢ KIỂU CAMERA AN NINH (CCTV) NHÀM CHÁN:\n"
             f"{tone_block}\n"
             "   - ❌ CẤM TUYỆT ĐỐI kiểu đọc mô tả đồ vật khô khan ('Green gloves fill the frame', 'She holds position', 'Another ear, another placement', 'A moment later she lifts her head').\n"
