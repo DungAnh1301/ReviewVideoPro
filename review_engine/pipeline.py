@@ -149,10 +149,29 @@ class ReviewPipeline:
                 video_path = str(src_mp4)
                 proxy_path = ""
 
+            duration_hint = float(dl_info.get("duration") or DownloaderProcessor.probe_duration_sec(video_path) or 0.0)
             if not proxy_path or not os.path.isfile(proxy_path) or os.path.abspath(proxy_path) == os.path.abspath(video_path):
-                if not low_mp4.is_file():
-                    logger.info("⚡ Đang tạo proxy 360p siêu nhẹ cho AI đọc hình & phân tích cảnh...")
-                    _make_fast_proxy_360p(video_path, str(low_mp4))
+                if not low_mp4.is_file() or not DownloaderProcessor.low_res_is_usable(str(low_mp4), duration_hint):
+                    got_direct_360 = False
+                    # Step A: Try downloading native 360p directly first (zero render!) on non-TikTok URLs
+                    if not DownloaderProcessor._is_tiktok_url(source):
+                        try:
+                            logger.info("⬇️ Đang thử tải thẳng bản 360p gốc (không cần render)...")
+                            low_out = DownloaderProcessor.download_low_res_video(
+                                url=source,
+                                dest_path=str(low_mp4),
+                                expected_duration=duration_hint,
+                                source_video=None,  # don't invoke old CPU render fallback inside downloader
+                            )
+                            if low_out and os.path.isfile(low_out) and DownloaderProcessor.low_res_is_usable(low_out, duration_hint):
+                                got_direct_360 = True
+                                logger.info("✅ Đã tải thẳng bản 360p gốc thành công (0% CPU/GPU)!")
+                        except Exception as low_exc:
+                            logger.info("ℹ️ Không tải thẳng được 360p (%s) → Chuyển sang render proxy 360p bằng GPU...", str(low_exc)[:100])
+                    # Step B: Fallback to ultra-fast GPU h264_nvenc proxy render
+                    if not got_direct_360:
+                        logger.info("⚡ Đang tạo proxy 360p bằng GPU (h264_nvenc)...")
+                        _make_fast_proxy_360p(video_path, str(low_mp4))
                 proxy_path = str(low_mp4) if low_mp4.is_file() else video_path
 
             title = str(dl_info.get("title") or "").strip()
