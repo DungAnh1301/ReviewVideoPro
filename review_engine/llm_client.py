@@ -369,6 +369,130 @@ class LLMClient:
                 env["Path"] = new_path
         return iso_dir, env
 
+    def _call_agentrouter_responses(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        api_key: str,
+        model_name: str = "gpt-6.2-sol",
+        base_url: str = "https://agentrouter.org/v1",
+        sheets_dir: str = "",
+        prefer_tier: str = "low",
+    ) -> str:
+        """Direct OpenAI Responses API call to AgentRouter (`https://agentrouter.org/v1/responses`) with full Vision support."""
+        import base64
+        import requests
+
+        content_parts: list[dict[str, Any]] = []
+        timeline_txt = ""
+        if sheets_dir and os.path.isdir(sheets_dir):
+            sdir = Path(sheets_dir).resolve()
+            raw_sheets = sorted(sdir.glob("shot_sheet_*.jpg"))[:10]
+            keep_full_hd = bool(load_config().get("max_quality_ai", False))
+            for sf in raw_sheets:
+                try:
+                    raw_bytes = sf.read_bytes()
+                    if (not keep_full_hd) and len(raw_sheets) >= 2:
+                        try:
+                            from io import BytesIO
+                            from PIL import Image
+                            with Image.open(sf) as im:
+                                if im.width > 1280:
+                                    nh = max(2, int(round(im.height * (1280.0 / im.width))))
+                                    buf = BytesIO()
+                                    im.resize((1280, nh), Image.Resampling.LANCZOS).save(buf, "JPEG", quality=82)
+                                    raw_bytes = buf.getvalue()
+                        except Exception:
+                            pass
+                    b64 = base64.b64encode(raw_bytes).decode("ascii")
+                    content_parts.append({
+                        "type": "input_image",
+                        "image_url": f"data:image/jpeg;base64,{b64}",
+                    })
+                except Exception:
+                    pass
+            tl = sdir / "shot_timeline.txt"
+            if tl.is_file():
+                timeline_txt = tl.read_text(encoding="utf-8", errors="ignore")[:18000]
+
+        full_text = f"{system_prompt.strip()}\n\n{user_prompt.strip()}"
+        if timeline_txt:
+            full_text += f"\n\nSHOT TIMELINE INDEX:\n{timeline_txt}"
+        content_parts.append({"type": "input_text", "text": full_text})
+
+        effort = "high" if prefer_tier == "max" else ("medium" if prefer_tier == "high" else "low")
+        payload: dict[str, Any] = {
+            "model": model_name,
+            "input": [{"role": "user", "content": content_parts}],
+            "reasoning": {"effort": effort},
+        }
+        url = f"{base_url.rstrip('/')}/responses"
+        headers = {
+            "Authorization": f"Bearer {api_key.strip()}",
+            "Content-Type": "application/json",
+            "User-Agent": "codex_cli_rs/0.172.0",
+        }
+
+        mode_lbl = f"VISION ({len(content_parts)-1} lưới)" if len(content_parts) > 1 else "TEXT"
+        logger.info("🚀 [AGENTROUTER %s] Gửi tới %s (%s, effort=%s)...", mode_lbl, model_name, base_url, effort)
+
+        last_err = ""
+        for attempt in range(1, 4):
+            try:
+                r = requests.post(url, headers=headers, json=payload, timeout=300)
+                if r.status_code == 200:
+                    data = r.json()
+                    # Extract assistant text from OpenAI Responses API format
+                    if isinstance(data.get("output_text"), str) and data["output_text"].strip():
+                        txt = data["output_text"].strip()
+                        logger.info("✅ [AGENTROUTER] Hoàn tất (%d ký tự).", len(txt))
+                        return txt
+                    chunks: list[str] = []
+                    for item in (data.get("output") or []):
+                        if not isinstance(item, dict):
+                            continue
+                        for c in (item.get("content") or []):
+                            if isinstance(c, dict) and c.get("type") in ("output_text", "text") and c.get("text"):
+                                chunks.append(str(c["text"]))
+                    txt = "\n".join(chunks).strip()
+                    if txt:
+                        logger.info("✅ [AGENTROUTER] Hoàn tất (%d ký tự).", len(txt))
+                        return txt
+                    last_err = f"Phản hồi rỗng từ AgentRouter: {str(data)[:240]}"
+                else:
+                    last_err = f"HTTP {r.status_code}: {r.text[:300]}"
+                    # Auto-fallback to deepseek-v4.1-flash on AgentRouter when Azure/router content-blocked triggers on text passes!
+                    if r.status_code == 400 and "content-blocked" in (r.text or "").lower() and len(content_parts) == 1:
+                        logger.warning("⚠️ [AGENTROUTER] %s bị bộ lọc content-blocked → tự động chuyển sang deepseek-v4.1-flash!", model_name)
+                        fb_url = f"{base_url.rstrip('/')}/chat/completions"
+                        fb_r = requests.post(
+                            fb_url,
+                            headers=headers,
+                            json={
+                                "model": "deepseek-v4.1-flash",
+                                "messages": [
+                                    {"role": "system", "content": system_prompt.strip()},
+                                    {"role": "user", "content": user_prompt.strip()},
+                                ],
+                            },
+                            timeout=300,
+                        )
+                        if fb_r.status_code == 200:
+                            fb_data = fb_r.json()
+                            fb_txt = str(((fb_data.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+                            if fb_txt:
+                                logger.info("✅ [AGENTROUTER fallback deepseek-v4.1-flash] Hoàn tất (%d ký tự).", len(fb_txt))
+                                return fb_txt
+                    if r.status_code in (400, 401, 403):
+                        raise RuntimeError(f"AgentRouter ({model_name}) từ chối: {last_err}")
+            except RuntimeError:
+                raise
+            except Exception as exc:
+                last_err = str(exc)
+            logger.warning("⚠️ [AGENTROUTER] Lần %d/3 thất bại (%s) — thử lại sau %ds...", attempt, last_err[:140], attempt * 3)
+            time.sleep(attempt * 3)
+        raise RuntimeError(f"AgentRouter ({model_name}) thất bại sau 3 lần thử: {last_err}")
+
     def _call_codex_cli(
         self,
         system_prompt: str,
@@ -377,9 +501,41 @@ class LLMClient:
         sheets_dir: str = "",
         prefer_tier: str = "low",
     ) -> str:
-        """Run non-interactive `codex exec` using the user's `~/.codex/config.toml` (supports Vision `-i`)."""
+        """Run non-interactive `codex exec` (XingchiAPI) or direct Responses API (AgentRouter)."""
         import tempfile
         import uuid
+
+        live_cfg = load_config()
+        if str(live_cfg.get("codex_provider") or "xingchi").strip().lower() == "agentrouter":
+            ar_keys: list[str] = []
+            for k in (live_cfg.get("agentrouter_api_keys") or []):
+                ks = str(k or "").strip()
+                if ks and ks not in ar_keys:
+                    ar_keys.append(ks)
+            single_k = str(live_cfg.get("agentrouter_api_key") or "").strip()
+            if single_k and single_k not in ar_keys:
+                ar_keys.insert(0, single_k)
+            if ar_keys:
+                ar_model = str(live_cfg.get("agentrouter_model") or "gpt-6.2-sol").strip()
+                ar_base = str(live_cfg.get("agentrouter_base_url") or "https://agentrouter.org/v1").strip()
+                last_ar_err = ""
+                for ki, ak in enumerate(ar_keys, start=1):
+                    try:
+                        if len(ar_keys) > 1:
+                            logger.info("🔑 [AGENTROUTER] Đang dùng Key #%d/%d (...%s)", ki, len(ar_keys), ak[-6:])
+                        return self._call_agentrouter_responses(
+                            system_prompt=system_prompt,
+                            user_prompt=user_prompt,
+                            api_key=ak,
+                            model_name=ar_model,
+                            base_url=ar_base,
+                            sheets_dir=sheets_dir,
+                            prefer_tier=prefer_tier,
+                        )
+                    except Exception as exc:
+                        last_ar_err = str(exc)
+                        logger.warning("⚠️ [AGENTROUTER] Key #%d/%d lỗi (%s) → chuyển sang key tiếp theo...", ki, len(ar_keys), last_ar_err[:120])
+                raise RuntimeError(f"Tất cả {len(ar_keys)} key AgentRouter đều thất bại: {last_ar_err}")
 
         exe = self.find_codex_executable()
         if not exe:

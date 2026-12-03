@@ -102,7 +102,7 @@ def _make_fast_proxy_360p(src_video: str, out_proxy: str) -> bool:
                 "-an", "-movflags", "+faststart",
                 out_proxy,
             ]
-            res = subprocess.run(cmd_gpu, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=cflags)
+            res = subprocess.run(cmd_gpu, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=cflags, timeout=300)
             if res.returncode == 0 and os.path.isfile(out_proxy) and os.path.getsize(out_proxy) > 50_000:
                 return True
 
@@ -114,7 +114,7 @@ def _make_fast_proxy_360p(src_video: str, out_proxy: str) -> bool:
             "-an", "-movflags", "+faststart",
             out_proxy,
         ]
-        res = subprocess.run(cmd_cpu, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=cflags)
+        res = subprocess.run(cmd_cpu, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=cflags, timeout=300)
         return res.returncode == 0 and os.path.isfile(out_proxy) and os.path.getsize(out_proxy) > 50_000
 
 

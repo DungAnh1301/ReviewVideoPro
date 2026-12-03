@@ -1151,9 +1151,13 @@ class ReviewVideoApp(QMainWindow):
         btn_run_q = QPushButton("▶ Chạy tất cả")
         btn_run_q.setObjectName("SuccessBtn")
         btn_run_q.clicked.connect(self._run_queue)
+        btn_retry_q = QPushButton("🔄 Chạy lại")
+        btn_retry_q.setToolTip("Chạy lại các dòng đang chọn (hoặc tự chọn tất cả dòng bị lỗi failed nếu chưa chọn dòng nào)")
+        btn_retry_q.clicked.connect(self._retry_queue_jobs)
         btn_del_q = QPushButton("Xóa chọn")
         btn_del_q.clicked.connect(self._remove_selected_queue)
         qh.addWidget(btn_run_q)
+        qh.addWidget(btn_retry_q)
         qh.addWidget(btn_del_q)
         ql.addLayout(qh)
 
@@ -1161,7 +1165,11 @@ class ReviewVideoApp(QMainWindow):
         self.q_table.setHorizontalHeaderLabels(["Trạng thái", "Cấu hình", "Nguồn"])
         self.q_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         self.q_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.q_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.q_table.verticalHeader().setVisible(False)
+        self.q_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.q_table.customContextMenuRequested.connect(self._on_queue_context_menu)
+        self.q_table.cellDoubleClicked.connect(self._on_queue_double_clicked)
         ql.addWidget(self.q_table, 1)
         left_col.addWidget(q_card, 1)
 
@@ -1463,10 +1471,61 @@ class ReviewVideoApp(QMainWindow):
         codex_exe = _LLMCheck.find_codex_executable() or "Chưa tìm thấy codex.cmd"
         saved_k_cnt = len([k for k in (self.cfg.get("codex_api_keys") or []) if str(k).strip()])
         self.lbl_codex_status = _lbl(
-            f"CLI: {codex_exe}  •  Model: gpt-6.1-sol  •  Cloud Keys: {saved_k_cnt} key sẵn sàng",
+            f"CLI: {codex_exe}  •  Cloud Keys: {saved_k_cnt} key sẵn sàng",
             "SubtleHint",
         )
         cdx_v.addWidget(self.lbl_codex_status)
+
+        srv_row = QHBoxLayout()
+        srv_row.setSpacing(8)
+        srv_row.addWidget(_lbl("Server API:"))
+        self.cmb_codex_provider = QComboBox()
+        self.cmb_codex_provider.addItem("XingchiAPI (gpt-6.1-sol)", "xingchi")
+        self.cmb_codex_provider.addItem("AgentRouter (agentrouter.org — gpt-6.2-sol)", "agentrouter")
+        cur_prov = str(self.cfg.get("codex_provider") or "xingchi").strip().lower()
+        self.cmb_codex_provider.setCurrentIndex(1 if cur_prov == "agentrouter" else 0)
+        self.cmb_codex_provider.currentIndexChanged.connect(self._on_codex_provider_changed)
+        srv_row.addWidget(self.cmb_codex_provider)
+        srv_row.addStretch()
+        cdx_v.addLayout(srv_row)
+
+        # AgentRouter quick config panel (Base URL, Model, Multi-Key box — shown only when AgentRouter is selected)
+        self.ar_box = QWidget()
+        ar_v = QVBoxLayout(self.ar_box)
+        ar_v.setContentsMargins(0, 4, 0, 4)
+        ar_v.setSpacing(6)
+        ar_top = QHBoxLayout()
+        ar_top.setSpacing(6)
+        ar_top.addWidget(_lbl("Base URL:"))
+        self.edt_ar_url = QLineEdit(str(self.cfg.get("agentrouter_base_url") or "https://agentrouter.org/v1"))
+        self.edt_ar_url.setMinimumWidth(210)
+        ar_top.addWidget(self.edt_ar_url, 2)
+        ar_top.addWidget(_lbl("Model:"))
+        self.edt_ar_model = QLineEdit(str(self.cfg.get("agentrouter_model") or "gpt-6.2-sol"))
+        self.edt_ar_model.setFixedWidth(130)
+        ar_top.addWidget(self.edt_ar_model, 1)
+        ar_v.addLayout(ar_top)
+
+        ar_v.addWidget(_lbl("API Keys AgentRouter (mỗi dòng 1 key — tự xoay vòng khi hết/lỗi):", "SubtleHint"))
+        self.edt_ar_keys = QPlainTextEdit()
+        self.edt_ar_keys.setFixedHeight(64)
+        self.edt_ar_keys.setPlaceholderText("Dán 1 hoặc nhiều key sk-... (mỗi dòng 1 key)")
+        existing_ar = list(self.cfg.get("agentrouter_api_keys") or [])
+        s_ar = str(self.cfg.get("agentrouter_api_key") or "").strip()
+        if s_ar and s_ar not in existing_ar:
+            existing_ar.insert(0, s_ar)
+        self.edt_ar_keys.setPlainText("\n".join(existing_ar))
+        ar_v.addWidget(self.edt_ar_keys)
+
+        ar_btn_row = QHBoxLayout()
+        btn_save_ar = QPushButton("💾 Lưu API AgentRouter")
+        btn_save_ar.setObjectName("PrimaryBtn")
+        btn_save_ar.clicked.connect(self._save_agentrouter_settings)
+        ar_btn_row.addWidget(btn_save_ar)
+        ar_btn_row.addStretch()
+        ar_v.addLayout(ar_btn_row)
+        self.ar_box.setVisible(cur_prov == "agentrouter")
+        cdx_v.addWidget(self.ar_box)
 
         cdx_row = QHBoxLayout()
         self.btn_test_codex = QPushButton("🧪 Kiểm tra Codex CLI")
@@ -1544,6 +1603,30 @@ class ReviewVideoApp(QMainWindow):
         l3.addWidget(self.lbl_cc_status)
         lay.addWidget(c3)
 
+        # Card 4: Disk Cleanup (temp/ + output/ + completed queue items)
+        c4, l4 = _make_card()
+        l4.addWidget(_lbl("🧹 Dọn Dẹp Bộ Nhớ & Video Cũ (Giải Phóng Ổ Đĩa)", "SectionTitle"))
+        self.lbl_disk_usage = _lbl("Đang tính dung lượng temp/ và output/...", "SubtleHint")
+        l4.addWidget(self.lbl_disk_usage)
+        cln_row = QHBoxLayout()
+        btn_scan_disk = QPushButton("🔄 Quét dung lượng")
+        btn_scan_disk.clicked.connect(self._refresh_disk_usage)
+        btn_clean_temp = QPushButton("🧹 Xóa file tạm (temp/)")
+        btn_clean_temp.clicked.connect(lambda: self._cleanup_storage("temp"))
+        btn_clean_output = QPushButton("🗑 Xóa video đã xuất (output/)")
+        btn_clean_output.clicked.connect(lambda: self._cleanup_storage("output"))
+        btn_clean_all = QPushButton("💥 Dọn SẠCH TẤT CẢ (temp + output + lịch sử đã xong)")
+        btn_clean_all.setObjectName("DangerBtn")
+        btn_clean_all.clicked.connect(lambda: self._cleanup_storage("all"))
+        cln_row.addWidget(btn_scan_disk)
+        cln_row.addWidget(btn_clean_temp)
+        cln_row.addWidget(btn_clean_output)
+        cln_row.addWidget(btn_clean_all)
+        cln_row.addStretch()
+        l4.addLayout(cln_row)
+        lay.addWidget(c4)
+        QTimer.singleShot(800, self._refresh_disk_usage)
+
         # Save Button
         save_row = QHBoxLayout()
         btn_save = QPushButton("💾  Lưu Cài Đặt")
@@ -1557,6 +1640,106 @@ class ReviewVideoApp(QMainWindow):
         return page
 
     # ------------------------------------------------------------------ INTERACTION LOGIC
+    @staticmethod
+    def _dir_size_bytes(folder: Path) -> int:
+        total = 0
+        if not folder.is_dir():
+            return 0
+        for p in folder.rglob("*"):
+            try:
+                if p.is_file():
+                    total += p.stat().st_size
+            except Exception:
+                pass
+        return total
+
+    @staticmethod
+    def _fmt_size(n_bytes: int) -> str:
+        if n_bytes >= 1024 ** 3:
+            return f"{n_bytes / (1024 ** 3):.2f} GB"
+        return f"{n_bytes / (1024 ** 2):.1f} MB"
+
+    def _refresh_disk_usage(self):
+        try:
+            temp_sz = self._dir_size_bytes(PROJECT_ROOT / "temp")
+            out_sz = self._dir_size_bytes(PROJECT_ROOT / "output")
+            tot_sz = temp_sz + out_sz
+            self.lbl_disk_usage.setText(
+                f"📊 Hiện đang chiếm ổ đĩa:  temp/ = {self._fmt_size(temp_sz)}   |   "
+                f"output/ = {self._fmt_size(out_sz)}   |   Tổng = {self._fmt_size(tot_sz)}"
+            )
+        except Exception as exc:
+            self.lbl_disk_usage.setText(f"Không quét được dung lượng: {exc}")
+
+    def _cleanup_storage(self, scope: str):
+        if self.worker and self.worker.isRunning():
+            QMessageBox.warning(
+                self,
+                "Đang có tiến trình chạy",
+                "Vui lòng bấm ⏹ Dừng hoặc chờ video đang chạy xong trước khi dọn file!",
+            )
+            return
+
+        temp_dir = PROJECT_ROOT / "temp"
+        out_dir = PROJECT_ROOT / "output"
+        temp_sz = self._dir_size_bytes(temp_dir)
+        out_sz = self._dir_size_bytes(out_dir)
+
+        if scope == "temp":
+            msg = f"Xóa toàn bộ file tạm trong temp/ ({self._fmt_size(temp_sz)})?\n(Video tải tạm, proxy, ảnh lưới, cache chạy cũ — KHÔNG ảnh hưởng config hay API key.)"
+        elif scope == "output":
+            msg = f"Xóa toàn bộ video đã xuất cũ trong output/ ({self._fmt_size(out_sz)})?\n(Dự án đã bắn sang CapCut PC vẫn giữ nguyên.)"
+        else:
+            msg = (
+                f"Dọn SẠCH TẤT CẢ file tạm + video xuất cũ ({self._fmt_size(temp_sz + out_sz)}) "
+                f"và xóa các mục đã hoàn tất/lỗi trong Hàng đợi?\n"
+                "(Giữ nguyên config.json, API key, Form, dự án CapCut PC và các job đang chờ chạy.)"
+            )
+
+        if QMessageBox.question(self, "Xác nhận dọn dẹp", msg, QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
+            return
+
+        import shutil as _shutil
+
+        targets: list[Path] = []
+        if scope in ("temp", "all"):
+            targets.append(temp_dir)
+        if scope in ("output", "all"):
+            targets.append(out_dir)
+
+        removed = 0
+        failed = 0
+        for tdir in targets:
+            if not tdir.is_dir():
+                continue
+            for child in list(tdir.iterdir()):
+                try:
+                    if child.is_dir():
+                        _shutil.rmtree(child, ignore_errors=False)
+                    else:
+                        child.unlink(missing_ok=True)
+                    removed += 1
+                except Exception:
+                    failed += 1
+
+        if scope == "all":
+            try:
+                for j in self.queue.snapshot():
+                    st = str(j.get("status") or "").lower()
+                    if st in ("done", "failed", "cancelled"):
+                        self.queue.remove(str(j.get("id")))
+                self._refresh_queue_table()
+            except Exception:
+                pass
+
+        self._refresh_disk_usage()
+        self._append_log(f"🧹 Đã dọn dẹp ({scope}): xóa {removed} mục" + (f", bỏ qua {failed} file đang mở" if failed else "") + ".", logging.INFO)
+        QMessageBox.information(
+            self,
+            "Dọn dẹp hoàn tất",
+            f"Đã xóa {removed} mục cũ!" + (f"\n(Có {failed} file đang được ứng dụng khác mở nên được bỏ qua.)" if failed else ""),
+        )
+
     def _on_country_changed(self):
         loc = self.cmb_country.currentData() or "en-US"
         voices = list_capcut_voices(locale=loc)
@@ -1803,6 +1986,116 @@ class ReviewVideoApp(QMainWindow):
                 self.queue.remove(jid)
         self._refresh_queue_table()
 
+    def _retry_queue_jobs(self, job_ids: list[str] | None = None, auto_start: bool = True):
+        """Reset selected (or all failed/stopped) queue jobs back to pending and optionally start queue."""
+        target_ids: list[str] = list(job_ids or [])
+        if not target_ids:
+            sel_rows = self.q_table.selectionModel().selectedRows()
+            for r in sel_rows:
+                it = self.q_table.item(r.row(), 2)
+                if it and it.data(Qt.ItemDataRole.UserRole):
+                    target_ids.append(str(it.data(Qt.ItemDataRole.UserRole)))
+        if not target_ids:
+            # No row selected → automatically pick all failed / stopped jobs
+            for j in self.queue.snapshot():
+                if str(j.get("status") or "").lower() in ("failed", "stopped", "error"):
+                    target_ids.append(str(j.get("id")))
+        if not target_ids:
+            QMessageBox.information(self, "Không có video lỗi", "Không có dòng nào đang chọn hoặc bị lỗi (failed) để chạy lại.")
+            return
+        for jid in target_ids:
+            self.queue.update(jid, status="pending", error="")
+        self._refresh_queue_table()
+        if auto_start and not (self.worker and self.worker.isRunning()):
+            self._run_queue()
+
+    def _get_job_links_text(self, job: dict[str, Any]) -> str:
+        srcs = job.get("sources")
+        if isinstance(srcs, list) and srcs:
+            return "\n".join(str(s).strip() for s in srcs if str(s).strip())
+        return str(job.get("source") or "").strip()
+
+    def _show_queue_job_config(self, jid: str):
+        """Show the exact saved config_snapshot + copyable full links + 1-click load back to input box."""
+        job = next((j for j in self.queue.snapshot() if str(j.get("id")) == str(jid)), None)
+        if not job:
+            return
+        snap = job.get("config_snapshot") or {}
+        ft = snap.get("frame_transform") or {}
+        extra_n = int(snap.get("auto_channel_extra_count") or 0)
+        links_txt = self._get_job_links_text(job)
+        lines = [
+            f"Link gốc:\n{links_txt}\n",
+            f"Trạng thái: {job.get('status', 'pending')}",
+            f"Quốc gia / Giọng: {snap.get('country_locale', 'en-US')}  •  {'AI tự chọn' if snap.get('auto_voice_by_ai', True) else (snap.get('voice_id') or 'Mặc định')}",
+            f"Thời lượng: {snap.get('duration_percent', 15)}%  •  Gom cùng kênh: {'+' + str(extra_n) + ' video' if extra_n > 0 else 'Tắt (0)'}",
+            f"Hook: {snap.get('hook_placement', 'start_and_middle')}  •  Max Quality AI: {'Bật' if snap.get('max_quality_ai') else 'Tắt'}",
+            f"Tốc độ: {snap.get('final_speed', 1.0)}x  •  Âm lượng: {snap.get('final_volume_pct', 100)}%",
+            f"Khung hình: {ft.get('ratio', 'original')}  •  Lật gương: {'Bật' if snap.get('random_mirror') else 'Tắt'}",
+            f"Đầu ra: {snap.get('output_mode', 'render_form')}",
+        ]
+        if job.get("error"):
+            lines.append(f"\nLỗi gần nhất:\n{job.get('error')}")
+        box = QMessageBox(self)
+        box.setWindowTitle("Cấu hình riêng của video")
+        box.setText("\n".join(lines))
+        box.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        btn_copy = box.addButton("📋 Copy Link", QMessageBox.ButtonRole.ActionRole)
+        btn_load = box.addButton("✏ Đưa lên ô nhập để chỉnh lại", QMessageBox.ButtonRole.ActionRole)
+        box.addButton("Đóng", QMessageBox.ButtonRole.AcceptRole)
+        box.exec()
+        if box.clickedButton() == btn_copy:
+            QApplication.clipboard().setText(links_txt)
+            self.lbl_status.setText("📋 Đã copy link vào Clipboard!")
+        elif box.clickedButton() == btn_load:
+            self.src_input.setPlainText(links_txt)
+            self.lbl_status.setText("✏ Đã đưa link lên ô nhập để bạn chỉnh lại cấu hình!")
+
+    def _on_queue_double_clicked(self, row: int, _col: int):
+        it_src = self.q_table.item(row, 2)
+        if not it_src:
+            return
+        jid = it_src.data(Qt.ItemDataRole.UserRole)
+        if jid:
+            self._show_queue_job_config(str(jid))
+
+    def _on_queue_context_menu(self, pos):
+        from PySide6.QtWidgets import QMenu
+
+        idx = self.q_table.indexAt(pos)
+        menu = QMenu(self)
+        jid = ""
+        job = None
+        if idx.isValid():
+            it_src = self.q_table.item(idx.row(), 2)
+            jid = str(it_src.data(Qt.ItemDataRole.UserRole) or "") if it_src else ""
+            if jid:
+                job = next((j for j in self.queue.snapshot() if str(j.get("id")) == jid), None)
+        act_cfg = menu.addAction("👁 Xem cấu hình & link video này") if jid else None
+        act_copy = menu.addAction("📋 Copy Link") if job else None
+        act_load = menu.addAction("✏ Đưa link lên ô nhập để chỉnh lại") if job else None
+        act_one = menu.addAction("🔄 Chạy lại video này") if jid else None
+        act_all_fail = menu.addAction("🔄 Chạy lại TẤT CẢ video bị lỗi (failed)")
+        act_del = menu.addAction("🗑 Xóa dòng này") if jid else None
+        chosen = menu.exec(self.q_table.viewport().mapToGlobal(pos))
+        if chosen is None:
+            return
+        if act_cfg and chosen == act_cfg and jid:
+            self._show_queue_job_config(jid)
+        elif act_copy and chosen == act_copy and job:
+            QApplication.clipboard().setText(self._get_job_links_text(job))
+            self.lbl_status.setText("📋 Đã copy link vào Clipboard!")
+        elif act_load and chosen == act_load and job:
+            self.src_input.setPlainText(self._get_job_links_text(job))
+            self.lbl_status.setText("✏ Đã đưa link lên ô nhập để bạn chỉnh lại cấu hình!")
+        elif act_one and chosen == act_one and jid:
+            self._retry_queue_jobs([jid], auto_start=True)
+        elif chosen == act_all_fail:
+            self._retry_queue_jobs(None, auto_start=True)
+        elif act_del and chosen == act_del and jid:
+            self.queue.remove(jid)
+            self._refresh_queue_table()
+
     def _persist_input_links(self):
         if hasattr(self, "src_input"):
             self.cfg["last_input_links"] = self.src_input.toPlainText().strip()
@@ -1876,8 +2169,36 @@ class ReviewVideoApp(QMainWindow):
 
     def _stop_worker(self):
         if self.worker and self.worker.isRunning():
-            self.worker.request_stop()
+            old_w = self.worker
+            old_w.request_stop()
             self._append_log("⏹ Đang ngắt ngay tiến trình đang chạy...", logging.WARNING)
+            QApplication.processEvents()
+            # Give worker up to 1.5s to exit cleanly; if blocked on a network socket, detach it so user can run immediately!
+            if not old_w.wait(1500):
+                try:
+                    old_w.blockSignals(True)
+                except Exception:
+                    pass
+                if not hasattr(self, "_abandoned_workers"):
+                    self._abandoned_workers = []
+                self._abandoned_workers.append(old_w)
+                self._abandoned_workers = [w for w in self._abandoned_workers if w.isRunning()]
+            self.worker = None
+            # Reset any 'running' queue job back to 'pending' so user can restart cleanly right away
+            try:
+                for j in self.queue.snapshot():
+                    if str(j.get("status") or "").lower() == "running":
+                        self.queue.update(str(j.get("id")), status="pending")
+            except Exception:
+                pass
+            try:
+                from core.cancel_manager import reset_cancel
+                reset_cancel()
+            except Exception:
+                pass
+            self._refresh_queue_table()
+            self.lbl_status.setText("⏹ Đã dừng tiến trình — sẵn sàng chạy lại ngay!")
+            self._append_log("⏹ Đã dừng xong — bạn có thể bấm Chạy lại ngay lập tức!", logging.WARNING)
 
     def _on_progress(self, pct: int, text: str):
         self.prog_bar.setValue(pct)
@@ -2424,6 +2745,34 @@ class ReviewVideoApp(QMainWindow):
             self.btn_check_update.setText(f"🔄  Cập nhật (v{update_manager.current_version()})")
             if not silent:
                 QMessageBox.warning(self, "Lỗi cập nhật", f"Cài đặt bản cập nhật thất bại:\n{exc}")
+
+    def _on_codex_provider_changed(self):
+        prov = str(self.cmb_codex_provider.currentData() or "xingchi")
+        if hasattr(self, "ar_box"):
+            self.ar_box.setVisible(prov == "agentrouter")
+        try:
+            self.cfg = load_config()
+            self.cfg["codex_provider"] = prov
+            save_config(self.cfg)
+        except Exception:
+            pass
+        self._refresh_active_cfg_summary()
+
+    def _save_agentrouter_settings(self):
+        keys = [ln.strip() for ln in self.edt_ar_keys.toPlainText().splitlines() if ln.strip()]
+        self.cfg = load_config()
+        self.cfg["codex_provider"] = "agentrouter"
+        self.cfg["agentrouter_base_url"] = self.edt_ar_url.text().strip() or "https://agentrouter.org/v1"
+        self.cfg["agentrouter_model"] = self.edt_ar_model.text().strip() or "gpt-6.2-sol"
+        self.cfg["agentrouter_api_keys"] = keys
+        self.cfg["agentrouter_api_key"] = keys[0] if keys else ""
+        save_config(self.cfg)
+        self._refresh_active_cfg_summary()
+        QMessageBox.information(
+            self,
+            "Đã lưu AgentRouter",
+            f"✅ Đã lưu {len(keys)} key AgentRouter ({self.cfg['agentrouter_model']}) — tự động xoay vòng khi hết/lỗi!",
+        )
 
     def _save_settings(self):
         ck_exists = (DATA_DIR / "youtube_cookies.txt").is_file()

@@ -308,6 +308,8 @@ def export_to_capcut_draft(
     cursor_us = 0
 
     if mode == "multi_track" and segment_manifest:
+        from core.voice_engine import probe_audio_duration
+
         for idx, seg in enumerate(segment_manifest, start=1):
             src_dur_us = _us(seg.get("duration_sec", 0.0))
             if src_dur_us <= 0:
@@ -319,13 +321,26 @@ def export_to_capcut_draft(
             v_dst = res_dir / f"clip_{idx:03d}_{seg.get('kind', 'seg')}{v_src.suffix}"
             shutil.copy2(v_src, v_dst)
 
+            # Anti-Freeze-Frame Shield for CapCut PC:
+            # Probe the ACTUAL duration of the rendered video clip. If it is ever shorter than the
+            # beat audio duration (`src_dur_us`), adjust ONLY this video clip's speed so its real frames
+            # stretch smoothly across `tgt_dur_us` instead of freezing on the last frame!
+            probed_vid_sec = probe_audio_duration(v_dst)
+            real_vid_dur_us = _us(probed_vid_sec) if (probed_vid_sec and probed_vid_sec > 0.1) else src_dur_us
+            if real_vid_dur_us < src_dur_us - 40_000:
+                vid_src_range_us = real_vid_dur_us
+                vid_speed = round(max(0.25, min(2.0, real_vid_dur_us / max(40_000, tgt_dur_us))), 4)
+            else:
+                vid_src_range_us = min(src_dur_us, real_vid_dur_us)
+                vid_speed = eff_speed
+
             v_mat_id = _uid()
             videos_mat.append({
                 "id": v_mat_id,
                 "type": "video",
                 "path": str(v_dst.resolve()),
                 "material_name": v_dst.name,
-                "duration": src_dur_us,
+                "duration": real_vid_dur_us,
                 "width": 1920,
                 "height": 1080,
                 "has_audio": bool(seg.get("has_embedded_audio", False)),
@@ -335,19 +350,19 @@ def export_to_capcut_draft(
                 "id": v_spd_id,
                 "type": "speed",
                 "mode": 0,
-                "speed": eff_speed,
+                "speed": vid_speed,
                 "curve_speed": None,
             })
             video_segments.append({
                 "id": _uid(),
                 "material_id": v_mat_id,
                 "extra_material_refs": [v_spd_id],
-                "source_timerange": {"start": 0, "duration": src_dur_us},
+                "source_timerange": {"start": 0, "duration": vid_src_range_us},
                 "target_timerange": {"start": cursor_us, "duration": tgt_dur_us},
                 "clip": dict(clip_obj),
                 "uniform_scale": dict(uniform_scale_obj),
                 "volume": eff_vol if seg.get("has_embedded_audio") else 0.0,
-                "speed": eff_speed,
+                "speed": vid_speed,
                 "visible": True,
             })
 

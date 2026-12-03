@@ -10,8 +10,10 @@ Automatically supports both:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import math
 import re
 from pathlib import Path
 from typing import Any
@@ -73,11 +75,411 @@ def format_transcript_window(cues: list[dict[str, Any]], start_sec: float, end_s
     return "\n".join(lines) if lines else "(Video không có lời thoại — dựa 100% vào hình ảnh các lưới shot 5×5.)"
 
 
+def _transcript_fingerprint(cues: list[dict[str, Any]], source_title: str = "") -> str:
+    """Stable short SHA-256 fingerprint of normalized cues + title for cache validation."""
+    h = hashlib.sha256()
+    h.update((source_title or "").strip().encode("utf-8", errors="ignore"))
+    for c in cues or []:
+        if not isinstance(c, dict):
+            continue
+        h.update(f"|{c.get('start')}:{c.get('end')}:{str(c.get('text') or '').strip()}".encode("utf-8", errors="ignore"))
+    return h.hexdigest()[:16]
+
+
+def _safe_float(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        f = float(val)
+        return f if math.isfinite(f) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _validate_story_bible(bible: Any, dur: float, expected_fp: str = "") -> dict[str, Any]:
+    """Shared strict validator for both fresh Pass 0.5 output and cached Story Bible JSON."""
+    if not isinstance(bible, dict):
+        return {}
+    if expected_fp and str(bible.get("transcript_fingerprint") or "") != expected_fp:
+        return {}
+    if bible.get("complete") is False:
+        return {}
+
+    raw_chapters = bible.get("story_chapters")
+    if not isinstance(raw_chapters, list) or not raw_chapters:
+        return {}
+
+    clean_chapters: list[dict[str, Any]] = []
+    max_t = max(10.0, float(dur or 0.0)) + 2.0
+    for ch in raw_chapters:
+        if not isinstance(ch, dict):
+            continue
+        s = _safe_float(ch.get("start_sec"))
+        e = _safe_float(ch.get("end_sec"))
+        if s is None or e is None or s < 0.0 or e <= s or s > max_t:
+            continue
+        e = min(e, max_t)
+        clean_chapters.append({
+            "chapter_id": len(clean_chapters) + 1,
+            "start_sec": round(s, 2),
+            "end_sec": round(e, 2),
+            "title": str(ch.get("title") or "").strip()[:120],
+            "what_happens": str(ch.get("what_happens") or "").strip()[:300],
+            "stakes_or_insight": str(ch.get("stakes_or_insight") or "").strip()[:240],
+            "emotional_shift": str(ch.get("emotional_shift") or "").strip()[:120],
+        })
+    if not clean_chapters:
+        return {}
+    clean_chapters.sort(key=lambda x: (x["start_sec"], x["end_sec"]))
+    for idx, ch in enumerate(clean_chapters, start=1):
+        ch["chapter_id"] = idx
+
+    valid_arch = {"action_drama", "storytelling_doc", "explainer_guide", "commentary_review"}
+    arch = str(bible.get("story_archetype") or "storytelling_doc").strip().lower()
+    if arch not in valid_arch:
+        arch = "storytelling_doc"
+
+    clean_quotes: list[dict[str, Any]] = []
+    for q in (bible.get("key_quotes") if isinstance(bible.get("key_quotes"), list) else [])[:15]:
+        if not isinstance(q, dict):
+            continue
+        qt = str(q.get("quote") or "").strip()
+        if not qt:
+            continue
+        qs = _safe_float(q.get("start_sec"))
+        qe = _safe_float(q.get("end_sec"))
+        clean_quotes.append({
+            "start_sec": round(qs, 2) if qs is not None and qs >= 0.0 else 0.0,
+            "end_sec": round(qe, 2) if qe is not None and qe >= 0.0 else 0.0,
+            "speaker": str(q.get("speaker") or "unknown").strip()[:60],
+            "verified_speaker": bool(q.get("verified_speaker", False)),
+            "quote": qt[:220],
+            "why_it_matters": str(q.get("why_it_matters") or "").strip()[:160],
+        })
+
+    clean_chars: list[dict[str, Any]] = []
+    for ch_b in (bible.get("character_bible") if isinstance(bible.get("character_bible"), list) else [])[:12]:
+        if isinstance(ch_b, dict) and str(ch_b.get("name") or "").strip():
+            clean_chars.append({
+                "name": str(ch_b.get("name") or "").strip()[:80],
+                "role": str(ch_b.get("role") or "").strip()[:200],
+                "uncertainty_note": str(ch_b.get("uncertainty_note") or "").strip()[:120],
+            })
+
+    return {
+        "schema_version": 1,
+        "complete": True,
+        "transcript_fingerprint": expected_fp or str(bible.get("transcript_fingerprint") or ""),
+        "story_archetype": arch,
+        "central_curiosity_question": str(bible.get("central_curiosity_question") or "").strip()[:240],
+        "core_premise": str(bible.get("core_premise") or "").strip()[:400],
+        "recommended_voice_style": str(bible.get("recommended_voice_style") or "").strip()[:200],
+        "story_chapters": clean_chapters[:16],
+        "key_quotes": clean_quotes,
+        "character_bible": clean_chars,
+    }
+
+
+def extract_dialogue_snippets(
+    cues: list[dict[str, Any]],
+    start_sec: float,
+    end_sec: float,
+    max_chars: int = 220,
+    pad_sec: float = 0.5,
+) -> str:
+    """Extract clean, deduplicated spoken dialogue overlapping [start_sec, end_sec].
+
+    Strictly respects `max_chars` (including ellipsis) and safely handles malformed timestamps.
+    """
+    s_num = _safe_float(start_sec)
+    e_num = _safe_float(end_sec)
+    if not cues or s_num is None or e_num is None or e_num < s_num or max_chars < 10:
+        return ""
+    lo = max(0.0, s_num - pad_sec)
+    hi = e_num + pad_sec
+    pieces: list[str] = []
+    prev_norm = ""
+    prev_end = -1.0
+    for c in cues:
+        if not isinstance(c, dict):
+            continue
+        cs = _safe_float(c.get("start"))
+        if cs is None:
+            continue
+        ce_raw = _safe_float(c.get("end"))
+        ce = cs if ce_raw is None else max(cs, ce_raw)
+        if ce < lo or cs > hi:
+            continue
+        raw_txt = re.sub(r"\s+", " ", str(c.get("text") or "")).strip()
+        if not raw_txt:
+            continue
+        norm = raw_txt.lower()
+        # Only deduplicate rolling YouTube ASR cues when adjacent/overlapping in time (<= 1.5s gap)
+        is_adjacent = (prev_end >= 0.0 and cs <= prev_end + 1.5)
+        if is_adjacent and (norm == prev_norm or (prev_norm and norm.startswith(prev_norm[:24]) and len(norm) <= len(prev_norm))):
+            prev_end = max(prev_end, ce)
+            continue
+        if is_adjacent and prev_norm and norm.startswith(prev_norm) and pieces:
+            pieces[-1] = raw_txt
+            prev_norm = norm
+            prev_end = max(prev_end, ce)
+            continue
+        pieces.append(raw_txt)
+        prev_norm = norm
+        prev_end = ce
+
+    if not pieces:
+        return ""
+
+    joined = " ".join(pieces).strip()
+    if len(joined) <= max_chars:
+        return joined
+    # Strictly respect max_chars including "..."
+    budget = max(4, max_chars - 3)
+    cut = joined[:max_chars]
+    last_sent = max(cut.rfind("."), cut.rfind("!"), cut.rfind("?"))
+    if last_sent >= int(max_chars * 0.55):
+        return cut[: last_sent + 1].strip()
+    cut_b = joined[:budget]
+    last_sp = cut_b.rfind(" ")
+    if last_sp >= int(budget * 0.5):
+        return cut_b[:last_sp].strip() + "..."
+    return cut_b.strip() + "..."
+
+
+def _chunk_transcript_cues(
+    cues: list[dict[str, Any]],
+    max_chunk_chars: int = 11000,
+    overlap_sec: float = 15.0,
+) -> list[tuple[float, float, str]]:
+    """Split long transcripts (e.g. 20–40 min videos) into time-ordered overlapping chunks."""
+    if not cues:
+        return []
+    chunks: list[tuple[float, float, str]] = []
+    n = len(cues)
+    i = 0
+    while i < n:
+        lines: list[str] = []
+        total = 0
+        start_t = float(cues[i].get("start") or 0.0)
+        end_t = float(cues[i].get("end") or start_t)
+        j = i
+        while j < n:
+            c = cues[j]
+            cs = float(c.get("start") or 0.0)
+            ce = float(c.get("end") or cs)
+            mm, ss = int(cs // 60), int(cs % 60)
+            line = f"[{mm:02d}:{ss:02d}] {c.get('text', '')}"
+            if lines and total + len(line) + 1 > max_chunk_chars:
+                break
+            lines.append(line)
+            total += len(line) + 1
+            end_t = max(end_t, ce)
+            j += 1
+        chunks.append((round(start_t, 2), round(end_t, 2), "\n".join(lines)))
+        if j >= n:
+            break
+        # Step back slightly for overlap_sec without risking an infinite loop
+        next_i = j
+        while next_i > i + 1 and float(cues[next_i - 1].get("start") or 0.0) > end_t - overlap_sec:
+            next_i -= 1
+        i = next_i if next_i > i else j
+    return chunks
+
+
 class StoryComprehensionEngine:
-    """Pass 1 of the Shot-First Adaptive Brain."""
+    """Pass 0.5 (Deep Story Bible) + Pass 1 (Vision Shot Mapper) of the Shot-First Brain."""
 
     def __init__(self, llm: LLMClient | None = None):
         self.llm = llm or LLMClient()
+
+    def _analyze_story_bible(
+        self,
+        job_path: Path,
+        cues: list[dict[str, Any]],
+        dur: float,
+        source_title: str,
+        language: str,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Pass 0.5 (Text-only): Deep Story & Transcript Analyst BEFORE Vision.
+
+        Reads the full SRT cleanly (auto-chunking 20-40 min transcripts) so AI understands
+        the true genre, central curiosity question, chapter arc, characters, and verbatim key quotes
+        without being cognitively overloaded by 250 contact-sheet thumbnails.
+        """
+        if not cues or len(cues) < 6:
+            return {}
+        total_text_len = sum(len(str(c.get("text") or "")) for c in cues)
+        if total_text_len < 180:
+            return {}
+
+        lang_tag = (language or "en").strip().lower().replace("-", "_")
+        tx_fp = _transcript_fingerprint(cues, source_title)
+        bible_file = job_path / f"story_bible_v1_{lang_tag}.json"
+        if bible_file.is_file() and not force:
+            try:
+                cached = json.loads(bible_file.read_text(encoding="utf-8"))
+                validated_cache = _validate_story_bible(cached, dur, expected_fp=tx_fp)
+                if validated_cache:
+                    logger.info("♻️ Tái sử dụng Pass 0.5 Story Bible (%s).", bible_file.name)
+                    return validated_cache
+            except Exception:
+                pass
+
+        sys_p = (
+            "Bạn là Biên tập viên Nội dung & Nhà phân tích Kịch bản YouTube chuyên sâu (Deep Story Analyst — Pass 0.5).\n"
+            "Nhiệm vụ của bạn là đọc kỹ PHỤ ĐỀ GỐC có mốc thời gian để hiểu THẬT SÂU video đang nói về chuyện gì, "
+            "phân loại đúng thể loại nội dung, tìm câu hỏi tò mò xuyên suốt, chia bản đồ chương truyện, "
+            "và trích nguyên văn các câu thoại đắt giá nhất.\n"
+            "QUY TẮC BẮT BUỘC:\n"
+            "1. TUYỆT ĐỐI KHÔNG bịa sự kiện, động cơ hay tên người nói nếu phụ đề không thể hiện rõ "
+            "(nếu không chắc ai nói, đặt `speaker: \"unknown\"`, `verified_speaker: false`).\n"
+            "2. Mọi `key_quotes` phải trích NGUYÊN VĂN từ phụ đề kèm đúng `start_sec`/`end_sec`.\n"
+            "3. Phân loại đúng `story_archetype` để không ép video giải thích/bình luận thành drama cãi vã:\n"
+            "   - `action_drama`: tình huống đời thực căng thẳng, tranh chấp, bắt giữ, phim hành động, sự cố bất ngờ.\n"
+            "   - `storytelling_doc`: kể chuyện, phim tài liệu, hành trình nhân vật, câu chuyện cảm động/lịch sử.\n"
+            "   - `explainer_guide`: giới thiệu, giải thích kiến thức, hướng dẫn, khám phá sự thật/khoa học/công nghệ.\n"
+            "   - `commentary_review`: bình luận, phân tích, đánh giá sản phẩm/phim/sự kiện, góc nhìn cá nhân.\n"
+            "Chỉ trả về DUY NHẤT 1 JSON object hợp lệ."
+        )
+
+        # Scale chunk size dynamically if transcript is extra-long so we NEVER silently drop the ending!
+        chunk_budget = 11000
+        chunks = _chunk_transcript_cues(cues, max_chunk_chars=chunk_budget, overlap_sec=15.0)
+        if len(chunks) > 8:
+            chunk_budget = max(14000, int(total_text_len / 7) + 1500)
+            chunks = _chunk_transcript_cues(cues, max_chunk_chars=chunk_budget, overlap_sec=15.0)
+
+        try:
+            if len(chunks) <= 1:
+                full_tx = chunks[0][2] if chunks else format_transcript_window(cues, 0.0, dur, max_chars=14000)
+                usr_p = f"""
+TIÊU ĐỀ GỐC: {source_title or 'Unknown'}
+TỔNG THỜI LƯỢNG: {dur:.1f} giây | NGÔN NGỮ ĐẦU RA PHÂN TÍCH: {language}
+
+PHỤ ĐỀ GỐC CÓ MỐC THỜI GIAN ([mm:ss]):
+{full_tx}
+
+TRẢ VỀ JSON ĐÚNG SCHEMA:
+{{
+  "story_archetype": "action_drama | storytelling_doc | explainer_guide | commentary_review",
+  "central_curiosity_question": "1 câu hỏi tò mò sắc bén xuyên suốt khiến người xem muốn xem tới cuối video",
+  "core_premise": "Tóm tắt bản chất thật của video trong 2-3 câu (nói rõ chuyện gì/luận điểm gì, không chung chung)",
+  "recommended_voice_style": "Phong cách kể phù hợp nhất cho người kể chuyện YouTube (VD: trực diện dí dỏm, kể chuyện cuốn hút giàu nhịp điệu, phân tích sắc sảo gần gũi...)",
+  "story_chapters": [
+    {{
+      "chapter_id": 1,
+      "start_sec": 0.0,
+      "end_sec": 90.0,
+      "title": "Tên ngắn gọn của đoạn diễn biến",
+      "what_happens": "Tóm tắt thực chất chuyện gì xảy ra / ý chính được trình bày trong đoạn này",
+      "stakes_or_insight": "Điểm mấu chốt / mâu thuẫn / sự thật thú vị nhất của đoạn này",
+      "emotional_shift": "Trạng thái cảm xúc chuyển đổi (VD: tò mò -> căng thẳng, nghi ngờ -> bất ngờ)"
+    }}
+  ],
+  "key_quotes": [
+    {{
+      "start_sec": 0.0,
+      "end_sec": 5.0,
+      "speaker": "tên nhân vật hoặc unknown",
+      "verified_speaker": false,
+      "quote": "Trích nguyên văn câu thoại đắt giá từ phụ đề",
+      "why_it_matters": "Vì sao câu này đắt giá trong mạch kể"
+    }}
+  ],
+  "character_bible": [
+    {{"name": "Tên hoặc vai trò", "role": "Vai trò rõ ràng theo phụ đề", "uncertainty_note": ""}}
+  ]
+}}
+"""
+                bible_raw = self.llm.ask_json(sys_p, usr_p, job_dir=str(job_path), prefer_tier="medium")
+            else:
+                # Auto-chunked analysis covering 100% of long 20-60+ min videos (never drops the ending!)
+                logger.info("📚 [Pass 0.5 Story Bible] Phụ đề dài (%d khúc) — phân tích trọn vẹn từng đoạn rồi tổng hợp...", len(chunks))
+                part_summaries: list[dict[str, Any]] = []
+                failed_chunks = 0
+                for idx_c, (c_s, c_e, c_tx) in enumerate(chunks, start=1):
+                    part_usr = f"""
+TIÊU ĐỀ GỐC: {source_title or 'Unknown'} | PHẦN {idx_c}/{len(chunks)} ({c_s:.0f}s - {c_e:.0f}s)
+PHỤ ĐỀ ĐOẠN NÀY:
+{c_tx}
+
+TRẢ VỀ JSON NGẮN GỌN:
+{{
+  "chapters": [
+    {{"start_sec": {c_s:.1f}, "end_sec": {c_e:.1f}, "title": "...", "what_happens": "...", "stakes_or_insight": "...", "emotional_shift": "..."}}
+  ],
+  "key_quotes": [
+    {{"start_sec": 0.0, "end_sec": 0.0, "speaker": "unknown", "verified_speaker": false, "quote": "nguyên văn", "why_it_matters": "..."}}
+  ],
+  "characters": [{{"name": "...", "role": "...", "uncertainty_note": ""}}]
+}}
+"""
+                    try:
+                        part = self.llm.ask_json(sys_p, part_usr, job_dir=str(job_path), prefer_tier="low")
+                        if isinstance(part, dict):
+                            part_summaries.append(part)
+                        else:
+                            failed_chunks += 1
+                    except Exception as ch_exc:
+                        logger.warning("⚠️ Pass 0.5 chunk %d/%d lỗi (%s).", idx_c, len(chunks), ch_exc)
+                        failed_chunks += 1
+
+                if failed_chunks > 0 or len(part_summaries) < len(chunks):
+                    logger.warning(
+                        "⚠️ Pass 0.5 thiếu %d/%d khúc — không thay thế raw transcript ở Pass 1.",
+                        failed_chunks,
+                        len(chunks),
+                    )
+                    return {}
+
+                synth_usr = f"""
+TIÊU ĐỀ GỐC: {source_title or 'Unknown'} | TỔNG THỜI LƯỢNG: {dur:.1f}s | NGÔN NGỮ: {language}
+DỮ LIỆU ĐÃ PHÂN TÍCH TỪ ĐỦ {len(part_summaries)}/{len(chunks)} KHÚC PHỤ ĐỀ:
+{json.dumps(part_summaries, ensure_ascii=False)}
+
+HÃY TỔNG HỢP THÀNH 1 STORY BIBLE THỐNG NHẤT ĐÚNG SCHEMA:
+{{
+  "story_archetype": "action_drama | storytelling_doc | explainer_guide | commentary_review",
+  "central_curiosity_question": "1 câu hỏi tò mò xuyên suốt video",
+  "core_premise": "Tóm tắt bản chất thật của video trong 2-3 câu",
+  "recommended_voice_style": "Phong cách kể tự nhiên phù hợp nhất",
+  "story_chapters": [
+    {{"chapter_id": 1, "start_sec": 0.0, "end_sec": 90.0, "title": "...", "what_happens": "...", "stakes_or_insight": "...", "emotional_shift": "..."}}
+  ],
+  "key_quotes": [
+    {{"start_sec": 0.0, "end_sec": 5.0, "speaker": "unknown", "verified_speaker": false, "quote": "nguyên văn", "why_it_matters": "..."}}
+  ],
+  "character_bible": [
+    {{"name": "...", "role": "...", "uncertainty_note": ""}}
+  ]
+}}
+"""
+                bible_raw = self.llm.ask_json(sys_p, synth_usr, job_dir=str(job_path), prefer_tier="medium")
+
+            if isinstance(bible_raw, dict):
+                bible_raw["complete"] = True
+                bible_raw["transcript_fingerprint"] = tx_fp
+            bible = _validate_story_bible(bible_raw, dur, expected_fp=tx_fp)
+            if not bible:
+                return {}
+
+            try:
+                atomic_write_json(bible_file, bible)
+            except Exception as w_exc:
+                logger.warning("⚠️ Không ghi được cache Story Bible (%s) — vẫn dùng kết quả hợp lệ.", w_exc)
+
+            logger.info(
+                "📖 [Pass 0.5 Story Bible] Hoàn tất (100%% transcript): thể loại=%s | %d chương | %d câu thoại đắt giá.",
+                bible["story_archetype"],
+                len(bible["story_chapters"]),
+                len(bible["key_quotes"]),
+            )
+            return bible
+        except Exception as exc:
+            logger.warning("⚠️ Pass 0.5 Story Bible lỗi (%s) — tiếp tục với Pass 1 tiêu chuẩn.", exc)
+            return {}
 
     def analyze(
         self,
@@ -94,22 +496,24 @@ class StoryComprehensionEngine:
         lang_tag = (language or "en").strip().lower().replace("-", "_")
         mode_tag = (mode_override or "auto").strip().lower()
         out_file = job_path / f"comprehension_v3_{lang_tag}.json"
+        cues = parse_srt_cues(srt_path) if srt_path else []
+        tx_fp = _transcript_fingerprint(cues, source_title)
         if out_file.is_file() and not force:
             try:
                 cached = json.loads(out_file.read_text(encoding="utf-8"))
                 if (
-                    cached.get("schema_version", 1) >= 2
+                    cached.get("schema_version", 1) >= 3
                     and cached.get("language") == lang_tag
                     and cached.get("mode_override") == mode_tag
+                    and cached.get("transcript_fingerprint") == tx_fp
                     and cached.get("shot_groups")
                     and cached.get("content_profile")
                 ):
-                    logger.info("♻️ Tái sử dụng kết quả Pass 1 Shot-First (%s).", out_file.name)
+                    logger.info("♻️ Tái sử dụng kết quả Pass 0.5 + Pass 1 (%s).", out_file.name)
                     return cached
             except Exception:
                 pass
 
-        cues = parse_srt_cues(srt_path) if srt_path else []
         dur = max(10.0, float(video_duration_sec or 0.0))
         eff_mode = (
             mode_override.lower()
@@ -118,14 +522,42 @@ class StoryComprehensionEngine:
         )
         sheets_dir = str(shot_catalog.get("sheets_dir") or "")
 
+        # Pass 0.5 (Text-only): Deep Story & Transcript Analyst BEFORE Vision
+        story_bible = self._analyze_story_bible(
+            job_path=job_path,
+            cues=cues,
+            dur=dur,
+            source_title=source_title,
+            language=language,
+            force=force,
+        )
+
         usable_shots = [s for s in (shot_catalog.get("shots") or []) if s.get("usable")]
+        srt_clip_len = 85 if story_bible else 140
         shot_index_compact = "\n".join(
             f"{s['shot_id']} ({s['start']:.1f}s-{s['end']:.1f}s, {s['duration']:.1f}s)"
-            + (f": {s['srt_text'][:140]}" if s.get("srt_text") else "")
+            + (f": {s['srt_text'][:srt_clip_len]}" if s.get("srt_text") else "")
             for s in usable_shots[:240]
         )
 
-        transcript_text = format_transcript_window(cues, 0.0, dur, max_chars=20000)
+        if story_bible:
+            story_context_block = (
+                "BẢN ĐỒ CÂU CHUYỆN TỪ PASS 0.5 (ĐÃ ĐỌC KỸ PHỤ ĐỀ GỐC — HÃY TẬP TRUNG 100% VÀO SOI HÌNH & KHỚP CẢNH):\n"
+                + json.dumps(
+                    {
+                        "story_archetype": story_bible.get("story_archetype"),
+                        "central_curiosity_question": story_bible.get("central_curiosity_question"),
+                        "core_premise": story_bible.get("core_premise"),
+                        "character_bible": story_bible.get("character_bible"),
+                        "story_chapters": story_bible.get("story_chapters"),
+                        "key_quotes": (story_bible.get("key_quotes") or [])[:10],
+                    },
+                    ensure_ascii=False,
+                )
+            )
+        else:
+            transcript_text = format_transcript_window(cues, 0.0, dur, max_chars=20000)
+            story_context_block = f"PHỤ ĐỀ / LỜI THOẠI GỐC (nếu có):\n{transcript_text}"
 
         mode_hint = (
             "CHẾ ĐỘ PHI TUYẾN TÍNH — TUYỂN CHỌN CẢNH HAY (Video không tiếng / ít lời thoại): "
@@ -134,7 +566,7 @@ class StoryComprehensionEngine:
             if eff_mode == "non_linear"
             else "TỰ ĐÁNH GIÁ CHẾ ĐỘ KỂ (`narrative_mode` — BẠN QUYẾT ĐỊNH TỰ ĐỘNG DỰA TRÊN HÌNH + LỜI):\n"
             "- Đặt `narrative_mode: \"chronological\"` CHỈ KHI video có **CỐT TRUYỆN LIỀN MẠCH RÕ RÀNG** (phim truyện, anime, tài liệu, 1 trận đấu duy nhất từ hiệp 1 đến kết thúc, 1 thử thách/câu chuyện mà đảo thứ tự sẽ mất logic).\n"
-            "- Đặt `narrative_mode: \"non_linear\"` KHI video **KHÔNG CÓ CỐT TRUYỆN LIỀN MẠCH** dù có rất nhiều tiếng nói/bình luận (VD: clip tổng hợp đấm nhau/MMA/boxing/highlight nhiều pha rời rạc mà bình luận viên chỉ hét/bình luận theo từng pha, top khoảnh khắc, showcase sản phẩm/ẩm thực/xăm/du lịch nói chuyện rời rạc, reaction).\n"
+            "- Đặt `narrative_mode: \"non_linear\"` KHI video **KHÔNG CÓ CỐT TRUYỆN LIỀN MẠCH** dù có tiếng nói/bình luận (VD: buổi massage/kéo giãn/chiropractic chỉ nhắc lặp đi lặp lại 'hít vào, thở ra, thư giãn', clip tổng hợp đấm nhau/MMA/boxing/highlight nhiều pha rời rạc, top khoảnh khắc, showcase sản phẩm/ẩm thực/xăm/du lịch nói chuyện rời rạc, reaction).\n"
             "Đồng thời chấm `visual_appeal` (1–10) cho từng nhóm cảnh và loại sạch mọi cảnh logo, intro/outro, quảng cáo/sponsor, QR code, nút Subscribe, credit vào `unusable_shot_ids`."
         )
 
@@ -156,8 +588,7 @@ NGÔN NGỮ: {language}
 DANH SÁCH ATOMIC SHOTS (mã Sxxx khớp với nhãn vàng trên lưới ảnh 5×5):
 {shot_index_compact}
 
-PHỤ ĐỀ / LỜI THOẠI GỐC (nếu có):
-{transcript_text}
+{story_context_block}
 
 TRẢ VỀ JSON ĐÚNG SCHEMA:
 {{
@@ -166,6 +597,7 @@ TRẢ VỀ JSON ĐÚNG SCHEMA:
     "sub_genre": "nhánh phụ",
     "source_audio_type": "movie_dialogue | narrated_video | silent_or_music",
     "narrative_mode": "chronological | non_linear (CHỈ chọn chronological nếu sub/lời thoại tạo thành cốt truyện/kịch bản rõ ràng; nếu sub ít, rời rạc, chỉ là câu cảm thán/trò chuyện vụn hoặc nghe nhầm tiếng nhạc -> BẮT BUỘC chọn non_linear!)",
+    "nosub_subtype": "process_transformation | highlight_showcase (CHỈ dùng khi non_linear: chọn process_transformation nếu video là 1 quá trình biến hình/làm nghề liền mạch như xăm hình, nấu ăn, phục chế, vẽ tranh, làm tóc, DIY; chọn highlight_showcase nếu là các pha highlight rời rạc hoặc chưa đủ căn cứ)",
     "narrative_mode_reason": "lý do ngắn gọn 1 câu vì sao chọn chronological (có cốt truyện rõ) hay non_linear (không sub / sub rời rạc không rõ nghĩa)",
     "recommended_tone": "văn phong phù hợp nhất với chủ đề video này (VD: đời thường pha hài hước cà khịa | gần gũi đồng cảm dễ hiểu | tò mò khâm phục tay nghề | hồi hộp kịch tính | trầm lắng giàu cảm xúc)",
     "humor_allowed": true,
@@ -184,6 +616,8 @@ TRẢ VỀ JSON ĐÚNG SCHEMA:
       "shot_ids": ["S003", "S004", "S005"],
       "visual_summary": "mô tả chính xác những gì thực sự nhìn thấy trên các shot này",
       "story_meaning": "ý nghĩa trong mạch nội dung / hành động chính",
+      "visual_role": "action_peak | reaction | evidence_detail | talking_head | broll | before_setup | occluded",
+      "human_hook_detail": "1 chi tiết đời thường/biểu cảm/độ khó thú vị nhìn thấy rõ trên hình (để trống nếu không có)",
       "visual_appeal": 8,
       "is_junk_or_promo": false,
       "intensity": 7,
@@ -206,18 +640,20 @@ YÊU CẦU BẮT BUỘC:
   * **3–5 điểm (TIER B — Nối mạch / Bình thường):** Cảnh đứng nói chuyện, đi lại, chuẩn bị, chờ đợi — TUYỆT ĐỐI không cho điểm cao!
 - `best_hook_shot_ids`: BẮT BUỘC chọn **4–6 mã shot TIER S (9–10 điểm) TÁO BẠO, GÂY TÒ MÒ MẠNH & HÚT MẮT NHẤT** toàn video — **ƯU TIÊN SỐ 1** cho các khung hình có độ tò mò thị giác cao nhất (ví dụ: vị trí nhạy cảm/khó/hiếm gặp như xăm/xỏ gần eo/thắt lưng/hông/kéo áo chuẩn bị thao tác, khoảnh khắc kim/máy chạm da, biểu cảm giật mình/căng thẳng/đỏ mặt/nhăn mặt cực rõ, pha bẻ khớp hoặc cú lật ngoạn mục nhất!). **CẤM TUYỆT ĐỐI** đưa cảnh người ngồi bàn nói chuyện, cảnh dụng cụ vô hồn, cảnh tay đeo găng đơn điệu hay cảnh chào hỏi đầu video vào `best_hook_shot_ids`!
 - `recommended_tone` & `humor_allowed`: Phân tích kỹ sắc thái thật của video — đặt `humor_allowed: false` với chủ đề bi kịch/đau thương/kinh dị nặng/bệnh lý nhạy cảm; đặt `humor_allowed: true` với thể thao/võ thuật/drama/hài/thử thách/đời sống vui.
-- CỰC KỲ NGHIÊM KHẮC VỚI CẢNH RÁC: Đưa TOÀN BỘ các shot có logo kênh, intro/outro, biển quảng cáo, sponsor, màn hình chữ/title card, QR code, thông tin liên hệ/MXH, nút Subscribe/End-screen, cảnh chào kênh đứng nói không có hành động hay vào `unusable_shot_ids` (và nếu lỡ nằm trong nhóm nào thì đặt `is_junk_or_promo: true`).
+- CỰC KỲ CHUẨN XÁC VỚI `unusable_shot_ids` (CHỈ RÁC THẬT): Đưa các shot có logo kênh, intro/outro, biển quảng cáo, sponsor, màn hình chữ/title card, QR code, nút Subscribe/End-screen, cảnh mờ rung nặng, hoặc cảnh bị người/vật che khuất hoàn toàn chủ thể (`visual_role: "occluded"`) vào `unusable_shot_ids`.
+- ⚠️ TUYỆT ĐỐI KHÔNG ném toàn bộ đoạn **Before / Chuẩn bị / Dán mẫu / Nguyên liệu ban đầu** của video biến hình vào `unusable_shot_ids`! Hãy giữ lại ít nhất **1–2 nhóm mốc Before đại diện** gắn nhãn `visual_role: "before_setup"` (để người xem thấy rõ màn lột xác Trước → Sau!).
 """
         raw = self.llm.ask_json(
             system_prompt=system_prompt,
             user_prompt=user_prompt,
             job_dir=str(job_path),
             sheets_dir=sheets_dir,
-            prefer_tier="low",
+            prefer_tier=("medium" if eff_mode == "non_linear" else "low"),
         )
-        sanitized = self._sanitize(raw, shot_catalog, eff_mode)
+        sanitized = self._sanitize(raw, shot_catalog, eff_mode, cues=cues, story_bible=story_bible)
         sanitized["language"] = lang_tag
         sanitized["mode_override"] = mode_tag
+        sanitized["transcript_fingerprint"] = tx_fp
         mode_final = sanitized.get("narrative_mode", eff_mode)
         mode_reason = str((sanitized.get("content_profile") or {}).get("narrative_mode_reason") or "").strip()
         logger.info(
@@ -229,9 +665,24 @@ YÊU CẦU BẮT BUỘC:
         return sanitized
 
     @staticmethod
-    def _sanitize(data: dict[str, Any], shot_catalog: dict[str, Any], default_mode: str) -> dict[str, Any]:
+    def _sanitize(
+        data: dict[str, Any],
+        shot_catalog: dict[str, Any],
+        default_mode: str,
+        cues: list[dict[str, Any]] | None = None,
+        story_bible: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        cues = cues or []
+        story_bible = story_bible if isinstance(story_bible, dict) else {}
         valid_ids = {s["shot_id"]: s for s in (shot_catalog.get("shots") or []) if s.get("usable")}
         prof = data.get("content_profile") if isinstance(data.get("content_profile"), dict) else {}
+        if story_bible:
+            if story_bible.get("story_archetype") and not prof.get("story_archetype"):
+                prof["story_archetype"] = str(story_bible["story_archetype"])
+            if story_bible.get("central_curiosity_question") and not prof.get("central_curiosity_question"):
+                prof["central_curiosity_question"] = str(story_bible["central_curiosity_question"])
+            if story_bible.get("recommended_voice_style") and not prof.get("recommended_tone"):
+                prof["recommended_tone"] = str(story_bible["recommended_voice_style"])
         # If ShotIndexer detected non_linear (no/sparse speech), lock to non_linear so AI never forces dull timeline recap!
         if default_mode == "non_linear":
             prof["narrative_mode"] = "non_linear"
@@ -240,13 +691,33 @@ YÊU CẦU BẮT BUỘC:
             if prof["narrative_mode"] not in ("chronological", "non_linear"):
                 prof["narrative_mode"] = default_mode
 
+        raw_subtype = str(prof.get("nosub_subtype") or "").strip().lower()
+        if prof["narrative_mode"] == "non_linear":
+            prof["nosub_subtype"] = (
+                raw_subtype if raw_subtype in ("process_transformation", "highlight_showcase") else "highlight_showcase"
+            )
+        else:
+            prof["nosub_subtype"] = ""
+
         unusable_set = {sid for sid in (prof.get("unusable_shot_ids") or []) if sid in valid_ids}
+        # Sol R5 65% Over-Pruning Guard: warn if Vision pruned >65% of valid shots, while keeping explicit junk removed
+        if len(valid_ids) >= 20 and len(unusable_set) > int(len(valid_ids) * 0.65):
+            prof["over_pruned_warning"] = (
+                f"Vision marked {len(unusable_set)}/{len(valid_ids)} shots unusable (>65%)"
+            )
+            logger.warning(
+                "⚠️ [Over-Pruning Guard] Vision loại %d/%d shot (>65%%) — giữ lại các nhóm before_setup hợp lệ nếu có.",
+                len(unusable_set),
+                len(valid_ids),
+            )
 
         junk_keywords = (
             "logo", "intro card", "title card", "outro", "end screen", "end-screen",
             "subscribe", "sponsor", "quảng cáo", "advertisement", "promo", "qr code",
             "watermark", "credits", "credit roll", "follow us", "instagram", "tiktok handle",
             "channel bumper", "chào kênh", "màn hình chữ", "màn hình kết thúc",
+            "due to graphic content", "watch this part at", "watch full video at",
+            "uncensored version", "patreon", "website card", "link in bio",
         )
 
         groups_in = data.get("shot_groups") if isinstance(data.get("shot_groups"), list) else []
@@ -262,7 +733,14 @@ YÊU CẦU BẮT BUỘC:
             if is_junk:
                 unusable_set.update(raw_sids)
                 continue
+            v_role = str(g.get("visual_role") or "broll").strip().lower()
+            if v_role not in ("action_peak", "reaction", "evidence_detail", "talking_head", "broll", "before_setup", "occluded"):
+                v_role = "broll"
             sids = [sid for sid in raw_sids if sid not in unusable_set]
+            # Preserve legitimate before_setup groups even if Vision accidentally listed their shots in unusable_shot_ids
+            if v_role == "before_setup" and not is_junk and not sids and raw_sids:
+                sids = raw_sids
+                unusable_set.difference_update(raw_sids)
             if not sids:
                 continue
             starts = [valid_ids[sid]["start"] for sid in sids]
@@ -271,14 +749,20 @@ YÊU CẦU BẮT BUỘC:
             inten = int(max(1, min(10, int(g.get("intensity") or 5))))
             peak_score = round(v_app * 0.65 + inten * 0.35, 1)
             tier = "S" if peak_score >= 8.0 else ("A" if peak_score >= 6.5 else "B")
+            g_start = round(min(starts), 2)
+            g_end = round(max(ends), 2)
+            dlg_snip = extract_dialogue_snippets(cues, g_start, g_end, max_chars=220) if cues else ""
             clean_groups.append({
                 "group_id": len(clean_groups) + 1,
                 "shot_ids": sids,
-                "start": round(min(starts), 2),
-                "end": round(max(ends), 2),
+                "start": g_start,
+                "end": g_end,
                 "total_dur": round(sum(valid_ids[sid]["duration"] for sid in sids), 2),
                 "visual_summary": vis_txt,
                 "story_meaning": story_txt,
+                "visual_role": v_role,
+                "human_hook_detail": str(g.get("human_hook_detail") or "").strip()[:160],
+                "dialogue_snippets": dlg_snip,
                 "visual_appeal": v_app,
                 "intensity": inten,
                 "peak_score": peak_score,
@@ -324,16 +808,19 @@ YÊU CẦU BẮT BUỘC:
                     "total_dur": round(sum(s["duration"] for s in ch), 2),
                     "visual_summary": " ".join(s.get("srt_text", "") for s in ch)[:200] or f"Nhóm cảnh {len(clean_groups) + 1}",
                     "story_meaning": "",
+                    "visual_role": "broll",
+                    "dialogue_snippets": extract_dialogue_snippets(cues, ch[0]["start"], ch[-1]["end"], max_chars=220) if cues else "",
                     "intensity": 5,
                     "mood": "dramatic",
                     "best_quote": {},
                 })
 
         return {
-            "schema_version": 2,
+            "schema_version": 3,
             "duration_sec": shot_catalog.get("duration_sec", 0.0),
             "narrative_mode": prof["narrative_mode"],
             "content_profile": prof,
+            "story_bible": story_bible,
             "shot_groups": clean_groups,
         }
 
@@ -626,7 +1113,7 @@ TRẢ VỀ JSON ĐÚNG SCHEMA (bắt buộc có đủ các khóa {keys_list}):
             try:
                 cached = json.loads(cache_file.read_text(encoding="utf-8"))
                 if (
-                    cached.get("schema_version", 1) >= 3
+                    cached.get("schema_version", 1) >= 4
                     and cached.get("shot_groups")
                     and cached.get("content_profile")
                 ):
@@ -638,44 +1125,61 @@ TRẢ VỀ JSON ĐÚNG SCHEMA (bắt buộc có đủ các khóa {keys_list}):
         n_vids = len(source_meta_list)
         sheet_files = sorted(s_dir.glob("shot_sheet_*.jpg"))
         total_dur = float(merged_catalog.get("duration_sec") or 0.0)
-        src_lines = [
-            f"- V{m['order']}: {m['title'][:75]} ({m['duration_sec']:.0f}s)"
-            for m in source_meta_list
-        ]
 
         sys_p = (
             "Bạn là Chuyên gia Phân tích Hình ảnh Video Tổng hợp (Shot-First Multi-Video Vision).\n"
             "BẠN ĐƯỢC CUNG CẤP CÁC LƯỚI ẢNH 5×5 ĐÃ NÉN KÍN CỦA NHIỀU VIDEO (`V1_S001`, `V2_S001`, ..., `Vn_Sxxx`).\n"
             "NHIỆM VỤ: Trả về ĐÚNG 1 JSON GỌN NHẸ duy nhất gồm:\n"
-            "1. `content_profile`: 1 hồ sơ chung cho cả bộ video (chủ đề, văn phong cuốn hút, `humor_allowed`, `best_hook_shot_ids` PHẢI chọn những khung hình TÁO BẠO, GÂY TÒ MÒ MẠNH & HÚT MẮT NHẤT của `V1_Sxxx` — ưu tiên cảnh vị trí khó/nhạy cảm, thao tác chuẩn bị gây tò mò mạnh như kéo áo/gần thắt lưng/hông, khoảnh khắc kim/máy chạm da, hoặc biểu cảm giật mình/vỡ òa cực rõ; CẤM chọn cảnh dụng cụ/tay không/nói chuyện nhạt nhẽo làm Hook!, `unusable_shot_ids`).\n"
-            "2. `shot_groups`: Với MỖI video `V1..Vn`, CHỈ cắt bỏ đoạn đầu NẾU nó là chờ đợi/chào hỏi/tĩnh nhàm chán — **CÒN NẾU 3–5 giây đầu clip ngắn đã có cảnh Hook táo bạo/hành động hay sẵn thì GIỮ LẠI NGAY!** Chọn **2–3 khối cảnh HAY NHẤT XUÔI THỜI GIAN** và **BẮT BUỘC đánh dấu `\"is_climax\": true` cho ĐÚNG 1 KHỐI HAY NHẤT / ĐẮT GIÁ NHẤT của từng video `Vk`** (nhóm `is_climax` nên gom 2–4 shot liền mạch nhau để kéo dài đã mắt!). "
-            "TUYỆT ĐỐI KHÔNG trộn 2 video khác nhau trong cùng 1 nhóm (`shot_ids` trong 1 nhóm phải cùng 1 tiền tố `Vk_`).\n"
-            "3. Mô tả ngắn gọn, chính xác điều thấy trên hình (mỗi câu <= 18 từ). Chỉ trả về JSON hợp lệ."
+            "1. `content_profile`: 1 hồ sơ chung cho cả bộ video (`recommended_tone`, `humor_allowed` đặt false nếu là bi kịch/tai nạn nặng, `best_hook_shot_ids` PHẢI chọn những khung hình TÁO BẠO, GÂY TÒ MÒ MẠNH & HÚT MẮT NHẤT — ưu tiên `V1_Sxxx` làm Hook chính; CẤM chọn cảnh dụng cụ/tay không/nói chuyện nhạt nhẽo làm Hook!, `unusable_shot_ids`).\n"
+            "2. `per_source_brief`: Với MỖI video `Vk` trong danh sách, trích ĐÚNG 1 dòng bản sắc riêng:\n"
+            "   - `distinctive_detail`: 1 chi tiết hình ảnh CỤ THỂ phân biệt clip này với các clip khác (tuyệt đối không tả chung chung!).\n"
+            "   - `human_hook_detail`: 1 chi tiết đời thường/biểu cảm buồn cười/phản ứng người ngồi cạnh/tốc độ bất ngờ nhìn thấy RÕ trên hình để người kể chuyện có thể bình luận & trêu đùa duyên dáng (nếu không có thì để trống).\n"
+            "   - `verified_topic_label`: CHỈ lấy tên cụ thể từ tiêu đề gốc NẾU hình ảnh xác nhận khớp (nếu tiêu đề clickbait/không đủ căn cứ → để chuỗi rỗng \"\", KHÔNG bịa!).\n"
+            "   - `peak_moment_shot_id`: mã `Vk_Sxxx` đắt giá nhất của riêng `Vk`.\n"
+            "3. `shot_groups`: Với MỖI video `Vk`, chọn **1–3 khối cảnh HAY NHẤT XUÔI THỜI GIAN** (cắt bỏ cảnh chờ/chào hỏi/tĩnh chán; giữ lại mở đầu nếu mở đầu đã hay sẵn) và đánh dấu `\"is_climax\": true` cho ĐÚNG 1 khối hay nhất của từng `Vk`. TUYỆT ĐỐI KHÔNG trộn 2 video khác nhau trong cùng 1 nhóm.\n"
+            "Chỉ trả về JSON hợp lệ."
         )
-        usr_p = f"""
-NGÔN NGỮ: {language} | TỔNG SỐ VIDEO: {n_vids} | TỔNG THỜI LƯỢNG: {total_dur:.0f}s
-DANH SÁCH VIDEO (THEO ĐÚNG THỨ TỰ V1 → V{n_vids}):
-{chr(10).join(src_lines)}
+
+        def _build_usr_prompt(meta_subset: list[dict[str, Any]]) -> str:
+            sub_lines = [
+                f"- V{m['order']}: {m['title'][:75]} ({m['duration_sec']:.0f}s)"
+                for m in meta_subset
+            ]
+            v_start, v_end = meta_subset[0]["order"], meta_subset[-1]["order"]
+            return f"""
+NGÔN NGỮ: {language} | LÔ VIDEO: V{v_start} → V{v_end} ({len(meta_subset)}/{n_vids} video) | TỔNG THỜI LƯỢNG BỘ: {total_dur:.0f}s
+DANH SÁCH VIDEO TRONG LÔ NÀY:
+{chr(10).join(sub_lines)}
 
 TRẢ VỀ ĐÚNG 1 JSON GỌN NHẸ:
 {{
   "content_profile": {{
     "source_audio_type": "movie_dialogue | narrated_video | silent_or_music",
     "narrative_mode": "multi_compilation",
-    "recommended_tone": "văn phong phù hợp nhất",
+    "recommended_tone": "văn phong thoải mái, tự nhiên phù hợp nhất",
     "humor_allowed": true,
     "core_premise": "tóm tắt chủ đề chung 1-2 câu",
     "character_bible": [{{"name": "nhân vật/người thợ", "role": "vai trò", "traits": "đặc điểm"}}],
-    "best_hook_shot_ids": ["V1_Sxxx", "V1_Syyy", "V2_Szzz"],
+    "best_hook_shot_ids": ["V{v_start}_Sxxx"],
     "unusable_shot_ids": ["Vk_Sxxx"]
   }},
+  "per_source_brief": [
+    {{
+      "video": "V{v_start}",
+      "distinctive_detail": "1 chi tiết hình ảnh cụ thể phân biệt clip này",
+      "human_hook_detail": "1 biểu cảm/phản ứng/chi tiết đời thường dễ bắt chuyện trêu nhẹ (nếu thấy rõ)",
+      "verified_topic_label": "tên cụ thể từ tiêu đề NẾU hình ảnh xác nhận khớp, không thì để rỗng",
+      "peak_moment_shot_id": "V{v_start}_Sxxx"
+    }}
+  ],
   "shot_groups": [
     {{
-      "video": "V1",
-      "shot_ids": ["V1_S003", "V1_S004", "V1_S005"],
+      "video": "V{v_start}",
+      "shot_ids": ["V{v_start}_S003", "V{v_start}_S004"],
       "is_climax": true,
-      "visual_summary": "mô tả ngắn gọn đúng hình",
+      "visual_summary": "mô tả ngắn gọn, cụ thể đúng hình",
       "story_meaning": "ý nghĩa hành động/cảm xúc",
+      "human_hook_detail": "chi tiết dễ bình luận tự nhiên (nếu có)",
       "visual_appeal": 9,
       "intensity": 8,
       "mood": "suspense",
@@ -684,18 +1188,96 @@ TRẢ VỀ ĐÚNG 1 JSON GỌN NHẸ:
   ]
 }}
 """
-        logger.info(
-            "🚀 [Packed Pass 1] Gửi ĐÚNG 1 lượt gọi AI duy nhất cho %d video (%d lưới ảnh 5×5 nén kín)...",
-            n_vids,
-            len(sheet_files),
-        )
-        raw = self.llm.ask_json(
-            system_prompt=sys_p,
-            user_prompt=usr_p,
-            job_dir=str(c_dir),
-            sheets_dir=str(s_dir),
-            prefer_tier="low",
-        )
+
+        # Smart Vision Batching (Sol CRITICAL #2 fix):
+        # Map every shot_sheet_XX.jpg directly from `merged_catalog["shots"]` (25 tiles/sheet) so each batch
+        # gets the EXACT contact sheets containing ALL shots of its assigned videos (zero misaligned sheets!).
+        raw_responses: list[dict[str, Any]] = []
+        if n_vids >= 7 and len(sheet_files) >= 4:
+            import shutil as _shutil
+
+            usable_ordered = [s for s in (merged_catalog.get("shots") or []) if s.get("usable")]
+            src_to_sheet_indices: dict[int, set[int]] = {}
+            for s_pos, sh in enumerate(usable_ordered):
+                s_idx = int(sh.get("source_index") or 0)
+                if s_idx <= 0:
+                    sid = str(sh.get("shot_id") or "")
+                    pf = sid.split("_")[0] if "_" in sid else ""
+                    s_idx = int(pf[1:]) if pf.startswith("V") and pf[1:].isdigit() else 1
+                sh_i = min(len(sheet_files) - 1, s_pos // 25)
+                src_to_sheet_indices.setdefault(s_idx, set()).add(sh_i)
+
+            mid_v = n_vids // 2
+            meta_b1 = source_meta_list[:mid_v]
+            meta_b2 = source_meta_list[mid_v:]
+            idx_b1 = sorted({si for m in meta_b1 for si in src_to_sheet_indices.get(m["order"], set())})
+            idx_b2 = sorted({si for m in meta_b2 for si in src_to_sheet_indices.get(m["order"], set())})
+            sheets_b1 = [sheet_files[i] for i in idx_b1] if idx_b1 else sheet_files[: max(1, len(sheet_files) // 2)]
+            sheets_b2 = [sheet_files[i] for i in idx_b2] if idx_b2 else sheet_files[max(1, len(sheet_files) // 2) :]
+            batch_specs = [(meta_b1, sheets_b1), (meta_b2, sheets_b2)]
+            logger.info(
+                "🚀 [Packed Pass 1 — 2 Lô Vision Medium] Tách %d video theo manifest shot→sheet (Lô 1: %d video/%d ảnh, Lô 2: %d video/%d ảnh)...",
+                n_vids,
+                len(meta_b1),
+                len(sheets_b1),
+                len(meta_b2),
+                len(sheets_b2),
+            )
+            for b_idx, (b_meta, b_sheets) in enumerate(batch_specs, start=1):
+                b_dir = s_dir / f"_batch_{b_idx}"
+                b_dir.mkdir(parents=True, exist_ok=True)
+                for old_f in b_dir.glob("*.jpg"):
+                    try:
+                        old_f.unlink()
+                    except Exception:
+                        pass
+                for sf in b_sheets:
+                    _shutil.copy2(sf, b_dir / sf.name)
+                part = self.llm.ask_json(
+                    system_prompt=sys_p,
+                    user_prompt=_build_usr_prompt(b_meta),
+                    job_dir=str(c_dir),
+                    sheets_dir=str(b_dir),
+                    prefer_tier="medium",
+                )
+                if isinstance(part, dict):
+                    raw_responses.append(part)
+        else:
+            logger.info(
+                "🚀 [Packed Pass 1 — Medium] Gửi 1 lượt Vision mức medium cho %d video (%d lưới ảnh 5×5)...",
+                n_vids,
+                len(sheet_files),
+            )
+            single = self.llm.ask_json(
+                system_prompt=sys_p,
+                user_prompt=_build_usr_prompt(source_meta_list),
+                job_dir=str(c_dir),
+                sheets_dir=str(s_dir),
+                prefer_tier="medium",
+            )
+            if isinstance(single, dict):
+                raw_responses.append(single)
+
+        # Merge batch responses cleanly
+        raw: dict[str, Any] = {"content_profile": {}, "per_source_brief": [], "shot_groups": []}
+        for part in raw_responses:
+            p_prof = part.get("content_profile") if isinstance(part.get("content_profile"), dict) else {}
+            if not raw["content_profile"]:
+                raw["content_profile"] = dict(p_prof)
+            else:
+                # Merge hooks, unusable_shot_ids, and conservative humor_allowed
+                raw["content_profile"]["best_hook_shot_ids"] = list(
+                    raw["content_profile"].get("best_hook_shot_ids") or []
+                ) + list(p_prof.get("best_hook_shot_ids") or [])
+                raw["content_profile"]["unusable_shot_ids"] = list(
+                    raw["content_profile"].get("unusable_shot_ids") or []
+                ) + list(p_prof.get("unusable_shot_ids") or [])
+                if p_prof.get("humor_allowed") is False:
+                    raw["content_profile"]["humor_allowed"] = False
+            if isinstance(part.get("per_source_brief"), list):
+                raw["per_source_brief"].extend(part["per_source_brief"])
+            if isinstance(part.get("shot_groups"), list):
+                raw["shot_groups"].extend(part["shot_groups"])
 
         # Sanitize & guarantee 100% prefix-pure chronological groups across V1..Vn
         all_usable = {s["shot_id"]: s for s in (merged_catalog.get("shots") or []) if s.get("usable")}
@@ -750,6 +1332,7 @@ TRẢ VỀ ĐÚNG 1 JSON GỌN NHẸ:
                 "total_dur": round(sum(float(all_usable[sid]["duration"]) for sid in sids), 2),
                 "visual_summary": vis_txt,
                 "story_meaning": str(g.get("story_meaning") or "").strip(),
+                "human_hook_detail": str(g.get("human_hook_detail") or "").strip()[:160],
                 "visual_appeal": v_app,
                 "intensity": inten,
                 "peak_score": peak_score,
@@ -828,11 +1411,46 @@ TRẢ VỀ ĐÚNG 1 JSON GỌN NHẸ:
             + " | ".join(f"V{m['order']}: {m['title'][:50]}" for m in source_meta_list)
         )
 
+        # Sanitize per_source_brief (Sol R5 contract: verified shots only, allow empty/insufficient_evidence, never invent!)
+        brief_by_vk: dict[str, dict[str, Any]] = {}
+        for item in (raw.get("per_source_brief") if isinstance(raw.get("per_source_brief"), list) else []):
+            if not isinstance(item, dict):
+                continue
+            vk = str(item.get("video") or "").strip().upper()
+            if not vk.startswith("V") or not vk[1:].isdigit():
+                continue
+            peak_sid = str(item.get("peak_moment_shot_id") or "").strip()
+            if peak_sid not in all_usable or peak_sid in unusable_set or not peak_sid.startswith(vk + "_"):
+                peak_sid = ""
+            brief_by_vk[vk] = {
+                "video": vk,
+                "distinctive_detail": str(item.get("distinctive_detail") or "").strip()[:180],
+                "human_hook_detail": str(item.get("human_hook_detail") or "").strip()[:180],
+                "verified_topic_label": str(item.get("verified_topic_label") or "").strip()[:80],
+                "peak_moment_shot_id": peak_sid,
+            }
+        clean_briefs: list[dict[str, Any]] = []
+        for m in source_meta_list:
+            vk = f"V{m['order']}"
+            clean_briefs.append(
+                brief_by_vk.get(
+                    vk,
+                    {
+                        "video": vk,
+                        "distinctive_detail": "",
+                        "human_hook_detail": "",
+                        "verified_topic_label": "",
+                        "peak_moment_shot_id": "",
+                    },
+                )
+            )
+
         result = {
-            "schema_version": 3,
+            "schema_version": 4,
             "duration_sec": round(total_dur, 2),
             "narrative_mode": "multi_compilation",
             "content_profile": merged_prof,
+            "per_source_brief": clean_briefs,
             "shot_groups": clean_groups,
             "multi_source_info": {
                 "count": n_vids,
@@ -844,8 +1462,9 @@ TRẢ VỀ ĐÚNG 1 JSON GỌN NHẸ:
         atomic_write_json(cache_file, result)
         atomic_write_json(c_dir / "merged_comprehension.json", result)
         logger.info(
-            "✅ [Packed Pass 1] Hoàn tất 1 lượt gọi AI cho %d video: %d nhóm cảnh sạch (V1→V%d).",
+            "✅ [Packed Pass 1] Hoàn tất phân tích %d video (%d lô Vision medium): %d nhóm cảnh sạch (V1→V%d).",
             n_vids,
+            len(raw_responses),
             len(clean_groups),
             n_vids,
         )
