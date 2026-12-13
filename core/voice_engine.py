@@ -232,9 +232,11 @@ def list_all_voices(provider: str = "all", search: str = "", online_edge: bool =
 
 
 def detect_provider_for_voice(voice_id: str, explicit_provider: str = "") -> str:
-    if explicit_provider and explicit_provider.lower() in ("edge", "capcut"):
+    if explicit_provider and explicit_provider.lower() in ("edge", "capcut", "gptsovits"):
         return explicit_provider.lower()
     vid = (voice_id or "").strip()
+    if vid.startswith("gsv:"):
+        return "gptsovits"
     if "Neural" in vid or re.match(r"^[a-z]{2}-[A-Z]{2}-", vid):
         return "edge"
     if any(k in vid for k in ("_streaming", "_vivn", "_bigtts", "multi_", "vi_female", "vi_male")) or vid.startswith("BV"):
@@ -245,10 +247,29 @@ def detect_provider_for_voice(voice_id: str, explicit_provider: str = "") -> str
 class VoiceEngine:
     """Synthesizes per-beat narration audio and provides Whisper fallback transcription."""
 
-    def __init__(self, voice_id: str = "vi-VN-NamMinhNeural", provider: str = "", rate: float = 1.0):
+    def __init__(
+        self,
+        voice_id: str = "vi-VN-NamMinhNeural",
+        provider: str = "",
+        rate: float = 1.0,
+        gptsovits_url: str = "",
+    ):
         self.voice_id = voice_id or "vi-VN-NamMinhNeural"
         self.provider = detect_provider_for_voice(self.voice_id, provider)
         self.rate = max(0.6, min(1.8, float(rate or 1.0)))
+        self.gptsovits_url = (gptsovits_url or "").strip()
+
+    def _synthesize_gptsovits(self, text: str, out_wav: Path, beat_label: str = "") -> None:
+        from core.gptsovits_voices import DEFAULT_GPTSOVITS_URL, synthesize_with_gptsovits
+
+        synthesize_with_gptsovits(
+            voice_id=self.voice_id,
+            text=text,
+            out_audio_path=out_wav,
+            api_url=self.gptsovits_url or DEFAULT_GPTSOVITS_URL,
+            speed=self.rate,
+            beat_label=beat_label,
+        )
 
     def _synthesize_edge(self, text: str, out_mp3: Path) -> None:
         import edge_tts
@@ -389,12 +410,14 @@ class VoiceEngine:
             ])
             return 0.3
 
-        raw_mp3 = out_path.with_suffix(".raw.mp3")
+        raw_media = out_path.with_suffix(".raw.wav" if self.provider == "gptsovits" else ".raw.mp3")
         try:
-            if self.provider == "capcut":
-                self._synthesize_capcut(cleaned, raw_mp3, beat_label=beat_label)
+            if self.provider == "gptsovits":
+                self._synthesize_gptsovits(cleaned, raw_media, beat_label=beat_label)
+            elif self.provider == "capcut":
+                self._synthesize_capcut(cleaned, raw_media, beat_label=beat_label)
             else:
-                self._synthesize_edge(cleaned, raw_mp3)
+                self._synthesize_edge(cleaned, raw_media)
 
             # Trim BOTH leading and trailing dead silence tightly for snappy YouTube pacing
             af_parts = [
@@ -407,15 +430,15 @@ class VoiceEngine:
                 af_parts.append(f"atempo={max(0.5, min(2.0, self.rate)):.3f}")
             af_parts.append("apad=pad_dur=0.04")
             _run([
-                "ffmpeg", "-y", "-i", str(raw_mp3),
+                "ffmpeg", "-y", "-i", str(raw_media),
                 "-af", ",".join(af_parts),
                 "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le",
                 str(out_path),
             ])
         finally:
-            if raw_mp3.is_file():
+            if raw_media.is_file():
                 try:
-                    raw_mp3.unlink()
+                    raw_media.unlink()
                 except OSError:
                     pass
 
@@ -462,8 +485,8 @@ class VoiceEngine:
         dur_map: dict[int, tuple[str, float]] = {}
         failed_items: list[tuple[int, dict[str, Any], Exception]] = []
 
-        # Round 1: Parallel synthesis (2 workers for CapCut to avoid QPS limit)
-        workers = 2 if self.provider == "capcut" else 3
+        # Round 1: Parallel synthesis (1 worker for local GPU GPT-SoVITS, 2 for CapCut QPS safety, 3 for Edge)
+        workers = 1 if self.provider == "gptsovits" else (2 if self.provider == "capcut" else 3)
         with ThreadPoolExecutor(max_workers=workers) as pool:
             fut_map = {pool.submit(_synth_one, idx, beat): (idx, beat) for idx, beat in indexed}
             for fut in as_completed(fut_map):
@@ -596,6 +619,8 @@ class VoiceEngine:
         device: str = "auto",
         max_words_per_cue: int = 7,
         max_chars_per_cue: int = 42,
+        vad_parameters: dict[str, Any] | None = None,
+        max_no_speech_prob: float | None = None,
     ) -> list[dict[str, Any]]:
         """Run local GPU faster-whisper (word_timestamps=True, 0 AI tokens) for exact word-synced CapCut captions."""
         ensure_cuda_dlls()
@@ -617,13 +642,20 @@ class VoiceEngine:
         lang_arg = (language or "").strip().split("-")[0].lower() or None
         raw_words: list[dict[str, Any]] = []
         try:
-            segments, _info = model.transcribe(
-                src,
-                language=lang_arg,
-                vad_filter=True,
-                word_timestamps=True,
-            )
+            transcribe_kwargs: dict[str, Any] = {
+                "language": lang_arg,
+                "vad_filter": True,
+                "word_timestamps": True,
+            }
+            if vad_parameters:
+                transcribe_kwargs["vad_parameters"] = dict(vad_parameters)
+            segments, _info = model.transcribe(src, **transcribe_kwargs)
             for seg in segments:
+                if max_no_speech_prob is not None:
+                    nsp = float(getattr(seg, "no_speech_prob", 0.0) or 0.0)
+                    c_ratio = float(getattr(seg, "compression_ratio", 1.0) or 1.0)
+                    if nsp > max_no_speech_prob or c_ratio > 2.4:
+                        continue
                 for w in getattr(seg, "words", None) or []:
                     wt = (getattr(w, "word", "") or "").strip()
                     if not wt:

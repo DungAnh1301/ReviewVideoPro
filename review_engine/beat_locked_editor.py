@@ -12,6 +12,7 @@ to shots carved strictly from that Beat's `source_range`, with:
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import random
@@ -314,6 +315,99 @@ class BeatLockedEditor:
         self.variant_index = max(1, int(variant_index or 1))
         self.random_mirror = bool(random_mirror)
         self.rng = random.Random(42 + self.variant_index * 9973)
+        self._mirror_by_src: dict[str, bool] = {}
+
+    _text_detect_cache: dict[tuple[str, int, int], bool] = {}
+
+    @classmethod
+    def segment_has_visible_text(cls, video_path: str, start_sec: float, end_sec: float) -> bool:
+        """Fast OpenCV check (~6ms) detecting burned-in captions, titles, banners, or signage on [start_sec, end_sec].
+
+        Prevents `random_mirror` from flipping readable text backwards (e.g. 'MIKE', 'CHEVROLET', 'DAVE'S',
+        'AFTER', 'TO DO LIST', or burned-in TikTok yellow/white subtitles).
+        """
+        if not video_path or not os.path.isfile(video_path):
+            return False
+        key = (os.path.abspath(video_path), int(round(start_sec * 2)), int(round(end_sec * 2)))
+        if key in cls._text_detect_cache:
+            return cls._text_detect_cache[key]
+
+        has_text = False
+        try:
+            import cv2
+            import numpy as np
+
+            cap = cv2.VideoCapture(video_path)
+            fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+            n_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+            dur = max(0.2, float(end_sec) - float(start_sec))
+            sample_times = (
+                float(start_sec) + dur * 0.20,
+                float(start_sec) + dur * 0.52,
+                float(start_sec) + dur * 0.82,
+            )
+            k_close = cv2.getStructuringElement(cv2.MORPH_RECT, (15, 3))
+            k_open = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 2))
+
+            for t_sec in sample_times:
+                f_idx = max(0, min(max(0, n_frames - 1), int(round(t_sec * fps)))) if n_frames > 0 else int(round(t_sec * fps))
+                cap.set(cv2.CAP_PROP_POS_FRAMES, f_idx)
+                ok, frm = cap.read()
+                if not ok or frm is None:
+                    continue
+                gray = cv2.resize(cv2.cvtColor(frm, cv2.COLOR_BGR2GRAY), (640, 360))
+                gx = np.abs(cv2.Sobel(gray, cv2.CV_16S, 1, 0, ksize=3)).astype(np.float32)
+                gy = np.abs(cv2.Sobel(gray, cv2.CV_16S, 0, 1, ksize=3)).astype(np.float32)
+                # Strong vertical character strokes over horizontal background
+                v_stroke = np.clip(gx - 0.55 * gy, 0, 255).astype(np.uint8)
+                _, bw = cv2.threshold(v_stroke, 105, 255, cv2.THRESH_BINARY)
+                merged = cv2.morphologyEx(bw, cv2.MORPH_CLOSE, k_close)
+                merged = cv2.morphologyEx(merged, cv2.MORPH_OPEN, k_open)
+
+                num_lbl, _lbls, stats, _ = cv2.connectedComponentsWithStats(merged, connectivity=8)
+                word_boxes_in_frame = 0
+                for lbl_i in range(1, num_lbl):
+                    x, y, w, h, area = (
+                        int(stats[lbl_i, cv2.CC_STAT_LEFT]),
+                        int(stats[lbl_i, cv2.CC_STAT_TOP]),
+                        int(stats[lbl_i, cv2.CC_STAT_WIDTH]),
+                        int(stats[lbl_i, cv2.CC_STAT_HEIGHT]),
+                        int(stats[lbl_i, cv2.CC_STAT_AREA]),
+                    )
+                    if w < 38 or h < 9 or h > 62:
+                        continue
+                    aspect = w / float(max(1, h))
+                    fill = area / float(max(1, w * h))
+                    if not (2.4 <= aspect <= 20.0 and 0.34 <= fill <= 0.94):
+                        continue
+                    patch_g = gray[y : y + h, x : x + w]
+                    patch_v = bw[y : y + h, x : x + w]
+                    # True text has high local luminance contrast (outline/stroke vs fill) + >= 5 distinct letter stroke columns
+                    contrast = float(np.percentile(patch_g, 96) - np.percentile(patch_g, 8))
+                    col_hits = (patch_v.mean(axis=0) > 42.0).astype(np.int32)
+                    transitions = int(np.sum(np.abs(np.diff(col_hits)))) // 2
+                    if contrast >= 115.0 and transitions >= 5:
+                        word_boxes_in_frame += 1
+                        if word_boxes_in_frame >= 1 and (w >= 54 or transitions >= 7):
+                            has_text = True
+                            break
+                if has_text:
+                    break
+            cap.release()
+        except Exception:
+            has_text = False
+
+        if len(cls._text_detect_cache) > 2048:
+            cls._text_detect_cache.clear()
+        cls._text_detect_cache[key] = has_text
+        return has_text
+
+    def _get_source_mirror(self, source_video: str, mirror_prob: float) -> bool:
+        """Lock ONE consistent horizontal orientation per source video (never coin-flipping every 5s Beat!)."""
+        key = str(source_video or "__default__")
+        if key not in self._mirror_by_src:
+            self._mirror_by_src[key] = (self.rng.random() < mirror_prob) if mirror_prob > 0.0 else False
+        return self._mirror_by_src[key]
 
     def plan_timeline_from_catalog(
         self,
@@ -323,211 +417,129 @@ class BeatLockedEditor:
         avoid_shot_ids: list[str] | None = None,
         shot_groups: list[dict[str, Any]] | None = None,
         proxy_video: str = "",
+        final_speed: float = 1.0,
     ) -> list[dict[str, Any]]:
-        """Assemble exact Atomic Shots for each Beat with ZERO internal raw cuts & Pause-Aligned Cuts.
+        """Assemble clean voice-elastic visual segments strictly inside `ValidMediaDomain` (ZERO forbidden leaks, ZERO phantom windows)."""
+        from review_engine.contracts import infer_source_id, make_source_hash
+        from review_engine.timeline_solver import (
+            SolvePolicy,
+            _subtract_used,
+            build_valid_media_domains,
+            solve_beat_clips,
+        )
 
-        Uses `variant_index` and `avoid_shot_ids` so every run from the same source video
-        picks distinct shots and distinct slice positions (start / end / middle of long shots).
-        """
-        unusable_set = set(unusable_shot_ids or [])
-        avoid_set = set(avoid_shot_ids or [])
+        unusable_set = set(str(x) for x in (unusable_shot_ids or []) if x)
+        avoid_set = set(str(x) for x in (avoid_shot_ids or []) if x)
         raw_catalog_shots = [s for s in (shot_catalog.get("shots") or []) if isinstance(s, dict)]
-        unusable_intervals_by_src: dict[str, list[tuple[float, float]]] = {}
-        source_max_end_by_src: dict[str, float] = {}
+        domains = build_valid_media_domains(raw_catalog_shots, unusable_shot_ids=unusable_set)
+
+        all_shots: list[dict[str, Any]] = []
         for _rs in raw_catalog_shots:
+            _sid = str(_rs.get("shot_id") or "")
+            if not _sid or (not _rs.get("usable")) or (_sid in unusable_set):
+                continue
             _sv = str(_rs.get("source_video") or "")
-            _rs_s = float(_rs.get("start") or 0.0)
-            _rs_e = float(_rs.get("end") or 0.0)
-            if _rs_e > source_max_end_by_src.get(_sv, 0.0):
-                source_max_end_by_src[_sv] = round(max(0.0, _rs_e - 0.04), 3)
-            if (not _rs.get("usable")) or (str(_rs.get("shot_id") or "") in unusable_set):
-                if _rs_e > _rs_s:
-                    unusable_intervals_by_src.setdefault(_sv, []).append((_rs_s, _rs_e))
+            _dom = domains.get(_sv)
+            _cs = float(_rs.get("clean_start", _rs.get("start") or 0.0))
+            _ce = float(_rs.get("clean_end", _rs.get("end") or _cs))
+            if _dom is not None and not _dom.clip_interval(_cs, _ce, min_len=0.35):
+                continue
+            all_shots.append(_rs)
 
-        all_shots = [s for s in raw_catalog_shots if s.get("usable") and s["shot_id"] not in unusable_set]
         if not all_shots:
-            all_shots = [s for s in (shot_catalog.get("shots") or []) if s.get("usable")]
-        shot_map = {s["shot_id"]: s for s in all_shots}
-        ordered_ids = [s["shot_id"] for s in all_shots]
-        id_to_idx = {sid: i for i, sid in enumerate(ordered_ids)}
+            all_shots = [
+                s for s in raw_catalog_shots
+                if s.get("usable") and str(s.get("shot_id") or "") not in unusable_set
+            ]
+        if not all_shots:
+            raise RuntimeError("Không còn cảnh hợp lệ nào sau khi lọc bỏ vùng cấm / Outro.")
 
-        # Map each shot_id -> its semantic shot_group so replacements stay in the EXACT SAME scene/action!
+        shot_map = {str(s["shot_id"]): s for s in all_shots}
+
         shot_to_group: dict[str, int] = {}
         group_to_shots: dict[int, list[dict[str, Any]]] = {}
         for g in shot_groups or []:
-            if not isinstance(g, dict):
+            if not isinstance(g, dict) or g.get("is_junk_or_promo"):
                 continue
             gid = int(g.get("group_id") or 0)
-            g_list = [shot_map[sid] for sid in (g.get("shot_ids") or []) if sid in shot_map]
+            g_list = [shot_map[str(sid)] for sid in (g.get("shot_ids") or []) if str(sid) in shot_map]
             if gid and g_list:
                 group_to_shots[gid] = g_list
+                g_vrole = str(g.get("visual_role") or "").strip().lower()
+                g_pzone = str(g.get("peak_zone") or "").strip().lower()
                 for s in g_list:
-                    shot_to_group[s["shot_id"]] = gid
+                    shot_to_group[str(s["shot_id"])] = gid
+                    if g_vrole and not s.get("visual_role"):
+                        s["visual_role"] = g_vrole
+                    if g_pzone in ("early", "middle", "late") and not s.get("peak_zone"):
+                        s["peak_zone"] = g_pzone
 
         ed_cfg = self.form.get("editing") or {}
         z_min = float(ed_cfg.get("zoom_min", 1.0))
         z_max = float(ed_cfg.get("zoom_max", 1.0))
-        mirror_prob = 0.5 if self.random_mirror else float(ed_cfg.get("mirror_probability", 0.0))
+        mirror_prob = 0.30 if self.random_mirror else float(ed_cfg.get("mirror_probability", 0.0))
+        eff_post_speed = max(0.5, min(2.0, float(final_speed or 1.0)))
+        min_seg_sec = round(max(0.90, 0.90 * eff_post_speed), 3)
 
         used_shot_ids: set[str] = set()
-        # Keyed by (source_key, start, end) so V1 [30..35s] never falsely collides with V2 [30..35s]!
         used_intervals: list[tuple[str, float, float]] = []
+        hook_intervals: list[tuple[str, str, float, float]] = []
         last_body_end_by_src: dict[tuple[str, str], float] = {}
+        unbroken_run_by_src: dict[tuple[str, str], float] = {}
         VALID_BEAT_ROLES = {"hook", "setup", "escalation", "climax", "payoff"}
         planned_beats: list[dict[str, Any]] = []
 
-        # Reserve all MIDDLE original_insert intervals so they NEVER repeat with any regular Beat!
-        # (Cold Open Hook at 00:00 and Beat 1 Opening Hook ARE allowed to reappear later in the climax.)
+        # Reserve valid middle original_insert intervals inside ValidMediaDomain
         for b in beats:
             ins = b.get("original_insert") or {}
             if isinstance(ins, dict) and ins.get("enabled"):
                 i_s = float(ins.get("start") or 0.0)
                 i_e = float(ins.get("end") or 0.0)
                 i_src = str(ins.get("source_video") or "")
+                dom_ins = domains.get(i_src)
+                if dom_ins is not None:
+                    clipped_ins = dom_ins.clip_interval(i_s, i_e, min_len=1.2)
+                    if not clipped_ins:
+                        ins["enabled"] = False
+                        continue
+                    i_s, i_e = clipped_ins[0]
+                    ins["start"], ins["end"] = i_s, i_e
                 if i_e - i_s >= 1.2:
                     used_intervals.append((i_src, i_s, i_e))
 
-        def _overlaps_used(src_key: str, a: float, b: float) -> bool:
-            for u_src, u_s, u_e in used_intervals:
-                if u_src == src_key and (min(b, u_e) - max(a, u_s) > 0.45):
-                    return True
-            return False
-
-        def _find_unused_slice(src_key: str, safe_s: float, safe_e: float, need: float) -> tuple[float, float] | None:
-            """Find a non-overlapping [src_s, src_e] inside [safe_s, safe_e] so footage NEVER repeats!"""
-            avail = safe_e - safe_s
-            if avail < 0.8:
-                return None
-            # Try preferred variant anchor first (start / end / middle), then scan forward in 1.0s steps
-            if avail >= need:
-                slack = avail - need
-                mode_slot = (self.variant_index - 1) % 3
-                anchors = []
-                if mode_slot == 0 or slack < 0.3:
-                    anchors = [safe_s, safe_e - need, safe_s + slack * 0.5]
-                elif mode_slot == 1:
-                    anchors = [safe_e - need, safe_s, safe_s + slack * 0.5]
-                else:
-                    anchors = [safe_s + slack * 0.5, safe_s, safe_e - need]
-                for anc in anchors:
-                    s0 = round(max(safe_s, min(safe_e - need, anc)), 3)
-                    e0 = round(s0 + need, 3)
-                    if not _overlaps_used(src_key, s0, e0):
-                        return s0, e0
-                # Linear scan across the shot for any unused window of length `need`
-                t = safe_s
-                while t + need <= safe_e + 0.01:
-                    s0 = round(t, 3)
-                    e0 = round(min(safe_e, t + need), 3)
-                    if not _overlaps_used(src_key, s0, e0):
-                        return s0, e0
-                    t += max(0.8, need * 0.35)
-                return None
-            else:
-                if not _overlaps_used(src_key, safe_s, safe_e):
-                    return safe_s, safe_e
-                return None
-
-        # Pre-compute shots reserved by LATER Beats so an earlier Beat NEVER steals a shot that a later Beat explicitly requested!
-        future_reserved_by_idx: list[set[str]] = []
-        for idx_i in range(len(beats)):
-            res_set: set[str] = set()
-            for later_b in beats[idx_i + 1:]:
-                for sid in (later_b.get("shot_ids") or []):
-                    if sid in shot_map:
-                        res_set.add(sid)
-            future_reserved_by_idx.append(res_set)
+        is_multi_src = any(str(s.get("shot_id") or "").startswith("V2_") for s in all_shots)
 
         for beat_idx, beat in enumerate(beats, start=1):
-            is_opening_hook_beat = (beat_idx == 1)
             need_dur = float(beat.get("audio_duration_sec") or 0.0)
             if need_dur <= 0.05:
                 continue
 
-            pref_ids = [sid for sid in (beat.get("shot_ids") or []) if sid in shot_map]
-            reserved_later = future_reserved_by_idx[beat_idx - 1] - set(pref_ids)
-            # STRICT MULTI-SOURCE ISOLATION: Lock every shot/neighbor/filler in this Beat to the EXACT SAME source_video!
-            # Prevents V1 Beats from ever bleeding into V2/V3/V4 clips!
+            pref_ids = [str(sid) for sid in (beat.get("shot_ids") or []) if str(sid) in shot_map]
+            if self.variant_index > 1 and len(pref_ids) > 1:
+                fresh_pref = [sid for sid in pref_ids if sid not in avoid_set]
+                pref_ids = fresh_pref + [sid for sid in pref_ids if sid not in fresh_pref]
+
             beat_src_video = str(shot_map[pref_ids[0]].get("source_video") or "") if pref_ids else ""
             same_src_shots = (
                 [s for s in all_shots if str(s.get("source_video") or "") == beat_src_video]
                 if beat_src_video
                 else all_shots
-            )
-            if not same_src_shots:
-                same_src_shots = all_shots
-            same_src_ids = {s["shot_id"] for s in same_src_shots}
+            ) or all_shots
+            same_src_ids = {str(s["shot_id"]) for s in same_src_shots}
 
-            # On variant >= 2, prioritize shots NOT used in previous runs first
-            if self.variant_index > 1 and len(pref_ids) > 1:
-                fresh_pref = [sid for sid in pref_ids if sid not in avoid_set]
-                pref_ids = fresh_pref + [sid for sid in pref_ids if sid not in fresh_pref]
+            if not pref_ids:
+                unused_same = [s for s in same_src_shots if str(s["shot_id"]) not in used_shot_ids] or same_src_shots
+                pos = min(len(unused_same) - 1, int(((beat_idx - 1) / max(1, len(beats))) * len(unused_same)))
+                pref_ids = [str(unused_same[max(0, pos)]["shot_id"])]
 
-            cand_ids: list[str] = []
-            for sid in pref_ids:
-                if sid not in cand_ids and sid in same_src_ids:
-                    cand_ids.append(sid)
-
-            if cand_ids and cand_ids[-1] in id_to_idx:
-                base_i = id_to_idx[cand_ids[-1]]
-                # Strictly prefer immediate contiguous neighbors (+1,+2,-1) ONLY so Beat stays locked to its scene (never wanders +5 shots away!)
-                neighbors_fwd: list[str] = []
-                neighbors_bwd: list[str] = []
-                for offset in (1, 2, -1):
-                    ni = base_i + offset
-                    if 0 <= ni < len(ordered_ids):
-                        nsid = ordered_ids[ni]
-                        if (
-                            nsid in same_src_ids
-                            and nsid not in cand_ids
-                            and nsid not in used_shot_ids
-                            and nsid not in reserved_later
-                        ):
-                            if offset > 0:
-                                neighbors_fwd.append(nsid)
-                            else:
-                                neighbors_bwd.append(nsid)
-                if self.variant_index > 1:
-                    neighbors_fwd.sort(key=lambda sid: (1 if sid in avoid_set else 0))
-                    neighbors_bwd.sort(key=lambda sid: (1 if sid in avoid_set else 0))
-                cand_ids.extend(neighbors_fwd)
-                cand_ids.extend(neighbors_bwd)
-            if not cand_ids:
-                cand_ids = (
-                    [sid for sid in ordered_ids if sid in same_src_ids and sid not in used_shot_ids and sid not in reserved_later]
-                    or [sid for sid in ordered_ids if sid in same_src_ids and sid not in used_shot_ids]
-                    or [sid for sid in ordered_ids if sid in same_src_ids]
-                    or list(ordered_ids)
-                )
-
-            first_sh = shot_map[cand_ids[0]]
-            first_clean_dur = max(0.2, (first_sh["end"] - 0.04) - (first_sh["start"] + 0.04))
-            beat_mirror = (self.rng.random() < mirror_prob) if mirror_prob > 0.0 else False
-
-            # P0-2 Deterministic TimelineSolver:
-            # 1) 1 continuous unbroken span covering required_evidence at 1.0x (or soft speed-fit >= 0.83x)
-            # 2) Up to 2 separate segments from the EXACT SAME shot_group (causal order, NEVER min..max across gaps!)
-            # 3) Explicitly tagged (source_id, source_hash, shot_id) end-to-end!
-            from review_engine.contracts import infer_source_id, make_source_hash
-            from review_engine.timeline_solver import SolvePolicy, solve_beat_clips
-
-            beat_group_ids_p02 = sorted({shot_to_group[sid] for sid in pref_ids if sid in shot_to_group})
-            same_grp_p02 = [
-                s for gid in beat_group_ids_p02 for s in group_to_shots.get(gid, [])
-                if s["shot_id"] in same_src_ids
-            ]
+            first_sh = shot_map[pref_ids[0]]
             target_src_path_p02 = str(first_sh.get("source_video") or "")
-            target_src_id_p02 = infer_source_id(first_sh["shot_id"], fallback="V1")
+            target_src_id_p02 = infer_source_id(str(first_sh["shot_id"]), fallback="V1")
             target_src_hash_p02 = make_source_hash(target_src_path_p02)
             src_key_p02 = (target_src_id_p02, target_src_hash_p02)
-            used_by_src: dict[tuple[str, str], list[tuple[float, float]]] = {}
-            for _u_src, _u_s, _u_e in used_intervals:
-                if _u_src == target_src_path_p02:
-                    used_by_src.setdefault(src_key_p02, []).append((_u_s, _u_e))
+            # Random ~30% per-beat mirror (consistent within the same Beat, breaks Content ID across Beats without 50/50 dizziness!)
+            beat_mirror = (self.rng.random() < mirror_prob) if mirror_prob > 0.0 else False
 
-            is_multi_src = any(
-                str(s.get("shot_id") or "").startswith("V2_") for s in all_shots
-            )
             detected_mode_str = str(
                 beat.get("narrative_mode")
                 or shot_catalog.get("narrative_mode")
@@ -544,38 +556,155 @@ class BeatLockedEditor:
             )
             beat_role = str(beat.get("role") or "").strip().lower()
             if detected_mode_str == "multi_compilation":
-                # Sol R5 Video #2 contract: ONLY Beat 1 Hook of V1 is exempt from per-source forward monotonicity!
                 is_flash_forward_hook = (
                     beat_idx == 1
                     and target_src_id_p02 == "V1"
                     and ((beat_role == "hook") if (beat_role in VALID_BEAT_ROLES) else True)
                 )
             else:
-                # Sol CRITICAL #4 fix: Hook exemption only allowed in opening Beats (beat_idx <= 2), never mid-body!
                 is_flash_forward_hook = (
                     require_forward_body
                     and beat_idx <= 2
                     and ((beat_role == "hook") if (beat_role in VALID_BEAT_ROLES) else True)
                 )
+
             min_floor_sec = (
                 last_body_end_by_src.get(src_key_p02)
                 if (require_forward_body and not is_flash_forward_hook)
                 else None
             )
+            # Anti-60s-Uncut-Slab Guard: if consecutive beats on the same source have already played >= 16.5s
+            # unbroken without any jump, enforce a clean >= 2.4s skip when ample forward footage remains!
+            dom_cur = domains.get(target_src_path_p02)
+            rem_tail_est = sum(float(bx.get("audio_duration_sec") or 0.0) for bx in beats[beat_idx - 1:])
+            if (
+                min_floor_sec is not None
+                and unbroken_run_by_src.get(src_key_p02, 0.0) >= 16.5
+                and dom_cur is not None
+                and (dom_cur.usable_max_end - min_floor_sec) >= rem_tail_est * 1.18 + 4.5
+            ):
+                min_floor_sec = round(min_floor_sec + 3.0, 3)
 
+            cur_core_s = float(first_sh.get("clean_start", first_sh.get("start") or 0.0))
+            reserved_later: set[str] = set()
+            reserved_iv_by_src: dict[tuple[str, str], list[tuple[float, float]]] = {}
+            next_ceil_candidates: list[float] = []
+
+            # Flash-forward Hook (Beat 1) is explicitly meant to preview a future climax shot:
+            # NEVER block Beat 1 Hook with future body beats' reservations!
+            if not is_flash_forward_hook:
+                for later_b in beats[beat_idx:]:
+                    l_sids = [
+                        str(sid) for sid in (later_b.get("shot_ids") or [])
+                        if str(sid) in shot_map and str(shot_map[str(sid)].get("source_video") or "") == target_src_path_p02
+                    ]
+                    l_sids = [sid for sid in l_sids if sid not in pref_ids]
+                    if not l_sids:
+                        continue
+                    l_starts = [float(shot_map[sid].get("clean_start", shot_map[sid].get("start") or 0.0)) for sid in l_sids]
+                    l_ends = [float(shot_map[sid].get("clean_end", shot_map[sid].get("end") or 0.0)) for sid in l_sids]
+                    l_lo, l_hi = min(l_starts), max(l_ends)
+                    l_need = max(1.8, float(later_b.get("audio_duration_sec") or 4.0) * 0.85)
+                    if require_forward_body and (l_hi - l_lo) > l_need + 1.4:
+                        res_lo = round(max(l_lo, l_hi - max(2.4, l_need * 1.06)), 3)
+                    else:
+                        res_lo = round(l_lo, 3)
+                    reserved_iv_by_src.setdefault(src_key_p02, []).append((res_lo, round(l_hi, 3)))
+                    for sid in l_sids:
+                        if float(shot_map[sid].get("clean_end", shot_map[sid].get("end") or 0.0)) > res_lo + 0.35:
+                            reserved_later.add(sid)
+                    if require_forward_body and res_lo >= max(cur_core_s, min_floor_sec or 0.0) + 0.6:
+                        next_ceil_candidates.append(res_lo)
+
+            eff_ceil: float | None = None
+            if next_ceil_candidates:
+                cand_ceil = min(next_ceil_candidates)
+                eff_ref_lo = max(cur_core_s, min_floor_sec or 0.0)
+                if cand_ceil >= eff_ref_lo + max(1.6, need_dur * 0.65):
+                    eff_ceil = cand_ceil
+
+            used_by_src: dict[tuple[str, str], list[tuple[float, float]]] = {}
+            for _u_src, _u_s, _u_e in used_intervals:
+                if _u_src == target_src_path_p02:
+                    used_by_src.setdefault(src_key_p02, []).append((_u_s, _u_e))
+            if not is_flash_forward_hook:
+                for _h_src, _h_sid, _h_s, _h_e in hook_intervals:
+                    if _h_src == target_src_path_p02 and _h_sid not in pref_ids:
+                        used_by_src.setdefault(src_key_p02, []).append((_h_s, _h_e))
+
+            beat_group_ids_p02 = sorted({shot_to_group[sid] for sid in pref_ids if sid in shot_to_group})
+            same_grp_p02 = [
+                s for gid in beat_group_ids_p02 for s in group_to_shots.get(gid, [])
+                if str(s["shot_id"]) in same_src_ids
+            ]
+
+            preserve_hook_order = False
+            if is_flash_forward_hook and len(pref_ids) >= 2:
+                # Only split Hook into 2 separate slots when the 2 requested shots are genuinely separate scenes (> 3s apart);
+                # otherwise play ONE smooth unbroken climax hook centered on pref_ids[0]!
+                s_a = shot_map[pref_ids[0]]
+                s_b = shot_map[pref_ids[1]]
+                gap_ab = max(
+                    float(s_a.get("start") or 0.0) - float(s_b.get("end") or 0.0),
+                    float(s_b.get("start") or 0.0) - float(s_a.get("end") or 0.0),
+                )
+                if gap_ab <= 3.0:
+                    pref_ids = [pref_ids[0]]
+                else:
+                    preserve_hook_order = True
             solve_res = solve_beat_clips(
-                assigned_shot_ids=pref_ids or [first_sh["shot_id"]],
+                assigned_shot_ids=pref_ids,
                 same_group_shots=same_grp_p02,
                 same_src_shots=same_src_shots,
                 need_dur=need_dur,
                 used_intervals_by_src=used_by_src,
-                policy=SolvePolicy(min_video_speed=0.83, max_video_speed=1.18, max_segments_per_beat=2),
+                policy=SolvePolicy(
+                    min_video_speed=0.78,
+                    max_video_speed=1.20,
+                    max_segments_per_beat=2,
+                    min_segment_sec=min_seg_sec,
+                    preserve_assigned_order=preserve_hook_order,
+                ),
                 min_src_start_sec=min_floor_sec,
                 reserved_shot_ids=reserved_later,
+                reserved_intervals_by_src=reserved_iv_by_src,
+                domain_by_src=domains,
+                max_forward_ceiling_sec=eff_ceil,
             )
+
+            if (not solve_res.feasible) and eff_ceil is not None:
+                solve_res = solve_beat_clips(
+                    assigned_shot_ids=pref_ids,
+                    same_group_shots=same_grp_p02,
+                    same_src_shots=same_src_shots,
+                    need_dur=need_dur,
+                    used_intervals_by_src=used_by_src,
+                    policy=SolvePolicy(
+                        min_video_speed=0.75,
+                        max_video_speed=1.22,
+                        max_segments_per_beat=2,
+                        min_segment_sec=min_seg_sec,
+                    ),
+                    min_src_start_sec=min_floor_sec,
+                    reserved_shot_ids=set(),
+                    domain_by_src=domains,
+                )
+
             if solve_res.feasible and solve_res.segments:
-                planned_shots = [
-                    {
+                planned_shots = []
+                for seg in solve_res.segments:
+                    seg_has_txt = (
+                        self.segment_has_visible_text(seg.source_path, seg.src_start, seg.src_end)
+                        if beat_mirror
+                        else False
+                    )
+                    eff_seg_mirror = False if seg_has_txt else beat_mirror
+                    eff_seg_zoom = (
+                        round(max(1.04, self.rng.uniform(z_min, z_max)), 3)
+                        if (beat_mirror and seg_has_txt)
+                        else round(self.rng.uniform(z_min, z_max), 3)
+                    )
+                    planned_shots.append({
                         "shot_id": seg.shot_id,
                         "covered_shot_ids": list(seg.covered_shot_ids),
                         "source_id": seg.source_id,
@@ -586,19 +715,23 @@ class BeatLockedEditor:
                         "out_duration": seg.out_duration,
                         "speed": seg.speed,
                         "match_level": seg.match_level,
-                        "zoom": round(self.rng.uniform(z_min, z_max), 3),
-                        "mirror": beat_mirror,
-                    }
-                    for seg in solve_res.segments
-                ]
-                # Flash-forward Hook beats (role == "hook") tease a future climax/ending shot:
-                # DO NOT add their intervals to `used_intervals` or advance `last_body_end_by_src`!
-                if not is_flash_forward_hook:
+                        "zoom": eff_seg_zoom,
+                        "mirror": eff_seg_mirror,
+                    })
+                if is_flash_forward_hook:
+                    for seg in solve_res.segments:
+                        hook_intervals.append((seg.source_path, seg.shot_id, seg.src_start, seg.src_end))
+                else:
                     for seg in solve_res.segments:
                         used_intervals.append((seg.source_path, seg.src_start, seg.src_end))
                         seg_key = (seg.source_id, seg.source_hash)
-                        prev_end = last_body_end_by_src.get(seg_key, 0.0)
-                        if seg.src_end > prev_end:
+                        prev_e_run = last_body_end_by_src.get(seg_key)
+                        seg_len = max(0.0, seg.src_end - seg.src_start)
+                        if prev_e_run is not None and 0.0 <= (seg.src_start - prev_e_run) <= 1.2:
+                            unbroken_run_by_src[seg_key] = unbroken_run_by_src.get(seg_key, 0.0) + seg_len
+                        else:
+                            unbroken_run_by_src[seg_key] = seg_len
+                        if seg.src_end > (prev_e_run or 0.0):
                             last_body_end_by_src[seg_key] = seg.src_end
                         used_shot_ids.update(seg.covered_shot_ids)
                 entry = dict(beat)
@@ -606,517 +739,231 @@ class BeatLockedEditor:
                 planned_beats.append(entry)
                 continue
 
-            # SOL-02 Guard: Enforce chronological floor even on legacy fallback path!
-            if min_floor_sec is not None:
-                fwd_cands = [sid for sid in cand_ids if float(shot_map[sid]["end"]) >= min_floor_sec + 0.4]
-                if fwd_cands:
-                    cand_ids = fwd_cands
-                    if float(first_sh["end"]) < min_floor_sec + 0.4:
-                        first_sh = shot_map[fwd_cands[0]]
-                        first_clean_dur = max(0.2, (first_sh["end"] - 0.04) - max(first_sh["start"] + 0.04, min_floor_sec))
-                else:
-                    fwd_src = [s for s in same_src_shots if float(s["end"]) >= min_floor_sec + 0.4]
-                    if fwd_src:
-                        cand_ids = [s["shot_id"] for s in fwd_src]
-                        first_sh = fwd_src[0]
-                        first_clean_dur = max(0.2, (first_sh["end"] - 0.04) - max(first_sh["start"] + 0.04, min_floor_sec))
-
-            chosen_shots_meta: list[dict[str, Any]] = []
-            if first_clean_dur >= need_dur * 0.88 and need_dur <= 8.5:
-                chosen_shots_meta = [first_sh]
-            else:
-                acc = 0.0
-                for sid in cand_ids:
-                    sh = shot_map[sid]
-                    cd = max(0.2, (sh["end"] - 0.04) - (sh["start"] + 0.04))
-                    if cd < 1.4:
-                        continue
-                    chosen_shots_meta.append(sh)
-                    acc += cd
-                    if acc >= need_dur * 0.92 and len(chosen_shots_meta) >= 1:
-                        break
-                    if len(chosen_shots_meta) >= 3:
-                        break
-                if not chosen_shots_meta:
-                    chosen_shots_meta = [first_sh]
-
-            # Keep cuts comfortable (max 2 shots/Beat so viewers never get dizzy from rapid-fire cuts!)
-            # Prefer adding an extra shot from the SAME semantic shot_group first so visual stays 100% locked to narration!
-            beat_pref_set = set(pref_ids)
-            beat_group_ids = {shot_to_group[sid] for sid in pref_ids if sid in shot_to_group}
-            same_group_pool = [
-                s for gid in beat_group_ids for s in group_to_shots.get(gid, [])
-                if s["shot_id"] in same_src_ids
-            ]
-
-            SPEED_MIN = 0.72  # Giảm tốc nhẹ tối đa 28% để giữ ĐÚNG cảnh được gán thay vì nhảy sang cảnh dự phòng!
-            SPEED_MAX = 1.22  # Tăng tốc tối đa 22% khi cảnh hơi dài hơn lời đọc (giữ trọn hành động, không loạn nhịp)
-
-            total_avail = sum(max(0.3, s["end"] - s["start"] - 0.08) for s in chosen_shots_meta)
-            # Đảm bảo tổng thời lượng cảnh gốc >= need_dur * SPEED_MIN để KHÔNG BAO GIỜ bị đứng hình frame cuối!
-            # KHÓA CỨNG: chỉ tìm cảnh bổ sung trong CÙNG VIDEO NGUỒN (same_src_shots), tuyệt đối không nhảy sang video khác!
-            while total_avail < need_dur * SPEED_MIN and len(chosen_shots_meta) < 4 and chosen_shots_meta:
-                last_sh = chosen_shots_meta[-1]
-                cur_ids = {s["shot_id"] for s in chosen_shots_meta}
-                # Priority 1: Unused & unreserved shot in the EXACT SAME semantic shot_group (same source video)
-                cands_extra = [
-                    s for s in same_group_pool
-                    if s["shot_id"] not in cur_ids
-                    and s["shot_id"] not in used_shot_ids
-                    and s["shot_id"] not in reserved_later
-                    and (s["end"] - s["start"]) >= max(1.6, (need_dur * SPEED_MIN - total_avail) * 0.7)
-                ]
-                if not cands_extra:
-                    cands_extra = [
-                        s for s in same_group_pool
-                        if s["shot_id"] not in cur_ids
-                        and s["shot_id"] not in used_shot_ids
-                        and s["shot_id"] not in reserved_later
-                        and (s["end"] - s["start"]) >= 1.2
-                    ]
-                # Priority 2: Unused & unreserved shot from the EXACT SAME source video (prefer FORWARD in time!)
-                if not cands_extra:
-                    cands_extra = [
-                        s for s in same_src_shots
-                        if s["shot_id"] not in cur_ids
-                        and s["shot_id"] not in used_shot_ids
-                        and s["shot_id"] not in reserved_later
-                        and (s["end"] - s["start"]) >= 1.2
-                    ]
-                if not cands_extra:
-                    break
-                if cands_extra[0] in same_group_pool:
-                    nxt = min(
-                        cands_extra,
-                        key=lambda s: (0 if s["start"] >= last_sh["end"] - 0.1 else 1, abs(s["start"] - last_sh["end"])),
-                    )
-                else:
-                    nxt = min(
-                        cands_extra,
-                        key=lambda s: (0 if s["start"] >= last_sh["end"] - 0.1 else 1, abs(s["start"] - last_sh["end"])),
-                    )
-                chosen_shots_meta.append(nxt)
-                total_avail += max(0.3, nxt["end"] - nxt["start"] - 0.08)
-
-            # ALWAYS sort chosen shots chronologically inside the Beat so footage NEVER plays backwards!
-            if len(chosen_shots_meta) > 1:
-                chosen_shots_meta.sort(key=lambda s: float(s.get("start") or 0.0))
-
-            # Split voice duration across chosen shots at real speech pauses (never cut mid-word!)
-            target_durs = _find_voice_pause_splits(
-                str(beat.get("audio_path") or ""),
-                need_dur,
-                len(chosen_shots_meta),
-            )
-
-            planned_shots: list[dict[str, Any]] = []
-            # Giữ 1 chiều lật gương thống nhất trong cùng 1 Beat để không bị nháy trái/phải giữa câu nói
-            # beat_mirror already computed once per Beat above
-            for sh, t_out in zip(chosen_shots_meta, target_durs):
-                safe_s = round(sh["start"] + 0.04, 3)
-                safe_e = round(max(safe_s + 0.3, sh["end"] - 0.04), 3)
-                chosen_sh = sh
-                sh_src_key = str(sh.get("source_video") or "")
-                sh_proxy = str(sh.get("proxy_video") or proxy_video or sh_src_key)
-
-                # STRICT ONCE-ONLY RULE: any shot already shown in Beat 2..N is strictly forbidden from repeating!
-                # (Only Cold Open Hook / Beat 1 Opening Hook is allowed to reappear once at its story climax.)
-                if (not is_opening_hook_beat) and (sh["shot_id"] in used_shot_ids):
-                    found = None
-                elif is_opening_hook_beat and sh_proxy:
-                    # For Beat 1 (Opening Hook): slice right onto the peak-motion window inside the shot!
-                    found = _find_peak_motion_window(sh_proxy, safe_s, safe_e, t_out) or _find_unused_slice(sh_src_key, safe_s, safe_e, t_out)
-                else:
-                    found = _find_unused_slice(sh_src_key, safe_s, safe_e, t_out)
-
-                # If this shot was ALREADY shown earlier, strictly prefer an UNUSED shot from the SAME shot_group first!
-                match_level = "exact" if chosen_sh["shot_id"] in beat_pref_set else (
-                    "same_group" if shot_to_group.get(chosen_sh["shot_id"]) in beat_group_ids else "fallback_outside"
+            # === DOMAIN-LOCKED CLEAN REBALANCER (ZERO PHANTOM WINDOWS, ZERO FORBIDDEN OVERLAP!) ===
+            dom = domains.get(target_src_path_p02)
+            clean_spans = list(dom.clean_spans) if (dom and dom.clean_spans) else [
+                (
+                    round(float(same_src_shots[0].get("start") or 0.0) + 0.04, 3),
+                    round(max(0.5, float(same_src_shots[-1].get("end") or 1.0) - 0.04), 3),
                 )
-                if found is None:
-                    # Tier 1: Unused & unreserved shot in the EXACT SAME semantic shot_group (prefer forward)
-                    same_grp_unused = sorted(
-                        [s for s in same_group_pool if s["shot_id"] not in used_shot_ids and s["shot_id"] not in reserved_later],
-                        key=lambda s: (0 if s["start"] >= sh["start"] else 1, abs(s["start"] - sh["start"])),
-                    )
-                    for alt in same_grp_unused:
-                        a_s = round(alt["start"] + 0.04, 3)
-                        a_e = round(max(a_s + 0.3, alt["end"] - 0.04), 3)
-                        alt_found = _find_unused_slice(str(alt.get("source_video") or ""), a_s, a_e, t_out)
-                        if alt_found is not None:
-                            chosen_sh = alt
-                            found = alt_found
-                            match_level = "same_group"
+            ]
+            clean_ceil = clean_spans[-1][1]
+            cur_used_src = [(_s, _e) for (_p, _s, _e) in used_intervals if _p == target_src_path_p02]
+
+            donor_chain: list[dict[str, Any]] = []
+            for pb in reversed(planned_beats):
+                pb_role = str(pb.get("role") or "").strip().lower()
+                pb_is_hook = pb_role == "hook" and len(donor_chain) == len(planned_beats) - 1
+                pb_ps = pb.get("planned_shots") or []
+                if pb_is_hook or not pb_ps or str(pb_ps[-1].get("source_video") or "") != target_src_path_p02:
+                    break
+                donor_chain.append(pb)
+                if len(donor_chain) >= 14:
+                    break
+            donor_chain.reverse()
+
+            rebalanced_ok = False
+            if donor_chain:
+                for k_donors in range(1, len(donor_chain) + 1):
+                    sub_donors = donor_chain[-k_donors:]
+                    pool_lo = float(sub_donors[0]["planned_shots"][0]["src_start"])
+                    for cs, ce in clean_spans:
+                        if cs <= pool_lo <= ce + 0.05:
+                            other_used = [
+                                (us, ue) for us, ue in cur_used_src
+                                if ue <= pool_lo + 0.05
+                            ]
+                            prev_u_end = max((ue for _us, ue in other_used), default=cs)
+                            bwd_floor = max(cs, prev_u_end, pool_lo - max(6.0, need_dur))
+                            if pool_lo - bwd_floor >= 0.25:
+                                pool_lo = round(bwd_floor, 3)
                             break
 
-                    # Tier 2: Nearest unused & unreserved shot inside the EXACT SAME source video (prefer forward, NEVER cross into V2/V3!)
-                    if found is None:
-                        alt_pool = sorted(
-                            [s for s in same_src_shots if s["shot_id"] not in used_shot_ids and s["shot_id"] not in reserved_later],
-                            key=lambda s: (0 if s["start"] >= sh["start"] else 1, abs(s["start"] - sh["start"])),
-                        )
-                        for alt in alt_pool:
-                            a_s = round(alt["start"] + 0.04, 3)
-                            a_e = round(max(a_s + 0.3, alt["end"] - 0.04), 3)
-                            alt_found = _find_unused_slice(str(alt.get("source_video") or ""), a_s, a_e, t_out)
-                            if alt_found is not None:
-                                chosen_sh = alt
-                                found = alt_found
-                                match_level = "fallback_same_src"
+                    pool_pieces = dom.clip_interval(pool_lo, clean_ceil, min_len=0.40) if dom else [(pool_lo, clean_ceil)]
+                    total_clean_pool = sum(pe - ps for ps, pe in pool_pieces)
+                    group_beats_all = sub_donors + [beat]
+                    total_audio_need = sum(float(b_it.get("audio_duration_sec") or 0.0) for b_it in group_beats_all)
+                    req_spd = total_clean_pool / max(0.2, total_audio_need)
+                    min_donor_spd = 0.78 if (k_donors == 1 and len(donor_chain) > 1) else 0.62
+
+                    if pool_pieces and req_spd >= min_donor_spd:
+                        alloc_cursor_idx = 0
+                        alloc_cursor_t = pool_pieces[0][0]
+
+                        def _take_clean_amount(want_src: float) -> list[tuple[float, float]]:
+                            nonlocal alloc_cursor_idx, alloc_cursor_t
+                            taken: list[tuple[float, float]] = []
+                            rem_w = want_src
+                            while rem_w > 0.04 and alloc_cursor_idx < len(pool_pieces):
+                                ps_i, pe_i = pool_pieces[alloc_cursor_idx]
+                                s_cur = max(ps_i, alloc_cursor_t)
+                                avail_i = pe_i - s_cur
+                                if avail_i <= 0.04:
+                                    alloc_cursor_idx += 1
+                                    if alloc_cursor_idx < len(pool_pieces):
+                                        alloc_cursor_t = pool_pieces[alloc_cursor_idx][0]
+                                    continue
+                                step_take = min(avail_i, rem_w)
+                                e_cur = round(s_cur + step_take, 3)
+                                if e_cur - s_cur >= 0.25:
+                                    taken.append((round(s_cur, 3), e_cur))
+                                rem_w -= step_take
+                                alloc_cursor_t = e_cur
+                                if pe_i - e_cur <= 0.05:
+                                    alloc_cursor_idx += 1
+                                    if alloc_cursor_idx < len(pool_pieces):
+                                        alloc_cursor_t = pool_pieces[alloc_cursor_idx][0]
+                            return taken
+
+                        new_plans_for_group: list[list[dict[str, Any]]] = []
+                        valid_partition = True
+                        for idx_gb, gb in enumerate(group_beats_all):
+                            gb_dur = float(gb.get("audio_duration_sec") or 0.0)
+                            used_so_far = sum(
+                                float(x["src_end"]) - float(x["src_start"])
+                                for prev_l in new_plans_for_group
+                                for x in prev_l
+                            )
+                            gb_want_src = (
+                                (total_clean_pool - used_so_far)
+                                if idx_gb == len(group_beats_all) - 1
+                                else round(total_clean_pool * (gb_dur / max(0.2, total_audio_need)), 3)
+                            )
+                            slices = _take_clean_amount(max(0.35, gb_want_src))
+                            if not slices:
+                                valid_partition = False
                                 break
-                    # Tier 3: Only if 100% of shots in this source video are exhausted (still stay in same_src_shots!)
-                    if found is None:
-                        for alt in sorted(same_src_shots, key=lambda s: abs(s["start"] - sh["start"])):
-                            a_s = round(alt["start"] + 0.04, 3)
-                            a_e = round(max(a_s + 0.3, alt["end"] - 0.04), 3)
-                            alt_found = _find_unused_slice(str(alt.get("source_video") or ""), a_s, a_e, t_out)
-                            if alt_found is not None:
-                                chosen_sh = alt
-                                found = alt_found
-                                match_level = "fallback_same_src"
-                                break
+                            tot_sl = sum(b_e - b_s for b_s, b_e in slices)
+                            rem_out = round(gb_dur, 3)
+                            gb_segs: list[dict[str, Any]] = []
+                            for sl_i, (sl_s, sl_e) in enumerate(slices):
+                                sl_len = max(0.2, sl_e - sl_s)
+                                sl_out = round(rem_out, 3) if sl_i == len(slices) - 1 else max(0.2, round(gb_dur * (sl_len / max(0.2, tot_sl)), 3))
+                                rem_out = round(rem_out - sl_out, 3)
+                                sl_spd = round(max(0.55, min(1.38, sl_len / max(0.2, sl_out))), 3)
+                                cov_ids = [
+                                    str(sh_x["shot_id"]) for sh_x in same_src_shots
+                                    if float(sh_x.get("end") or 0.0) > sl_s + 0.15 and float(sh_x.get("start") or 0.0) < sl_e - 0.15
+                                ]
+                                primary_sid = cov_ids[0] if cov_ids else str(first_sh["shot_id"])
+                                sl_has_txt = (
+                                    self.segment_has_visible_text(target_src_path_p02, sl_s, sl_e)
+                                    if beat_mirror
+                                    else False
+                                )
+                                gb_segs.append({
+                                    "shot_id": primary_sid,
+                                    "covered_shot_ids": cov_ids,
+                                    "source_id": target_src_id_p02,
+                                    "source_hash": target_src_hash_p02,
+                                    "source_video": target_src_path_p02,
+                                    "src_start": sl_s,
+                                    "src_end": sl_e,
+                                    "out_duration": sl_out,
+                                    "speed": sl_spd,
+                                    "match_level": "exact" if (set(cov_ids) & set(gb.get("shot_ids") or [])) else "same_group",
+                                    "zoom": round(max(1.04, self.rng.uniform(z_min, z_max)), 3) if (beat_mirror and sl_has_txt) else round(self.rng.uniform(z_min, z_max), 3),
+                                    "mirror": False if sl_has_txt else beat_mirror,
+                                })
+                            new_plans_for_group.append(gb_segs)
 
-                if found is not None:
-                    src_s, src_e = found
-                else:
-                    src_s, src_e = safe_s, round(min(safe_e, safe_s + t_out), 3)
+                        if valid_partition and len(new_plans_for_group) == len(group_beats_all):
+                            used_intervals = [
+                                u for u in used_intervals
+                                if not (u[0] == target_src_path_p02 and u[2] > pool_lo + 0.02)
+                            ]
+                            for d_beat, d_segs in zip(sub_donors, new_plans_for_group[:-1]):
+                                d_beat["planned_shots"] = d_segs
+                                for sg in d_segs:
+                                    used_intervals.append((target_src_path_p02, sg["src_start"], sg["src_end"]))
+                                    used_shot_ids.update(sg.get("covered_shot_ids") or [sg["shot_id"]])
+                            cur_segs = new_plans_for_group[-1]
+                            for sg in cur_segs:
+                                used_intervals.append((target_src_path_p02, sg["src_start"], sg["src_end"]))
+                                used_shot_ids.update(sg.get("covered_shot_ids") or [sg["shot_id"]])
+                            last_body_end_by_src[src_key_p02] = cur_segs[-1]["src_end"]
+                            entry = dict(beat)
+                            entry["planned_shots"] = cur_segs
+                            planned_beats.append(entry)
+                            rebalanced_ok = True
+                            break
 
-                chosen_src_key = str(chosen_sh.get("source_video") or "")
-                ch_safe_s = round(chosen_sh["start"] + 0.04, 3)
-                ch_safe_e = round(max(ch_safe_s + 0.3, chosen_sh["end"] - 0.04), 3)
-                full_shot_dur = max(0.2, ch_safe_e - ch_safe_s)
-                actual_src_dur = max(0.2, src_e - src_s)
+            if rebalanced_ok:
+                continue
 
-                # Bounded Speed-Fit [SPEED_MIN=0.78 .. SPEED_MAX=1.22]:
-                # 1) Cảnh gốc dài hơn âm thanh 1 chút (<= +22%) → lấy trọn cả cảnh và tăng speed nhẹ để giữ trọn hành động!
-                if (
-                    abs(src_s - ch_safe_s) < 0.08
-                    and t_out < full_shot_dur <= t_out * SPEED_MAX
-                    and not _overlaps_used(chosen_src_key, ch_safe_s, ch_safe_e)
-                ):
-                    src_s, src_e = ch_safe_s, ch_safe_e
-                    actual_src_dur = full_shot_dur
-                    speed = round(min(SPEED_MAX, actual_src_dur / t_out), 3)
-                    eff_out_dur = round(t_out, 3)
-                # 2) Cảnh đủ hoặc dài hơn hẳn → cắt đúng nhịp 1.0x (không tua quá đà)
-                elif actual_src_dur >= t_out - 0.04:
-                    speed = 1.0
-                    eff_out_dur = round(t_out, 3)
-                # 3) Cảnh ngắn hơn âm thanh → giảm speed nhẹ trong [0.78..1.0] để khớp khít âm thanh, 0 đứng hình!
-                else:
-                    ratio = actual_src_dur / max(0.2, t_out)
-                    if ratio >= SPEED_MIN:
-                        speed = round(ratio, 3)
-                        eff_out_dur = round(t_out, 3)
-                    else:
-                        # Giới hạn không làm chậm dưới 0.78x; cắt out_duration đúng bằng độ dài thực tế và chèn 1 cảnh đệm!
-                        speed = SPEED_MIN
-                        eff_out_dur = round(actual_src_dur / SPEED_MIN, 3)
+            # Tier B: Clean Unused Span Picker strictly inside ValidMediaDomain (NEVER jumping backwards when require_forward_body=True!)
+            free_clean: list[tuple[float, float]] = []
+            for cs, ce in clean_spans:
+                eff_cs = max(cs, min_floor_sec) if min_floor_sec is not None else cs
+                if ce - eff_cs >= 0.45:
+                    free_clean.extend(_subtract_used(eff_cs, ce, cur_used_src, min_piece=0.45))
+            if not free_clean and min_floor_sec is not None and require_forward_body:
+                # Hold near the forward frontier rather than leaping backwards to 0:00 stencil/early shots!
+                tail_floor = max(0.0, clean_ceil - max(4.0, need_dur * 1.15))
+                for cs, ce in clean_spans:
+                    eff_cs = max(cs, tail_floor)
+                    if ce - eff_cs >= 0.35:
+                        free_clean.append((round(eff_cs, 3), round(ce, 3)))
+            if not free_clean:
+                for cs, ce in clean_spans:
+                    free_clean.extend(_subtract_used(cs, ce, cur_used_src, min_piece=0.45))
+            if not free_clean:
+                free_clean = list(clean_spans)
 
-                planned_shots.append({
-                    "shot_id": chosen_sh["shot_id"],
-                    "source_video": chosen_src_key,
-                    "src_start": src_s,
-                    "src_end": src_e,
-                    "out_duration": eff_out_dur,
-                    "speed": speed,
-                    "match_level": match_level,
-                    "zoom": round(self.rng.uniform(z_min, z_max), 3),
-                    "mirror": beat_mirror,
-                })
-                used_shot_ids.add(chosen_sh["shot_id"])
-                used_intervals.append((chosen_src_key, src_s, src_e))
-                if not is_flash_forward_hook:
-                    fb_src_key = (
-                        infer_source_id(chosen_sh["shot_id"], fallback="V1"),
-                        make_source_hash(chosen_src_key),
-                    )
-                    if src_e > last_body_end_by_src.get(fb_src_key, 0.0):
-                        last_body_end_by_src[fb_src_key] = src_e
-
-                # Anti-Freeze-Frame Guard: nếu sau khi giảm tới 0.78x vẫn còn hụt > 0.12s, chèn ngay 1 cảnh phụ CÙNG VIDEO NGUỒN!
-                gap = round(t_out - eff_out_dur, 3)
-                if gap > 0.12:
-                    fill_pool = [
-                        s for s in same_group_pool
-                        if s["shot_id"] not in used_shot_ids
-                        and s["shot_id"] not in reserved_later
-                        and (min_floor_sec is None or float(s["end"]) >= min_floor_sec + 0.5)
-                        and (s["end"] - s["start"]) >= max(0.9, gap * SPEED_MIN)
-                    ] or [
-                        s for s in same_src_shots
-                        if s["shot_id"] not in used_shot_ids
-                        and s["shot_id"] != chosen_sh["shot_id"]
-                        and (min_floor_sec is None or float(s["end"]) >= min_floor_sec + 0.5)
-                        and (s["end"] - s["start"]) >= max(0.9, gap * SPEED_MIN)
-                    ] or [
-                        s for s in same_src_shots
-                        if s["shot_id"] not in used_shot_ids
-                        and s["shot_id"] != chosen_sh["shot_id"]
-                        and (min_floor_sec is None or float(s["end"]) >= min_floor_sec + 0.5)
-                    ]
-                    if fill_pool:
-                        fsh = min(
-                            fill_pool,
-                            key=lambda s: (0 if s["start"] >= chosen_sh["end"] - 0.1 else 1, abs(s["start"] - chosen_sh["end"])),
-                        )
-                        f_s = round(fsh["start"] + 0.04, 3)
-                        f_e = round(min(max(f_s + 0.3, fsh["end"] - 0.04), f_s + gap), 3)
-                        f_dur = max(0.2, f_e - f_s)
-                        f_spd = round(max(SPEED_MIN, min(SPEED_MAX, f_dur / max(0.2, gap))), 3)
-                        f_src = str(fsh.get("source_video") or "")
-                        planned_shots.append({
-                            "shot_id": fsh["shot_id"],
-                            "source_video": f_src,
-                            "src_start": f_s,
-                            "src_end": f_e,
-                            "out_duration": gap,
-                            "speed": f_spd,
-                            "match_level": "same_group" if fsh in same_group_pool else "fallback_same_src",
-                            "zoom": round(self.rng.uniform(z_min, z_max), 3),
-                            "mirror": beat_mirror,
-                        })
-                        used_shot_ids.add(fsh["shot_id"])
-                        used_intervals.append((f_src, f_s, f_e))
-
-            # Guarantee forward chronological flow inside every Beat (NEVER jump backwards 51s -> 38s -> 29s!)
-            if len(planned_shots) > 1 and len({p["source_video"] for p in planned_shots}) == 1:
-                planned_shots.sort(key=lambda p: float(p.get("src_start") or 0.0))
-
-            # Auto-Merge Adjacent Shots tuned per mode:
-            # - multi_compilation & non_linear: merge consecutive shots within <= 1.8s gap into ONE smooth continuous block
-            # - chronological (movie review): only merge strictly adjacent slices <= 0.35s to preserve crisp movie scene cuts
-            cat_mode = str(shot_catalog.get("detected_mode") or "chronological").strip().lower()
-            merge_gap_sec = 0.35 if cat_mode == "chronological" else 1.8
-            if len(planned_shots) > 1:
-                merged_ps: list[dict[str, Any]] = []
-                for seg in planned_shots:
-                    if (
-                        merged_ps
-                        and merged_ps[-1]["source_video"] == seg["source_video"]
-                        and merged_ps[-1].get("mirror") == seg.get("mirror")
-                        and -0.15 <= (float(seg["src_start"]) - float(merged_ps[-1]["src_end"])) <= merge_gap_sec
-                    ):
-                        prev = merged_ps[-1]
-                        new_src_s = float(prev["src_start"])
-                        new_src_e = max(float(prev["src_end"]), float(seg["src_end"]))
-                        new_src_dur = max(0.2, new_src_e - new_src_s)
-                        new_out_dur = round(float(prev["out_duration"]) + float(seg["out_duration"]), 3)
-                        ratio = new_src_dur / max(0.2, new_out_dur)
-                        if SPEED_MIN <= ratio <= 1.30:
-                            prev["src_end"] = round(new_src_e, 3)
-                            prev["out_duration"] = new_out_dur
-                            prev["speed"] = round(ratio, 3)
-                            m_ids = list(prev.get("merged_shot_ids") or [prev["shot_id"]])
-                            if seg["shot_id"] not in m_ids:
-                                m_ids.append(seg["shot_id"])
-                            prev["merged_shot_ids"] = m_ids
-                            continue
-                    merged_ps.append(seg)
-                planned_shots = merged_ps
-
-            # === 5-TIER CONTINUOUS-EXTENSION PRIORITY LADDER ("LIỀN MẠCH TRƯỚC — GHÉP CẢNH SAU") ===
-            # Consensus Neon + Sol:
-            #   Tier 1: Soft speed-fit [0.80x..1.00x] on current clip(s)
-            #   Tier 2: Continuous forward extension (src_end += needed) inside valid room (clamped by EOF / unusable / reserved / used)
-            #   Tier 3: Adjacent same-source Donor Rebalance (previous beat slows gently >= 0.80x to donate tail -> zero overlap, zero jump-cut!)
-            #   Tier 4: Continuous backward extension (src_start -= needed) into unused valid room + speed down to 0.72x
-            #   Tier 5: Last-resort extra same-source shot + controlled speed-fit so sum(out_duration) == need_dur ALWAYS holds (0 freeze!)
-            if planned_shots:
-                def _rebalance_speed_to_fit(
-                    segs: list[dict[str, Any]],
-                    target_total: float,
-                    min_spd: float = 0.80,
-                    max_spd: float = 1.35,
-                ) -> bool:
-                    total_src = sum(max(0.2, float(p["src_end"]) - float(p["src_start"])) for p in segs)
-                    if total_src <= 0.2 or target_total <= 0.2:
-                        return False
-                    req_spd = total_src / target_total
-                    if req_spd < min_spd - 1e-4 or req_spd > max_spd + 1e-4:
-                        return False
-                    rem = round(target_total, 3)
-                    for idx_p, p in enumerate(segs):
-                        s_dur = max(0.2, float(p["src_end"]) - float(p["src_start"]))
-                        if idx_p == len(segs) - 1:
-                            o_dur = max(0.2, round(rem, 3))
-                        else:
-                            o_dur = max(0.2, round(target_total * (s_dur / total_src), 3))
-                            rem = round(rem - o_dur, 3)
-                        p["out_duration"] = o_dur
-                        p["speed"] = round(max(0.35, min(1.50, s_dur / o_dur)), 3)
-                    return True
-
-                def _real_playback_sum(segs: list[dict[str, Any]]) -> float:
-                    total = 0.0
-                    for p in segs:
-                        s_dur = max(0.0, float(p["src_end"]) - float(p["src_start"]))
-                        spd = max(0.2, float(p.get("speed") or 1.0))
-                        total += min(float(p.get("out_duration") or 0.0), s_dur / spd)
-                    return round(total, 3)
-
-                def _total_src_len(segs: list[dict[str, Any]]) -> float:
-                    return round(sum(max(0.0, float(p["src_end"]) - float(p["src_start"])) for p in segs), 3)
-
-                cur_out_sum = _real_playback_sum(planned_shots)
-                shortfall_sec = round(need_dur - cur_out_sum, 3)
-
-                if shortfall_sec > 0.04 or abs(shortfall_sec) > 0.04:
-                    # --- TIER 1: Soft speed-fit [0.80x..1.35x] on existing clip(s) ---
-                    fitted = _rebalance_speed_to_fit(planned_shots, need_dur, min_spd=0.80, max_spd=1.35)
-
-                    # --- TIER 2: Continuous Forward Extension (src_end -> src_end + needed) ---
-                    if not fitted and shortfall_sec > 0.04:
-                        last_seg = planned_shots[-1]
-                        l_src = str(last_seg.get("source_video") or "")
-                        l_end = float(last_seg["src_end"])
-                        eof_ceil = source_max_end_by_src.get(l_src, l_end)
-                        # Clamp against unusable intervals, reserved future shots, and already-used intervals strictly after l_end
-                        blockers_after: list[float] = [eof_ceil]
-                        for u_s, _u_e in unusable_intervals_by_src.get(l_src, []):
-                            if u_s >= l_end - 0.05:
-                                blockers_after.append(max(l_end, u_s - 0.04))
-                        for r_sid in reserved_later:
-                            r_sh = shot_map.get(r_sid)
-                            if r_sh and str(r_sh.get("source_video") or "") == l_src:
-                                r_s = float(r_sh.get("start") or 0.0)
-                                if r_s >= l_end - 0.05:
-                                    blockers_after.append(max(l_end, r_s - 0.04))
-                        for u_src, u_s, _u_e in used_intervals:
-                            if u_src == l_src and u_s >= l_end + 0.05:
-                                blockers_after.append(max(l_end, u_s - 0.04))
-                        max_fwd_end = round(min(blockers_after), 3)
-                        avail_fwd = round(max(0.0, max_fwd_end - l_end), 3)
-                        want_1x = round(max(0.0, need_dur - _total_src_len(planned_shots)), 3)
-                        if avail_fwd >= 0.08 and want_1x > 0.0:
-                            add_fwd = round(min(avail_fwd, want_1x), 3)
-                            new_l_end = round(l_end + add_fwd, 3)
-                            last_seg["src_end"] = new_l_end
-                            used_intervals.append((l_src, l_end, new_l_end))
-                            for _sh in same_src_shots:
-                                if float(_sh["start"]) < new_l_end - 0.2 and float(_sh["end"]) > l_end + 0.2:
-                                    used_shot_ids.add(_sh["shot_id"])
-                            if not is_flash_forward_hook:
-                                _ext_key = (infer_source_id(str(last_seg.get("shot_id") or ""), fallback="V1"), make_source_hash(l_src))
-                                if new_l_end > last_body_end_by_src.get(_ext_key, 0.0):
-                                    last_body_end_by_src[_ext_key] = new_l_end
-                            fitted = _rebalance_speed_to_fit(planned_shots, need_dur, min_spd=0.80, max_spd=1.35)
-
-                    # --- TIER 3A: Continuous Backward Extension into Unused Valid Room (src_start -= needed) ---
-                    # Absorbing any unused gap immediately before src_start first also ensures first_seg touches
-                    # prev_beat's tail cleanly for Donor Rebalance below!
-                    if not fitted and shortfall_sec > 0.04:
-                        first_seg = planned_shots[0]
-                        f_src = str(first_seg.get("source_video") or "")
-                        f_start = float(first_seg["src_start"])
-                        blockers_before: list[float] = [0.04]
-                        for _u_s, u_e in unusable_intervals_by_src.get(f_src, []):
-                            if u_e <= f_start + 0.05:
-                                blockers_before.append(min(f_start, u_e + 0.04))
-                        for u_src, _u_s, u_e in used_intervals:
-                            if u_src == f_src and u_e <= f_start - 0.05:
-                                blockers_before.append(min(f_start, u_e + 0.04))
-                        min_bwd_start = round(max(blockers_before), 3)
-                        avail_bwd = round(max(0.0, f_start - min_bwd_start), 3)
-                        want_080 = round(max(0.0, need_dur * 0.80 - _total_src_len(planned_shots)), 3)
-                        if avail_bwd >= 0.05 and want_080 > 0.0:
-                            add_bwd = round(min(avail_bwd, want_080), 3)
-                            new_f_start = round(f_start - add_bwd, 3)
-                            first_seg["src_start"] = new_f_start
-                            used_intervals.append((f_src, new_f_start, f_start))
-                            fitted = _rebalance_speed_to_fit(planned_shots, need_dur, min_spd=0.72, max_spd=1.35)
-
-                    # --- TIER 3B: Adjacent Same-Source Donor Rebalance (previous beat slows >= 0.80x to donate tail) ---
-                    if not fitted and shortfall_sec > 0.04 and planned_beats:
-                        prev_beat = planned_beats[-1]
-                        prev_shots = prev_beat.get("planned_shots") or []
-                        prev_role = str(prev_beat.get("role") or "").strip().lower()
-                        prev_is_hook = (prev_role == "hook" and int(prev_beat.get("beat_index") or 0) <= 2)
-                        if prev_shots and not prev_is_hook:
-                            donor_seg = prev_shots[-1]
-                            first_seg = planned_shots[0]
-                            d_src = str(donor_seg.get("source_video") or "")
-                            f_src = str(first_seg.get("source_video") or "")
-                            d_end = float(donor_seg["src_end"])
-                            f_start = float(first_seg["src_start"])
-                            if d_src == f_src and abs(f_start - d_end) <= 0.35:
-                                d_out = float(donor_seg.get("out_duration") or 0.0)
-                                d_src_cur = max(0.0, d_end - float(donor_seg["src_start"]))
-                                d_src_min = max(0.90, round(d_out * 0.80, 3))
-                                max_donate = round(max(0.0, d_src_cur - d_src_min), 3)
-                                need_for_080 = round(max(0.0, need_dur * 0.80 - _total_src_len(planned_shots)), 3)
-                                donate = round(min(max_donate, need_for_080), 3)
-                                if donate >= 0.25 and d_out > 0.2:
-                                    new_boundary = round(d_end - donate, 3)
-                                    donor_seg["src_end"] = new_boundary
-                                    donor_seg["speed"] = round(max(0.80, min(1.35, (new_boundary - float(donor_seg["src_start"])) / d_out)), 3)
-                                    first_seg["src_start"] = new_boundary
-                                    fitted = _rebalance_speed_to_fit(planned_shots, need_dur, min_spd=0.72, max_spd=1.35)
-
-                    # --- TIER 5: Last-Resort Extra Same-Source Shot + Controlled Speed-Fit ---
-                    if not fitted:
-                        fitted = _rebalance_speed_to_fit(planned_shots, need_dur, min_spd=0.68, max_spd=1.35)
-                    if not fitted:
-                        in_beat_ids = {str(p.get("shot_id") or "") for p in planned_shots}
-                        extra_tiers = [
-                            [s for s in same_group_pool if s["shot_id"] not in used_shot_ids and s["shot_id"] not in in_beat_ids],
-                            [s for s in same_src_shots if s["shot_id"] not in used_shot_ids and s["shot_id"] not in in_beat_ids],
-                            [s for s in same_src_shots if s["shot_id"] not in in_beat_ids],
-                            list(same_src_shots),
-                        ]
-                        guard_iters = 0
-                        while not fitted and guard_iters < 3:
-                            guard_iters += 1
-                            picked_extra = None
-                            anchor_end = max(float(p["src_end"]) for p in planned_shots)
-                            for tier_pool in extra_tiers:
-                                cands = [s for s in tier_pool if (float(s["end"]) - float(s["start"])) >= 0.8]
-                                if cands:
-                                    picked_extra = min(
-                                        cands,
-                                        key=lambda s: (
-                                            0 if s["shot_id"] not in in_beat_ids else 1,
-                                            0 if float(s["start"]) >= anchor_end - 0.1 else 1,
-                                            -(float(s["end"]) - float(s["start"])),
-                                        ),
-                                    )
-                                    break
-                            if picked_extra is None:
-                                break
-                            ex_s = round(float(picked_extra["start"]) + 0.04, 3)
-                            ex_e = round(max(ex_s + 0.3, float(picked_extra["end"]) - 0.04), 3)
-                            ex_full = max(0.2, ex_e - ex_s)
-                            rem_need = max(0.8, round(need_dur - _total_src_len(planned_shots), 3))
-                            take_dur = min(ex_full, rem_need)
-                            planned_shots.append({
-                                "shot_id": picked_extra["shot_id"],
-                                "source_video": str(picked_extra.get("source_video") or ""),
-                                "src_start": ex_s,
-                                "src_end": round(ex_s + take_dur, 3),
-                                "out_duration": round(take_dur, 3),
-                                "speed": 1.0,
-                                "match_level": "fallback_same_src",
-                                "zoom": round(self.rng.uniform(z_min, z_max), 3),
-                                "mirror": beat_mirror,
-                            })
-                            in_beat_ids.add(str(picked_extra["shot_id"]))
-                            used_shot_ids.add(str(picked_extra["shot_id"]))
-                            fitted = _rebalance_speed_to_fit(planned_shots, need_dur, min_spd=0.65, max_spd=1.35)
-
-                    if not fitted:
-                        # Absolute worst-case emergency floor (e.g., 1s clip for 10s voice) — STILL never freeze!
-                        total_src = max(0.2, _total_src_len(planned_shots))
-                        rem = round(need_dur, 3)
-                        for idx_p, p in enumerate(planned_shots):
-                            s_dur = max(0.2, float(p["src_end"]) - float(p["src_start"]))
-                            o_dur = max(0.2, round(rem, 3)) if idx_p == len(planned_shots) - 1 else max(0.2, round(need_dur * (s_dur / total_src), 3))
-                            rem = round(rem - o_dur, 3)
-                            p["out_duration"] = o_dur
-                            p["speed"] = round(max(0.35, min(1.50, s_dur / o_dur)), 3)
-
+            best_clean = min(
+                free_clean,
+                key=lambda iv: (0 if (iv[1] - iv[0]) >= need_dur * 0.70 else 1, abs(iv[0] - cur_core_s)),
+            )
+            b_lo, b_hi = best_clean
+            avail_len = max(0.35, b_hi - b_lo)
+            take_len = min(avail_len, max(0.35, need_dur))
+            win_s = round(b_lo, 3)
+            win_e = round(min(b_hi, win_s + take_len), 3)
+            spd_b = round(max(0.55, min(1.35, (win_e - win_s) / max(0.2, need_dur))), 3)
+            eff_out_b = round(min(need_dur, (win_e - win_s) / spd_b), 3)
+            cov_b = [
+                str(sh_x["shot_id"]) for sh_x in same_src_shots
+                if float(sh_x.get("end") or 0.0) > win_s + 0.15 and float(sh_x.get("start") or 0.0) < win_e - 0.15
+            ]
+            primary_b = cov_b[0] if cov_b else str(first_sh["shot_id"])
+            seg_fallback = {
+                "shot_id": primary_b,
+                "covered_shot_ids": cov_b,
+                "source_id": target_src_id_p02,
+                "source_hash": target_src_hash_p02,
+                "source_video": target_src_path_p02,
+                "src_start": win_s,
+                "src_end": win_e,
+                "out_duration": eff_out_b,
+                "speed": spd_b,
+                "match_level": "exact" if (set(cov_b) & set(pref_ids)) else "fallback_same_src",
+                "zoom": round(self.rng.uniform(z_min, z_max), 3),
+                "mirror": beat_mirror,
+            }
+            used_intervals.append((target_src_path_p02, win_s, win_e))
+            if not is_flash_forward_hook and win_e > last_body_end_by_src.get(src_key_p02, 0.0):
+                last_body_end_by_src[src_key_p02] = win_e
             entry = dict(beat)
-            entry["planned_shots"] = planned_shots
+            entry["planned_shots"] = [seg_fallback]
             planned_beats.append(entry)
+
+        # Final Hard Preflight Invariant Check: 0.000s forbidden overlap & exact playback duration sufficiency
+        for pb in planned_beats:
+            for ps in pb.get("planned_shots") or []:
+                sv = str(ps.get("source_video") or "")
+                dom_v = domains.get(sv)
+                s_val = float(ps["src_start"])
+                e_val = float(ps["src_end"])
+                if dom_v is not None and dom_v.overlaps_forbidden(s_val, e_val, tol=0.01):
+                    clipped_v = dom_v.clip_interval(s_val, e_val, min_len=0.25) or list(dom_v.clean_spans[-1:])
+                    if clipped_v:
+                        ps["src_start"], ps["src_end"] = clipped_v[0][0], clipped_v[0][1]
+                        s_val, e_val = ps["src_start"], ps["src_end"]
+                s_dur = max(0.2, e_val - s_val)
+                o_dur = max(0.2, float(ps.get("out_duration") or s_dur))
+                if s_dur / max(0.2, float(ps.get("speed") or 1.0)) < o_dur - 0.05:
+                    ps["speed"] = round(max(0.50, min(1.40, s_dur / o_dur)), 3)
+                    ps["out_duration"] = round(min(o_dur, s_dur / ps["speed"]), 3)
 
         return planned_beats
 
@@ -1519,9 +1366,9 @@ class BeatLockedEditor:
             cmd_cpu += ["-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", str(out_mp4)]
             _run_ffmpeg(cmd_cpu, label="render_shot_cpu")
 
-    def _render_original_insert(self, source_video: str, start: float, end: float, out_mp4: Path) -> None:
+    def _render_original_insert(self, source_video: str, start: float, end: float, out_mp4: Path, mirror: bool = False) -> None:
         dur = max(0.5, end - start)
-        vf = self._build_canvas_filter(zoom=1.02, mirror=False, speed=1.0, out_dur=dur)
+        vf = self._build_canvas_filter(zoom=1.02, mirror=bool(mirror), speed=1.0, out_dur=dur)
         uses_complex = ";" in vf
         cmd = ["ffmpeg", "-y", "-ss", f"{start:.3f}", "-t", f"{dur:.3f}", "-i", source_video]
         if uses_complex:
@@ -1550,6 +1397,7 @@ class BeatLockedEditor:
         final_speed: float = 1.0,
         final_volume_pct: float = 100.0,
         frame_transform: dict[str, Any] | None = None,
+        skip_master_mp4: bool = False,
     ) -> dict[str, Any]:
         """Full Beat-Locked 1:1 edit & master export (supports Cold Open Hook, Ambient Bed & CapCut segments)."""
         job_path = Path(job_dir)
@@ -1568,6 +1416,7 @@ class BeatLockedEditor:
                 avoid_shot_ids=avoid_shot_ids,
                 shot_groups=shot_groups,
                 proxy_video=proxy_video or source_video,
+                final_speed=final_speed,
             )
         else:
             logger.info("🎬 Đang lập lịch cắt ghép khớp 1:1 theo từng Beat giọng đọc...")
@@ -1579,18 +1428,37 @@ class BeatLockedEditor:
             )
         atomic_write_json(job_path / "beat_edit_plan.json", planned)
 
+        from review_engine.timeline_solver import build_valid_media_domains
+        render_domains = (
+            build_valid_media_domains(
+                [s for s in (shot_catalog.get("shots") or []) if isinstance(s, dict)],
+                unusable_shot_ids=set(str(x) for x in (unusable_shot_ids or []) if x),
+            )
+            if shot_catalog and shot_catalog.get("shots")
+            else {}
+        )
+        ed_cfg_r = self.form.get("editing") or {}
+        m_prob_r = 0.30 if self.random_mirror else float(ed_cfg_r.get("mirror_probability", 0.0))
+
         concat_entries: list[Path] = []
         segment_manifest: list[dict[str, Any]] = []
-        hook_offset_sec = 0.0
+        running_master_cursor = 0.0
 
-        # Optional Cold Open Original Hook at 00:00
+        # Optional Cold Open Original Hook at 00:00 (strictly domain-clipped & mirror-consistent)
         if isinstance(cold_open_hook, dict) and cold_open_hook.get("enabled"):
             h_s = float(cold_open_hook.get("start") or 0.0)
             h_e = float(cold_open_hook.get("end") or 0.0)
             h_src = str(cold_open_hook.get("source_video") or "") or source_video
+            dom_h = render_domains.get(h_src) or render_domains.get("")
+            if dom_h is not None:
+                h_clips = dom_h.clip_interval(h_s, h_e, min_len=1.5)
+                if h_clips:
+                    h_s, h_e = h_clips[0]
+                else:
+                    h_e = h_s
             if h_e - h_s >= 1.5:
                 hook_mp4 = seg_dir / "000_cold_open_hook.mp4"
-                self._render_original_insert(h_src, h_s, h_e, hook_mp4)
+                self._render_original_insert(h_src, h_s, h_e, hook_mp4, mirror=self._get_source_mirror(h_src, m_prob_r))
                 h_dur = probe_audio_duration(hook_mp4) or (h_e - h_s)
                 concat_entries.append(hook_mp4)
                 segment_manifest.append({
@@ -1600,13 +1468,7 @@ class BeatLockedEditor:
                     "has_embedded_audio": True,
                     "duration_sec": round(h_dur, 3),
                 })
-                hook_offset_sec = round(h_dur, 3)
-
-        # Shift beat timeline timestamps if Cold Open Hook was prepended
-        if hook_offset_sec > 0.0:
-            for b in planned:
-                b["timeline_start"] = round(float(b.get("timeline_start", 0.0)) + hook_offset_sec, 3)
-                b["timeline_end"] = round(float(b.get("timeline_end", 0.0)) + hook_offset_sec, 3)
+                running_master_cursor += h_dur
 
         for beat in planned:
             b_idx = int(beat.get("beat_index", 0))
@@ -1669,6 +1531,11 @@ class BeatLockedEditor:
                     ],
                     label=f"mux_beat_{b_idx}",
                 )
+            mux_dur = probe_audio_duration(beat_mux) or float(beat["audio_duration_sec"])
+            beat["timeline_start"] = round(running_master_cursor, 3)
+            beat["timeline_end"] = round(running_master_cursor + mux_dur, 3)
+            running_master_cursor += mux_dur
+
             concat_entries.append(beat_mux)
             segment_manifest.append({
                 "kind": "beat",
@@ -1676,24 +1543,39 @@ class BeatLockedEditor:
                 "video_path": str(beat_vid),
                 "audio_path": str(beat["audio_path"]),
                 "has_embedded_audio": False,
-                "duration_sec": float(beat["audio_duration_sec"]),
+                "duration_sec": round(mux_dur, 3),
             })
 
             ins = beat.get("original_insert") or {}
             if ins.get("enabled") and float(ins.get("end", 0)) > float(ins.get("start", 0)):
-                ins_mp4 = seg_dir / f"beat_{b_idx:03d}_insert.mp4"
+                i_s = float(ins["start"])
+                i_e = float(ins["end"])
                 ins_src = str(ins.get("source_video") or "") or source_video
-                self._render_original_insert(ins_src, float(ins["start"]), float(ins["end"]), ins_mp4)
-                i_dur = probe_audio_duration(ins_mp4) or (float(ins["end"]) - float(ins["start"]))
-                concat_entries.append(ins_mp4)
-                segment_manifest.append({
-                    "kind": "insert",
-                    "beat_index": b_idx,
-                    "video_path": str(ins_mp4),
-                    "audio_path": "",
-                    "has_embedded_audio": True,
-                    "duration_sec": round(i_dur, 3),
-                })
+                dom_i = render_domains.get(ins_src) or render_domains.get("")
+                if dom_i is not None:
+                    i_clips = dom_i.clip_interval(i_s, i_e, min_len=1.2)
+                    if i_clips:
+                        i_s, i_e = i_clips[0]
+                    else:
+                        i_e = i_s
+                beat_min_src = min((float(s["src_start"]) for s in shots), default=0.0)
+                if i_s < beat_min_src - 2.0:
+                    logger.info("🛡️ [Insert Causal Guard] Bỏ qua original_insert Beat #%d (nhảy lùi %.1fs < %.1fs).", b_idx, i_s, beat_min_src)
+                    ins["enabled"] = False
+                elif i_e - i_s >= 1.2:
+                    ins_mp4 = seg_dir / f"beat_{b_idx:03d}_insert.mp4"
+                    self._render_original_insert(ins_src, i_s, i_e, ins_mp4, mirror=self._get_source_mirror(ins_src, m_prob_r))
+                    i_dur = probe_audio_duration(ins_mp4) or (i_e - i_s)
+                    running_master_cursor += i_dur
+                    concat_entries.append(ins_mp4)
+                    segment_manifest.append({
+                        "kind": "insert",
+                        "beat_index": b_idx,
+                        "video_path": str(ins_mp4),
+                        "audio_path": "",
+                        "has_embedded_audio": True,
+                        "duration_sec": round(i_dur, 3),
+                    })
 
         if not concat_entries:
             raise RuntimeError("Không có đoạn Beat nào được dựng để xuất video.")
@@ -1725,6 +1607,11 @@ class BeatLockedEditor:
         eff_vol_pct = max(10.0, min(1000.0, float(final_volume_pct if final_volume_pct is not None else 100.0)))
         has_speed = abs(eff_speed - 1.0) > 0.005
         has_vol = abs(eff_vol_pct - 100.0) > 0.5
+
+        # Assign per-clip random playback_speed (±8% around config final_speed, e.g. 1.20x -> 1.10x..1.30x)
+        # so every cut/beat in CapCut PC has natural organic speed variation (matching Thu Gọn Gốc & Phóng Sự 50/50!)
+        for _seg in segment_manifest:
+            _seg["playback_speed"] = round(max(0.85, min(1.55, eff_speed * random.uniform(0.92, 1.08))), 2)
 
         if has_speed:
             # Scale SRT beat timelines by 1/eff_speed so subtitles stay 100% locked to the final sped-up video!
@@ -1773,7 +1660,7 @@ class BeatLockedEditor:
         total_dur = probe_audio_duration(raw_master)
         bgm_path = job_path / "bgm_bed.wav"
         has_bgm = False
-        if bgm_enabled and total_dur > 2.0:
+        if (not skip_master_mp4) and bgm_enabled and total_dur > 2.0:
             try:
                 AITransitionSoundDirector.generate_tension_bgm_bed(str(bgm_path), duration_sec=total_dur + 1.0)
                 has_bgm = bgm_path.is_file()
@@ -1842,41 +1729,87 @@ class BeatLockedEditor:
                 v_map = "[vout]"
 
         # Stage A: Clean audio-only master (loudnorm + optional BGM + 48kHz + atempo + volume + anti-clip limiter)
-        # Running audio in its own pass avoids FFmpeg filtergraph muxing-queue truncation when video & loudnorm+atempo share 1 graph!
+        # When `skip_master_mp4` (CapCut PC mode), apply each segment's OWN random `playback_speed` so
+        # GPU Whisper word-aligned captions stay 100% synced with CapCut PC's per-clip random speeds!
         master_audio_m4a = job_path / "master_audio_post.m4a"
-        cmd_audio = ["ffmpeg", "-y", "-i", str(raw_master)]
-        if has_bgm:
-            cmd_audio += ["-i", str(bgm_path)]
-            af = (
-                f"[0:a]loudnorm=I={target_lufs:.1f}:TP=-1.5:LRA=11[vox];"
-                f"[1:a]volume={bgm_vol_db:.1f}dB,atrim=0:{total_dur:.3f}[bgm];"
-                f"[vox][bgm]amix=inputs=2:duration=first:dropout_transition=2{post_af_suffix}[aout]"
+        if skip_master_mp4 and len(concat_entries) == len(segment_manifest) and segment_manifest:
+            per_seg_wavs: list[Path] = []
+            for _si, (_ce, _sm) in enumerate(zip(concat_entries, segment_manifest), start=1):
+                _sp = float(_sm.get("playback_speed") or eff_speed)
+                _sw = seg_dir / f"whisp_seg_{_si:03d}.wav"
+                _at = f"atempo={_sp:.4f}," if abs(_sp - 1.0) > 0.005 else ""
+                _run_ffmpeg(
+                    [
+                        "ffmpeg", "-y", "-i", str(_ce), "-vn",
+                        "-af", f"aresample=48000,{_at}aresample=16000",
+                        "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", str(_sw),
+                    ],
+                    label=f"whisp_seg_{_si}",
+                )
+                per_seg_wavs.append(_sw)
+            _wlst = seg_dir / "whisp_concat.txt"
+            _wlst.write_text(
+                "\n".join(f"file '{str(p.resolve()).replace(chr(39), chr(39)*2)}'" for p in per_seg_wavs),
+                encoding="utf-8",
             )
-            cmd_audio += ["-vn", "-filter_complex", af, "-map", "[aout]"]
+            _run_ffmpeg(
+                [
+                    "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(_wlst),
+                    "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k", str(master_audio_m4a),
+                ],
+                label="final_master_audio_per_seg",
+            )
         else:
-            af = f"[0:a]loudnorm=I={target_lufs:.1f}:TP=-1.5:LRA=11{post_af_suffix}[aout]"
-            cmd_audio += ["-vn", "-filter_complex", af, "-map", "[aout]"]
-        cmd_audio += ["-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k", str(master_audio_m4a)]
-        _run_ffmpeg(cmd_audio, label="final_master_audio")
+            cmd_audio = ["ffmpeg", "-y", "-i", str(raw_master)]
+            if has_bgm:
+                cmd_audio += ["-i", str(bgm_path)]
+                af = (
+                    f"[0:a]loudnorm=I={target_lufs:.1f}:TP=-1.5:LRA=11[vox];"
+                    f"[1:a]volume={bgm_vol_db:.1f}dB,atrim=0:{total_dur:.3f}[bgm];"
+                    f"[vox][bgm]amix=inputs=2:duration=first:dropout_transition=2{post_af_suffix}[aout]"
+                )
+                cmd_audio += ["-vn", "-filter_complex", af, "-map", "[aout]"]
+            else:
+                af = f"[0:a]loudnorm=I={target_lufs:.1f}:TP=-1.5:LRA=11{post_af_suffix}[aout]"
+                cmd_audio += ["-vn", "-filter_complex", af, "-map", "[aout]"]
+            cmd_audio += ["-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k", str(master_audio_m4a)]
+            _run_ffmpeg(cmd_audio, label="final_master_audio")
 
-        # Stage B: Clean GPU video master + stream-copy the pre-mastered 100%-synced audio
-        cmd_final = ["ffmpeg", "-y", "-i", str(raw_master), "-i", str(master_audio_m4a)]
-        if v_graph_parts:
-            cmd_final += ["-filter_complex", ";".join(v_graph_parts), "-map", v_map, "-map", "1:a:0"]
-        else:
-            cmd_final += ["-map", "0:v:0", "-map", "1:a:0"]
-
-        cmd_final += self._encoder_args() + [
-            "-c:a", "copy",
-            "-movflags", "+faststart",
-            str(out_mp4_path),
-        ]
-        logger.info("🚀 Đang xuất video thành phẩm (%s)...", out_mp4_path.name)
-        _run_ffmpeg(cmd_final, label="final_master")
-
-        qa_report = self._run_post_render_qa(out_mp4_path, planned)
         out_w = int(ft["canvas_w"]) if has_custom_frame else int(self.width)
         out_h = int(ft["canvas_h"]) if has_custom_frame else int(self.height)
+
+        if skip_master_mp4:
+            logger.info(
+                "⚡ [Chế độ Nhanh CapCut PC] Đã bỏ qua bước render file MP4 tổng (%s) — tiết kiệm thời gian & ổ cứng!",
+                out_mp4_path.name,
+            )
+            est_dur = round((total_dur or 0.0) / eff_speed, 3)
+            qa_report = {
+                "passed": True,
+                "duration_sec": est_dur,
+                "video_duration_sec": est_dur,
+                "audio_duration_sec": probe_audio_duration(master_audio_m4a) or est_dur,
+                "skipped_master_mp4": True,
+            }
+            measure_target = master_audio_m4a
+        else:
+            # Stage B: Clean GPU video master + stream-copy the pre-mastered 100%-synced audio
+            cmd_final = ["ffmpeg", "-y", "-i", str(raw_master), "-i", str(master_audio_m4a)]
+            if v_graph_parts:
+                cmd_final += ["-filter_complex", ";".join(v_graph_parts), "-map", v_map, "-map", "1:a:0"]
+            else:
+                cmd_final += ["-map", "0:v:0", "-map", "1:a:0"]
+
+            cmd_final += self._encoder_args() + [
+                "-c:a", "copy",
+                "-movflags", "+faststart",
+                str(out_mp4_path),
+            ]
+            logger.info("🚀 Đang xuất video thành phẩm (%s)...", out_mp4_path.name)
+            _run_ffmpeg(cmd_final, label="final_master")
+
+            qa_report = self._run_post_render_qa(out_mp4_path, planned)
+            measure_target = out_mp4_path
 
         # Save sidecar SRT + full QA JSON report right next to output MP4 for instant objective review!
         import shutil as _shutil
@@ -1891,7 +1824,7 @@ class BeatLockedEditor:
         audio_stats: dict[str, Any] = {}
         try:
             vd_res = subprocess.run(
-                ["ffmpeg", "-hide_banner", "-i", str(out_mp4_path), "-vn", "-af", "volumedetect", "-f", "null", "-"],
+                ["ffmpeg", "-hide_banner", "-i", str(measure_target), "-vn", "-af", "volumedetect", "-f", "null", "-"],
                 capture_output=True, text=True, timeout=25,
                 creationflags=0x08000000 if os.name == "nt" else 0,
             )
@@ -1974,7 +1907,8 @@ class BeatLockedEditor:
             logger.warning("⚠️ Không lưu được báo cáo QA JSON: %s", exc)
 
         return {
-            "output_mp4": str(out_mp4_path),
+            "output_mp4": "" if skip_master_mp4 else str(out_mp4_path),
+            "whisper_audio_path": str(master_audio_m4a) if master_audio_m4a.is_file() else str(out_mp4_path),
             "srt_path": str(out_srt_sidecar) if out_srt_sidecar.is_file() else str(srt_path),
             "qa_json_path": str(out_qa_json) if out_qa_json.is_file() else "",
             "duration_sec": qa_report["duration_sec"],

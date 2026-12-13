@@ -82,6 +82,23 @@ class JobQueue:
                 self.save()
             return changed
 
+    def remove_many(self, job_ids: list[str] | set[str], skip_running: bool = True) -> int:
+        targets = {str(x) for x in (job_ids or []) if str(x)}
+        if not targets:
+            return 0
+        with self._lock:
+            before = len(self.jobs)
+            self.jobs = [
+                j
+                for j in self.jobs
+                if (str(j.get("id")) not in targets)
+                or (skip_running and str(j.get("status") or "").lower() == "running")
+            ]
+            removed = before - len(self.jobs)
+            if removed > 0:
+                self.save()
+            return removed
+
     def move(self, job_id: str, delta: int) -> bool:
         with self._lock:
             idx = next((i for i, j in enumerate(self.jobs) if j.get("id") == job_id), -1)
@@ -98,6 +115,17 @@ class JobQueue:
         with self._lock:
             for job in self.jobs:
                 if job.get("status") == "pending":
+                    return deepcopy(job)
+        return None
+
+    def claim_next_pending(self):
+        """Atomically claim the next `pending` job and mark it `running`."""
+        with self._lock:
+            for job in self.jobs:
+                if job.get("status") == "pending":
+                    job["status"] = "running"
+                    job["status_text"] = "Đang chạy"
+                    self.save()
                     return deepcopy(job)
         return None
 

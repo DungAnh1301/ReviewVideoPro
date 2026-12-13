@@ -43,6 +43,74 @@ class AntigravityProcessor:
         {"model": "gemini-4-carbon-low", "effort": "", "label": "Gemini 4 Carbon (Low fallback)"},
     ]
 
+    FAMILY_AUTO_PRESETS: list[tuple[str, str, str]] = [
+        ("auto:hydrogen", "⚡ Tự động theo bước — Gemini 4 Hydrogen (Nhanh & Tiết kiệm Quota)", "gemini-4-hydrogen"),
+        ("auto:carbon", "💎 Tự động theo bước — Gemini 4 Carbon (Cân bằng Sâu & Ổn định)", "gemini-4-carbon"),
+        ("auto:neon", "🔥 Tự động theo bước — Gemini 4 Neon (Thông minh & Sáng tạo cao nhất)", "gemini-4-neon"),
+        ("auto:sonnet", "🎭 Tự động theo bước — Claude Sonnet 5.5", "claude-sonnet-5-5"),
+        ("auto:opus", "👑 Tự động theo bước — Claude Opus 5.5", "claude-opus-5-5"),
+    ]
+
+    DEFAULT_KNOWN_MODELS: list[tuple[str, str]] = [
+        ("gemini-4-neon-xhigh", "Gemini 4 Neon (XHigh)"),
+        ("gemini-4-neon-high", "Gemini 4 Neon (High)"),
+        ("gemini-4-neon-medium", "Gemini 4 Neon (Medium)"),
+        ("gemini-4-neon-low", "Gemini 4 Neon (Low)"),
+        ("gemini-4-carbon-high", "Gemini 4 Carbon (High)"),
+        ("gemini-4-carbon-medium", "Gemini 4 Carbon (Medium)"),
+        ("gemini-4-carbon-low", "Gemini 4 Carbon (Low)"),
+        ("gemini-4-hydrogen-xhigh", "Gemini 4 Hydrogen (XHigh)"),
+        ("gemini-4-hydrogen-high", "Gemini 4 Hydrogen (High)"),
+        ("gemini-4-hydrogen-medium", "Gemini 4 Hydrogen (Medium)"),
+        ("gemini-4-hydrogen-low", "Gemini 4 Hydrogen (Low)"),
+        ("claude-sonnet-5-5-high", "Claude Sonnet 5.5 (High)"),
+        ("claude-sonnet-5-5-medium", "Claude Sonnet 5.5 (Medium)"),
+        ("claude-sonnet-5-5-low", "Claude Sonnet 5.5 (Low)"),
+        ("claude-opus-5-5-high", "Claude Opus 5.5 (High)"),
+        ("claude-opus-5-5-medium", "Claude Opus 5.5 (Medium)"),
+        ("claude-opus-5-5-low", "Claude Opus 5.5 (Low)"),
+    ]
+
+    @classmethod
+    def list_selectable_models(cls, force_refresh: bool = False) -> list[tuple[str, str]]:
+        """Return `(model_key, display_label)` options combining Smart Family Auto presets + live CLI models."""
+        options: list[tuple[str, str]] = [(k, lbl) for k, lbl, _pfx in cls.FAMILY_AUTO_PRESETS]
+        live = cls.discover_available_models(force_refresh=force_refresh)
+        source_models = live if live else cls.DEFAULT_KNOWN_MODELS
+        seen = {k for k, _ in options}
+        for mid, lbl in source_models:
+            m_clean = str(mid or "").strip()
+            if not m_clean or m_clean in seen or "orchestrator" in m_clean.lower():
+                continue
+            seen.add(m_clean)
+            disp = f"📌 Khóa cứng: {lbl}  ({m_clean})" if lbl and lbl != m_clean else f"📌 Khóa cứng: {m_clean}"
+            options.append((m_clean, disp))
+        return options
+
+    @classmethod
+    def describe_selected_model(cls, model_pref: str = "") -> str:
+        """Compact human-readable badge for Page 1 active config bar."""
+        pref = str(model_pref or "").strip()
+        if not pref:
+            try:
+                from core.config_manager import load_config
+                pref = str(load_config().get("agy_preferred_model") or "auto:hydrogen").strip()
+            except Exception:
+                pref = "auto:hydrogen"
+        short_map = {
+            "auto:hydrogen": "AGY Hydrogen (Auto)",
+            "auto:carbon": "AGY Carbon (Auto)",
+            "auto:neon": "AGY Neon (Auto)",
+            "auto:sonnet": "AGY Sonnet 5.5 (Auto)",
+            "auto:opus": "AGY Opus 5.5 (Auto)",
+        }
+        if pref.lower() in short_map:
+            return short_map[pref.lower()]
+        for mid, lbl in (cls._cached_models or cls.DEFAULT_KNOWN_MODELS):
+            if mid == pref:
+                return f"AGY {lbl}"
+        return f"AGY {pref}"
+
     @classmethod
     def discover_available_models(cls, force_refresh: bool = False) -> list[tuple[str, str]]:
         """Query `agy models` once per process so model selection always matches the installed CLI."""
@@ -99,44 +167,77 @@ class AntigravityProcessor:
         return cmd
 
     @classmethod
-    def get_candidate_profiles(cls, frame_count: int = 0, prefer_tier: str = "") -> list[dict]:
-        override_model = str(os.environ.get("AGY_MODEL") or "").strip()
+    def get_candidate_profiles(
+        cls,
+        frame_count: int = 0,
+        prefer_tier: str = "",
+        preferred_model: str = "",
+    ) -> list[dict]:
+        env_override = str(os.environ.get("AGY_MODEL") or "").strip()
         override_effort = str(os.environ.get("AGY_EFFORT") or "").strip()
+        cfg_pref = str(preferred_model or "").strip()
+        if not cfg_pref and not env_override:
+            try:
+                from core.config_manager import load_config
+                cfg_pref = str(load_config().get("agy_preferred_model") or "auto:hydrogen").strip()
+            except Exception:
+                cfg_pref = "auto:hydrogen"
 
-        want_low = (prefer_tier.lower() == "low") or (not prefer_tier and frame_count > 200)
-        base_profiles = [dict(p) for p in (cls.LOW_TIER_PROFILES if want_low else cls.TIERED_PROFILES)]
+        active_pref = env_override or cfg_pref or "auto:hydrogen"
+        tier_norm = (prefer_tier or "").strip().lower()
+        want_low = (tier_norm == "low") or (not tier_norm and frame_count > 200)
 
-        # Auto-filter against live `agy models` so CLI model renames never break the app
-        avail = cls.discover_available_models()
-        if avail:
-            avail_map = {mid: lbl for mid, lbl in avail}
-            filtered = [p for p in base_profiles if p["model"] in avail_map]
-            if not filtered:
-                # Auto-pick Gemini models from live CLI list matching requested tier
-                gemini_ids = [(mid, lbl) for mid, lbl in avail if "gemini" in mid.lower() and "orchestrator" not in mid.lower()]
-                if want_low:
-                    order_keys = ("-low", "-medium", "-high")
-                else:
-                    order_keys = ("-high", "-medium", "-low")
-                for suffix in order_keys:
-                    for mid, lbl in gemini_ids:
-                        if mid.lower().endswith(suffix) and all(p["model"] != mid for p in filtered):
-                            filtered.append({"model": mid, "effort": "", "label": lbl})
-                if not filtered:
-                    for mid, lbl in avail[:5]:
-                        filtered.append({"model": mid, "effort": "", "label": lbl})
-            profiles = filtered
+        if tier_norm == "max":
+            tier_suffixes = ("-xhigh", "-high", "-medium", "-low")
+        elif tier_norm == "high":
+            tier_suffixes = ("-high", "-medium", "-low", "-xhigh")
+        elif tier_norm == "medium":
+            tier_suffixes = ("-medium", "-high", "-low")
+        elif want_low:
+            tier_suffixes = ("-low", "-medium", "-high")
         else:
-            profiles = base_profiles
+            tier_suffixes = ("-high", "-medium", "-low")
 
-        if override_model:
-            custom_prof = {
-                "model": override_model,
-                "effort": override_effort,
-                "label": f"{override_model} (Custom)",
-            }
-            profiles = [p for p in profiles if p["model"] != override_model]
-            profiles.insert(0, custom_prof)
+        avail = cls.discover_available_models()
+        avail_pool = avail if avail else cls.DEFAULT_KNOWN_MODELS
+        avail_map = {mid: lbl for mid, lbl in avail_pool}
+
+        profiles: list[dict] = []
+
+        # Case 1: Smart Family Auto-Tiering (`auto:hydrogen`, `auto:carbon`, `auto:neon`, `auto:sonnet`, `auto:opus`)
+        fam_prefix = ""
+        for fk, _flbl, fpfx in cls.FAMILY_AUTO_PRESETS:
+            if active_pref.lower() == fk:
+                fam_prefix = fpfx
+                break
+
+        if fam_prefix:
+            for sfx in tier_suffixes:
+                cand_id = f"{fam_prefix}{sfx}"
+                if cand_id in avail_map and all(p["model"] != cand_id for p in profiles):
+                    profiles.append({"model": cand_id, "effort": "", "label": avail_map[cand_id]})
+            # Add safe cross-family fallback if primary family quota is exhausted
+            for fb_id in ("gemini-4-hydrogen-low", "gemini-4-carbon-low", "gemini-4-neon-low"):
+                if fb_id in avail_map and all(p["model"] != fb_id for p in profiles):
+                    profiles.append({"model": fb_id, "effort": "", "label": f"{avail_map[fb_id]} (Fallback)"})
+        else:
+            # Case 2: Pinned exact model ID (e.g. `gemini-4-carbon-high`, `gemini-4-neon-high`, `claude-sonnet-5-5-high`)
+            lbl_pinned = avail_map.get(active_pref, f"{active_pref} (Đã chọn)")
+            profiles.append({"model": active_pref, "effort": override_effort, "label": lbl_pinned})
+            # Add same-family siblings as backup in case of transient rate-limit
+            base_stem = re.sub(r"-(?:xhigh|high|medium|low)$", "", active_pref, flags=re.IGNORECASE)
+            for sfx in tier_suffixes:
+                sib_id = f"{base_stem}{sfx}"
+                if sib_id in avail_map and all(p["model"] != sib_id for p in profiles):
+                    profiles.append({"model": sib_id, "effort": "", "label": f"{avail_map[sib_id]} (Dự phòng)"})
+            for fb_id in ("gemini-4-hydrogen-low", "gemini-4-carbon-low"):
+                if fb_id in avail_map and all(p["model"] != fb_id for p in profiles):
+                    profiles.append({"model": fb_id, "effort": "", "label": f"{avail_map[fb_id]} (Fallback)"})
+
+        if not profiles:
+            base_profiles = [dict(p) for p in (cls.LOW_TIER_PROFILES if want_low else cls.TIERED_PROFILES)]
+            profiles = [p for p in base_profiles if (not avail or p["model"] in avail_map)] or base_profiles
+
         return profiles
 
     @classmethod

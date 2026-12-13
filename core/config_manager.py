@@ -20,7 +20,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "default_voice_id": "BV421_vivn_streaming",
     "default_language": "vi",
     "default_target_duration_sec": 180,
-    "ai_backend": "agy",  # agy | gemini | openai
+    "ai_backend": "agy",  # agy | codex | gemini | openai
+    "agy_preferred_model": "auto:hydrogen",
     "gemini_api_key": "",
     "gemini_model": "gemini-2.5-flash",
     "openai_api_key": "",

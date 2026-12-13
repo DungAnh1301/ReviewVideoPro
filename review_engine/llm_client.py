@@ -112,7 +112,9 @@ class LLMClient:
         prefer_tier: str = "low",
     ) -> str:
         if self.backend == "agy":
-            agy_tier = "high" if (prefer_tier or "low").lower() in ("high", "max") else "low"
+            agy_tier = (prefer_tier or "low").strip().lower()
+            if agy_tier not in ("low", "medium", "high", "max"):
+                agy_tier = "low"
             if sheets_dir and os.path.isdir(sheets_dir):
                 return self._analyze_shot_sheets_via_agy(system_prompt, user_prompt, sheets_dir, prefer_tier=agy_tier)
             if video_proxy_path:
@@ -243,22 +245,23 @@ class LLMClient:
     _codex_key_model_cache: dict[str, str] = {}
 
     @classmethod
-    def _detect_codex_model_for_key(cls, api_key: str, base_url: str, fallback: str = "gpt-6.1-sol") -> str:
-        """Auto-detect the exact model slug (e.g., gpt-6-astra vs gpt-6.1-sol) for a key — persisted in config.json so each key is checked ONLY ONCE ever!"""
+    def _detect_codex_model_for_key(cls, api_key: str, base_url: str, fallback: str = "gpt-6.3-astra", force_refresh: bool = False) -> str:
+        """Auto-detect the exact live model slug (e.g., gpt-6.3-astra) for a key — cached in config.json and auto-refreshed on 404!"""
         k = (api_key or "").strip()
         if not k:
             return fallback
-        if k in cls._codex_key_model_cache:
+        if (not force_refresh) and (k in cls._codex_key_model_cache):
             return cls._codex_key_model_cache[k]
         # Check persistent cache in config.json first (0ms, 0 network calls after first detection!)
-        try:
-            saved_map = load_config().get("codex_key_models") or {}
-            if isinstance(saved_map, dict) and str(saved_map.get(k) or "").strip():
-                cached_m = str(saved_map[k]).strip()
-                cls._codex_key_model_cache[k] = cached_m
-                return cached_m
-        except Exception:
-            pass
+        if not force_refresh:
+            try:
+                saved_map = load_config().get("codex_key_models") or {}
+                if isinstance(saved_map, dict) and str(saved_map.get(k) or "").strip():
+                    cached_m = str(saved_map[k]).strip()
+                    cls._codex_key_model_cache[k] = cached_m
+                    return cached_m
+            except Exception:
+                pass
 
         detected = fallback
         found_live = False
@@ -266,7 +269,11 @@ class LLMClient:
             import requests
 
             url = f"{base_url.rstrip('/')}/models"
-            r = requests.get(url, headers={"Authorization": f"Bearer {k}"}, timeout=6)
+            r = requests.get(
+                url,
+                headers={"Authorization": f"Bearer {k}", "User-Agent": "codex_cli_rs/0.174.0"},
+                timeout=8,
+            )
             if r.status_code == 200:
                 items = (r.json() or {}).get("data") or []
                 ids = [str(m.get("id") or "").strip() for m in items if isinstance(m, dict) and m.get("id")]
@@ -331,7 +338,7 @@ class LLMClient:
                 pass
 
         if eff_key:
-            model_name = "gpt-6.1-sol"
+            model_name = LLMClient._detect_codex_model_for_key(eff_key, base_url, fallback="gpt-6.3-astra")
             safe_k = eff_key.replace("\\", "\\\\").replace('"', '\\"')
             cfg_body = (
                 'model_provider = "OpenAI"\n'
@@ -374,7 +381,7 @@ class LLMClient:
         system_prompt: str,
         user_prompt: str,
         api_key: str,
-        model_name: str = "gpt-6.2-sol",
+        model_name: str = "deepseek-v3.2",
         base_url: str = "https://agentrouter.org/v1",
         sheets_dir: str = "",
         prefer_tier: str = "low",
@@ -420,13 +427,27 @@ class LLMClient:
             full_text += f"\n\nSHOT TIMELINE INDEX:\n{timeline_txt}"
         content_parts.append({"type": "input_text", "text": full_text})
 
+        is_chat_completions = "deepseek" in (model_name or "").lower()
         effort = "high" if prefer_tier == "max" else ("medium" if prefer_tier == "high" else "low")
-        payload: dict[str, Any] = {
-            "model": model_name,
-            "input": [{"role": "user", "content": content_parts}],
-            "reasoning": {"effort": effort},
-        }
-        url = f"{base_url.rstrip('/')}/responses"
+        if is_chat_completions:
+            chat_content: Any = full_text
+            if len(content_parts) > 1:
+                chat_content = [
+                    {"type": "image_url", "image_url": {"url": p["image_url"]}}
+                    for p in content_parts[:-1]
+                ] + [{"type": "text", "text": full_text}]
+            payload = {
+                "model": model_name,
+                "messages": [{"role": "user", "content": chat_content}],
+            }
+            url = f"{base_url.rstrip('/')}/chat/completions"
+        else:
+            payload = {
+                "model": model_name,
+                "input": [{"role": "user", "content": content_parts}],
+                "reasoning": {"effort": effort},
+            }
+            url = f"{base_url.rstrip('/')}/responses"
         headers = {
             "Authorization": f"Bearer {api_key.strip()}",
             "Content-Type": "application/json",
@@ -442,7 +463,13 @@ class LLMClient:
                 r = requests.post(url, headers=headers, json=payload, timeout=300)
                 if r.status_code == 200:
                     data = r.json()
-                    # Extract assistant text from OpenAI Responses API format
+                    # Extract assistant text from OpenAI Chat Completions (DeepSeek) or Responses API format
+                    if isinstance(data.get("choices"), list) and data["choices"]:
+                        msg = (data["choices"][0] or {}).get("message") or {}
+                        c_txt = str(msg.get("content") or "").strip()
+                        if c_txt:
+                            logger.info("✅ [AGENTROUTER] Hoàn tất (%d ký tự).", len(c_txt))
+                            return c_txt
                     if isinstance(data.get("output_text"), str) and data["output_text"].strip():
                         txt = data["output_text"].strip()
                         logger.info("✅ [AGENTROUTER] Hoàn tất (%d ký tự).", len(txt))
@@ -516,7 +543,7 @@ class LLMClient:
             if single_k and single_k not in ar_keys:
                 ar_keys.insert(0, single_k)
             if ar_keys:
-                ar_model = str(live_cfg.get("agentrouter_model") or "gpt-6.2-sol").strip()
+                ar_model = str(live_cfg.get("agentrouter_model") or "deepseek-v3.2").strip()
                 ar_base = str(live_cfg.get("agentrouter_base_url") or "https://agentrouter.org/v1").strip()
                 last_ar_err = ""
                 for ki, ak in enumerate(ar_keys, start=1):
@@ -606,6 +633,8 @@ class LLMClient:
             "--skip-git-repo-check",
             "--ephemeral",
             "-s", "read-only",
+            "-c", "notify=[]",
+            "-c", "mcp_servers={}",
             "-c", f'model_reasoning_effort="{reasoning_effort}"',
             "-o", str(out_file),
         ]
@@ -690,10 +719,6 @@ class LLMClient:
                     _shutil.rmtree(iso_home, ignore_errors=True)
                 cancel_manager.check_cancelled()
 
-                if proc.returncode != 0:
-                    detail = (p_err or p_out or "codex exec error").strip()
-                    raise RuntimeError(f"Codex CLI lỗi (code {proc.returncode}): {detail[-900:]}")
-
                 raw = ""
                 if out_file.is_file():
                     raw = out_file.read_text(encoding="utf-8", errors="replace").strip()
@@ -701,6 +726,16 @@ class LLMClient:
                         out_file.unlink()
                     except OSError:
                         pass
+
+                if proc.returncode != 0:
+                    # Sometimes `codex exec` finishes writing the full valid response to `-o out_file`
+                    # (or prints `tokens used ...` at EOF) and exits code 1 during telemetry/socket close.
+                    if raw and ("{" in raw or "[" in raw):
+                        logger.info("♻️ [CODEX CLI] Exit code %d nhưng `-o` đã ghi đủ phản hồi (%d ký tự) → giữ kết quả!", proc.returncode, len(raw))
+                    else:
+                        detail = (p_err or p_out or "codex exec error").strip()
+                        raise RuntimeError(f"Codex CLI lỗi (code {proc.returncode}): {detail[-900:]}")
+
                 if not raw:
                     raw = (p_out or "").strip()
                 if not raw:
@@ -717,6 +752,26 @@ class LLMClient:
                 return raw
             except Exception as exc:
                 last_err = exc
+                err_l = str(exc).lower()
+                # If provider upgraded/retired model slug (404 Model "..." is not supported), auto-clear cache & re-detect live!
+                if key_val and ("not supported" in err_l or ("404" in err_l and "model" in err_l)):
+                    LLMClient._codex_key_model_cache.pop(key_val, None)
+                    try:
+                        from core.config_manager import save_config
+                        _c = load_config()
+                        _m = dict(_c.get("codex_key_models") or {})
+                        _m.pop(key_val, None)
+                        _c["codex_key_models"] = _m
+                        save_config(_c)
+                    except Exception:
+                        pass
+                    fresh_m = LLMClient._detect_codex_model_for_key(
+                        key_val,
+                        str(load_config().get("codex_base_url") or "https://api.xingchiapi.com/v1"),
+                        fallback="gpt-6.3-astra",
+                        force_refresh=True,
+                    )
+                    logger.warning("🔄 [CODEX CLI] Model cũ đã bị server gỡ bỏ → Tự động chuyển sang model mới: %s!", fresh_m)
                 if try_num < total_tries:
                     if codex_keys and len(codex_keys) > 1:
                         err_l = str(exc).lower()
@@ -756,7 +811,11 @@ class LLMClient:
         out_file = Path(tempfile.gettempdir()) / f"codex_test_{uuid.uuid4().hex[:8]}.txt"
         last_err = ""
         for k_num, k_val in test_list:
-            cmd = [exe, "exec", "--skip-git-repo-check", "--ephemeral", "-s", "read-only", "-o", str(out_file)]
+            cmd = [
+                exe, "exec", "--skip-git-repo-check", "--ephemeral", "-s", "read-only",
+                "-c", "notify=[]", "-c", "mcp_servers={}",
+                "-o", str(out_file),
+            ]
             if k_val:
                 safe_k = k_val.replace("\\", "\\\\").replace('"', '\\"')
                 cmd += ["-c", f'model_providers.OpenAI.experimental_bearer_token="{safe_k}"']
@@ -783,7 +842,7 @@ class LLMClient:
                     return True, f"Kết nối Codex CLI thành công! Phản hồi: {txt[:120]}"
                 last_err = (proc.stderr or proc.stdout or "codex error").strip()[-300:]
             except Exception as exc:
-                last_err = str(exc)
+                last_err = re.sub(r"sk-[A-Za-z0-9_-]{8,}", "sk-***", str(exc))
         return False, f"Tất cả key Codex CLI đều lỗi: {last_err}"
 
     @staticmethod

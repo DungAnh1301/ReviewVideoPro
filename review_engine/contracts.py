@@ -61,6 +61,86 @@ def find_lawyer_hedges(text: str) -> list[str]:
     return hits
 
 
+_TRAILER_CLICHE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bcoming\s+up\s*:", re.I),
+    re.compile(r"\b(?:is|was)\s+(?:only|just)\s+the\s+trailer\b", re.I),
+    re.compile(r"\b(?:we\s+need\s+to|let['’]s|time\s+to)\s+rewind(?:\s+a\s+little)?\b", re.I),
+    re.compile(r"\bbelieve\s+it\s+or\s+not,\s+this\s+started\b", re.I),
+    re.compile(r"(?:đây\s+mới\s+chỉ\s+là\s+màn\s+dạo\s+đầu|cần\s+tua\s+ngược\s+lại\s+một\s+chút)", re.I),
+)
+
+_VERBAL_TIC_WORDS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("apparently", re.compile(r"\bapparently\b", re.I)),
+    ("officially", re.compile(r"\bofficially\b", re.I)),
+    ("literally", re.compile(r"\bliterally\b", re.I)),
+)
+
+_OFFICE_MODE_METAPHOR_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\b(?:economy|airplane|silent|battery)\s+mode\b", re.I),
+    re.compile(r"\bcustomer\s+(?:service|feedback|satisfaction(?:\s+survey)?)\b", re.I),
+    re.compile(r"\b(?:drama|expression|facial-expression)\s+(?:budget|department)\b", re.I),
+    re.compile(r"\b(?:service\s+desk|prevention\s+committee|selection\s+menu|work\s+schedule)\b", re.I),
+)
+
+
+def find_trailer_cliches(text: str) -> list[str]:
+    """Detect staller TV-presenter trailer lines ('Coming up:', 'is only the trailer', 'need to rewind')."""
+    if not text:
+        return []
+    hits: list[str] = []
+    for pat in _TRAILER_CLICHE_PATTERNS:
+        for m in pat.finditer(text):
+            val = m.group(0).strip()
+            if val and val not in hits:
+                hits.append(val)
+    return hits
+
+
+def find_verbal_tics(beats: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Detect overused AI verbal tics ('apparently' >1x) and repetitive corporate/phone-mode metaphors (>2x total)."""
+    issues: list[dict[str, Any]] = []
+    if not beats:
+        return issues
+
+    # 1. Trailer clichés on any beat (especially B01/B02)
+    for idx, b in enumerate(beats, start=1):
+        if not isinstance(b, dict):
+            continue
+        bid = b.get("beat_id", idx)
+        txt = str(b.get("narration") or "")
+        tc = find_trailer_cliches(txt)
+        if tc:
+            issues.append({"beat_id": bid, "type": "trailer_cliche", "matches": tc})
+
+    # 2. Overused filler adverbs (allow at most 1 across entire script)
+    for word_label, pat in _VERBAL_TIC_WORDS:
+        hit_bids: list[Any] = []
+        for idx, b in enumerate(beats, start=1):
+            if not isinstance(b, dict):
+                continue
+            txt = str(b.get("narration") or "")
+            if pat.search(txt):
+                hit_bids.append(b.get("beat_id", idx))
+        if len(hit_bids) > 1:
+            for extra_bid in hit_bids[1:]:
+                issues.append({"beat_id": extra_bid, "type": "overused_tic", "matches": [word_label]})
+
+    # 3. Overused office / phone-mode joke template (allow at most 2 across entire script)
+    metaphor_hits: list[tuple[Any, str]] = []
+    for idx, b in enumerate(beats, start=1):
+        if not isinstance(b, dict):
+            continue
+        txt = str(b.get("narration") or "")
+        for mpat in _OFFICE_MODE_METAPHOR_PATTERNS:
+            for m in mpat.finditer(txt):
+                metaphor_hits.append((b.get("beat_id", idx), m.group(0).strip()))
+    if len(metaphor_hits) > 2:
+        for extra_bid, phrase in metaphor_hits[2:]:
+            issues.append({"beat_id": extra_bid, "type": "repetitive_office_metaphor", "matches": [phrase]})
+
+    return issues
+
+
 def find_meta_leakage(text: str) -> list[str]:
     """Return all matched meta-process leakage phrases found in a narration string."""
     if not text:

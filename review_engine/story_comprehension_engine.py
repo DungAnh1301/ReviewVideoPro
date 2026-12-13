@@ -10,6 +10,7 @@ Automatically supports both:
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import logging
@@ -22,6 +23,16 @@ from core.config_manager import atomic_write_json
 from review_engine.llm_client import LLMClient
 
 logger = logging.getLogger("StoryComprehension")
+
+SANITIZER_VERSION = 2
+JUNK_KEYWORDS = (
+    "logo", "intro card", "title card", "outro", "end screen", "end-screen",
+    "subscribe", "sponsor", "quảng cáo", "advertisement", "promo", "qr code",
+    "watermark", "credits", "credit roll", "follow us", "instagram", "tiktok handle",
+    "channel bumper", "chào kênh", "màn hình chữ", "màn hình kết thúc",
+    "due to graphic content", "watch this part at", "watch full video at",
+    "uncensored version", "patreon", "website card", "link in bio",
+)
 
 
 def parse_srt_cues(srt_path: str | Path) -> list[dict[str, Any]]:
@@ -496,8 +507,14 @@ HÃY TỔNG HỢP THÀNH 1 STORY BIBLE THỐNG NHẤT ĐÚNG SCHEMA:
         lang_tag = (language or "en").strip().lower().replace("-", "_")
         mode_tag = (mode_override or "auto").strip().lower()
         out_file = job_path / f"comprehension_v3_{lang_tag}.json"
+        raw_file = job_path / f"comprehension_raw_{lang_tag}.json"
         cues = parse_srt_cues(srt_path) if srt_path else []
         tx_fp = _transcript_fingerprint(cues, source_title)
+        eff_mode = (
+            mode_override.lower()
+            if mode_override and mode_override.lower() in ("chronological", "non_linear")
+            else str(shot_catalog.get("detected_mode") or "chronological")
+        )
         if out_file.is_file() and not force:
             try:
                 cached = json.loads(out_file.read_text(encoding="utf-8"))
@@ -509,17 +526,35 @@ HÃY TỔNG HỢP THÀNH 1 STORY BIBLE THỐNG NHẤT ĐÚNG SCHEMA:
                     and cached.get("shot_groups")
                     and cached.get("content_profile")
                 ):
+                    if int(cached.get("sanitizer_version") or 0) != SANITIZER_VERSION:
+                        raw_src = (
+                            json.loads(raw_file.read_text(encoding="utf-8"))
+                            if raw_file.is_file()
+                            else copy.deepcopy(cached)
+                        )
+                        refreshed = self._sanitize(
+                            raw_src,
+                            shot_catalog,
+                            eff_mode,
+                            cues=cues,
+                            story_bible=cached.get("story_bible"),
+                        )
+                        refreshed["language"] = lang_tag
+                        refreshed["mode_override"] = mode_tag
+                        refreshed["transcript_fingerprint"] = tx_fp
+                        atomic_write_json(out_file, refreshed)
+                        logger.info(
+                            "♻️ Đã làm sạch lại cache %s theo bộ lọc mới (v%d).",
+                            out_file.name,
+                            SANITIZER_VERSION,
+                        )
+                        return refreshed
                     logger.info("♻️ Tái sử dụng kết quả Pass 0.5 + Pass 1 (%s).", out_file.name)
                     return cached
             except Exception:
                 pass
 
         dur = max(10.0, float(video_duration_sec or 0.0))
-        eff_mode = (
-            mode_override.lower()
-            if mode_override and mode_override.lower() in ("chronological", "non_linear")
-            else str(shot_catalog.get("detected_mode") or "chronological")
-        )
         sheets_dir = str(shot_catalog.get("sheets_dir") or "")
 
         # Pass 0.5 (Text-only): Deep Story & Transcript Analyst BEFORE Vision
@@ -650,6 +685,7 @@ YÊU CẦU BẮT BUỘC:
             sheets_dir=sheets_dir,
             prefer_tier=("medium" if eff_mode == "non_linear" else "low"),
         )
+        atomic_write_json(raw_file, raw)
         sanitized = self._sanitize(raw, shot_catalog, eff_mode, cues=cues, story_bible=story_bible)
         sanitized["language"] = lang_tag
         sanitized["mode_override"] = mode_tag
@@ -672,8 +708,9 @@ YÊU CẦU BẮT BUỘC:
         cues: list[dict[str, Any]] | None = None,
         story_bible: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        data = copy.deepcopy(data) if isinstance(data, dict) else {}
         cues = cues or []
-        story_bible = story_bible if isinstance(story_bible, dict) else {}
+        story_bible = copy.deepcopy(story_bible) if isinstance(story_bible, dict) else {}
         valid_ids = {s["shot_id"]: s for s in (shot_catalog.get("shots") or []) if s.get("usable")}
         prof = data.get("content_profile") if isinstance(data.get("content_profile"), dict) else {}
         if story_bible:
@@ -711,15 +748,6 @@ YÊU CẦU BẮT BUỘC:
                 len(valid_ids),
             )
 
-        junk_keywords = (
-            "logo", "intro card", "title card", "outro", "end screen", "end-screen",
-            "subscribe", "sponsor", "quảng cáo", "advertisement", "promo", "qr code",
-            "watermark", "credits", "credit roll", "follow us", "instagram", "tiktok handle",
-            "channel bumper", "chào kênh", "màn hình chữ", "màn hình kết thúc",
-            "due to graphic content", "watch this part at", "watch full video at",
-            "uncensored version", "patreon", "website card", "link in bio",
-        )
-
         groups_in = data.get("shot_groups") if isinstance(data.get("shot_groups"), list) else []
         clean_groups: list[dict[str, Any]] = []
         for idx, g in enumerate(groups_in, start=1):
@@ -728,7 +756,7 @@ YÊU CẦU BẮT BUỘC:
             vis_txt = str(g.get("visual_summary") or "")
             story_txt = str(g.get("story_meaning") or "")
             blob = f"{vis_txt} {story_txt}".lower()
-            is_junk = bool(g.get("is_junk_or_promo")) or any(kw in blob for kw in junk_keywords)
+            is_junk = bool(g.get("is_junk_or_promo")) or any(kw in blob for kw in JUNK_KEYWORDS)
             raw_sids = [sid for sid in (g.get("shot_ids") or []) if sid in valid_ids]
             if is_junk:
                 unusable_set.update(raw_sids)
@@ -752,6 +780,8 @@ YÊU CẦU BẮT BUỘC:
             g_start = round(min(starts), 2)
             g_end = round(max(ends), 2)
             dlg_snip = extract_dialogue_snippets(cues, g_start, g_end, max_chars=220) if cues else ""
+            raw_pz = str(g.get("peak_zone") or "").strip().lower()
+            p_zone = raw_pz if raw_pz in ("early", "middle", "late") else ("late" if v_role == "reaction" else "middle")
             clean_groups.append({
                 "group_id": len(clean_groups) + 1,
                 "shot_ids": sids,
@@ -761,6 +791,7 @@ YÊU CẦU BẮT BUỘC:
                 "visual_summary": vis_txt,
                 "story_meaning": story_txt,
                 "visual_role": v_role,
+                "peak_zone": p_zone,
                 "human_hook_detail": str(g.get("human_hook_detail") or "").strip()[:160],
                 "dialogue_snippets": dlg_snip,
                 "visual_appeal": v_app,
@@ -817,6 +848,7 @@ YÊU CẦU BẮT BUỘC:
 
         return {
             "schema_version": 3,
+            "sanitizer_version": SANITIZER_VERSION,
             "duration_sec": shot_catalog.get("duration_sec", 0.0),
             "narrative_mode": prof["narrative_mode"],
             "content_profile": prof,
@@ -1108,6 +1140,8 @@ TRẢ VỀ JSON ĐÚNG SCHEMA (bắt buộc có đủ các khóa {keys_list}):
         s_dir = Path(packed_sheets_dir)
         lang_tag = (language or "en").strip().lower().replace("-", "_")
         cache_file = c_dir / f"merged_comprehension_packed_{lang_tag}.json"
+        raw_cache_file = c_dir / f"merged_comprehension_raw_{lang_tag}.json"
+        total_dur = float(merged_catalog.get("duration_sec") or 0.0)
 
         if cache_file.is_file() and not force:
             try:
@@ -1117,6 +1151,26 @@ TRẢ VỀ JSON ĐÚNG SCHEMA (bắt buộc có đủ các khóa {keys_list}):
                     and cached.get("shot_groups")
                     and cached.get("content_profile")
                 ):
+                    if int(cached.get("sanitizer_version") or 0) != SANITIZER_VERSION:
+                        raw_src = (
+                            json.loads(raw_cache_file.read_text(encoding="utf-8"))
+                            if raw_cache_file.is_file()
+                            else copy.deepcopy(cached)
+                        )
+                        refreshed = self._sanitize_packed_multi(
+                            raw_src,
+                            merged_catalog=merged_catalog,
+                            source_meta_list=source_meta_list,
+                            total_dur=total_dur,
+                        )
+                        atomic_write_json(cache_file, refreshed)
+                        atomic_write_json(c_dir / "merged_comprehension.json", refreshed)
+                        logger.info(
+                            "♻️ [Packed Pass 1] Đã làm sạch lại cache %s (v%d).",
+                            cache_file.name,
+                            SANITIZER_VERSION,
+                        )
+                        return refreshed
                     logger.info("♻️ [Packed Pass 1] Tái sử dụng %s (0 token).", cache_file.name)
                     return cached
             except Exception:
@@ -1124,7 +1178,6 @@ TRẢ VỀ JSON ĐÚNG SCHEMA (bắt buộc có đủ các khóa {keys_list}):
 
         n_vids = len(source_meta_list)
         sheet_files = sorted(s_dir.glob("shot_sheet_*.jpg"))
-        total_dur = float(merged_catalog.get("duration_sec") or 0.0)
 
         sys_p = (
             "Bạn là Chuyên gia Phân tích Hình ảnh Video Tổng hợp (Shot-First Multi-Video Vision).\n"
@@ -1279,18 +1332,51 @@ TRẢ VỀ ĐÚNG 1 JSON GỌN NHẸ:
             if isinstance(part.get("shot_groups"), list):
                 raw["shot_groups"].extend(part["shot_groups"])
 
-        # Sanitize & guarantee 100% prefix-pure chronological groups across V1..Vn
+        atomic_write_json(raw_cache_file, raw)
+        result = self._sanitize_packed_multi(
+            raw,
+            merged_catalog=merged_catalog,
+            source_meta_list=source_meta_list,
+            total_dur=total_dur,
+        )
+        atomic_write_json(cache_file, result)
+        atomic_write_json(c_dir / "merged_comprehension.json", result)
+        logger.info(
+            "✅ [Packed Pass 1] Hoàn tất phân tích %d video (%d lô Vision medium): %d nhóm cảnh sạch (V1→V%d).",
+            n_vids,
+            len(raw_responses),
+            len(result.get("shot_groups") or []),
+            n_vids,
+        )
+        return result
+
+    @staticmethod
+    def _sanitize_packed_multi(
+        raw: dict[str, Any],
+        merged_catalog: dict[str, Any],
+        source_meta_list: list[dict[str, Any]],
+        total_dur: float,
+    ) -> dict[str, Any]:
+        """Deterministic, idempotent sanitizer for multi-video packed comprehension."""
+        raw = copy.deepcopy(raw) if isinstance(raw, dict) else {}
+        n_vids = len(source_meta_list)
         all_usable = {s["shot_id"]: s for s in (merged_catalog.get("shots") or []) if s.get("usable")}
-        prof = raw.get("content_profile") if isinstance(raw, dict) and isinstance(raw.get("content_profile"), dict) else {}
+        prof = raw.get("content_profile") if isinstance(raw.get("content_profile"), dict) else {}
         unusable_set = {sid for sid in (prof.get("unusable_shot_ids") or []) if sid in all_usable}
 
-        raw_groups = raw.get("shot_groups") if isinstance(raw, dict) and isinstance(raw.get("shot_groups"), list) else []
+        raw_groups = raw.get("shot_groups") if isinstance(raw.get("shot_groups"), list) else []
         clean_groups: list[dict[str, Any]] = []
         covered_vids: set[int] = set()
         title_by_idx = {m["order"]: m["title"][:60] for m in source_meta_list}
 
         for g in raw_groups:
-            if not isinstance(g, dict) or g.get("is_junk_or_promo"):
+            if not isinstance(g, dict):
+                continue
+            vis_raw = str(g.get("visual_summary") or "")
+            story_raw = str(g.get("story_meaning") or "")
+            blob = f"{vis_raw} {story_raw}".lower()
+            if bool(g.get("is_junk_or_promo")) or any(kw in blob for kw in JUNK_KEYWORDS):
+                unusable_set.update(sid for sid in (g.get("shot_ids") or []) if sid in all_usable)
                 continue
             sids = [sid for sid in (g.get("shot_ids") or []) if sid in all_usable and sid not in unusable_set]
             if not sids:
@@ -1447,6 +1533,7 @@ TRẢ VỀ ĐÚNG 1 JSON GỌN NHẸ:
 
         result = {
             "schema_version": 4,
+            "sanitizer_version": SANITIZER_VERSION,
             "duration_sec": round(total_dur, 2),
             "narrative_mode": "multi_compilation",
             "content_profile": merged_prof,
@@ -1459,13 +1546,4 @@ TRẢ VỀ ĐÚNG 1 JSON GỌN NHẸ:
                 "sources": source_summaries,
             },
         }
-        atomic_write_json(cache_file, result)
-        atomic_write_json(c_dir / "merged_comprehension.json", result)
-        logger.info(
-            "✅ [Packed Pass 1] Hoàn tất phân tích %d video (%d lô Vision medium): %d nhóm cảnh sạch (V1→V%d).",
-            n_vids,
-            len(raw_responses),
-            len(clean_groups),
-            n_vids,
-        )
         return result

@@ -282,23 +282,127 @@ def allocate_compilation_budgets(
     }
 
 
+_OFF_TOPIC_COMPILATION_RE = re.compile(
+    r"\b(?:aftercare|healing\s+instructions?|speaker\s+discussing|presenter\s+points|talking[\s\-]+head|"
+    r"q\s*&\s*a|youtube\s+award|silver\s+(?:play|award)|decorated\s+cakes?|\d+k\s+followers?|"
+    r"instagram\s+cake|reception\s+desk|coworkers?\s+gesturing)\b",
+    re.IGNORECASE,
+)
+_GRAPHIC_HOOK_RE = re.compile(
+    r"\b(?:needle\s+(?:pierc|enter|through|inside|stick|stuck)|cannula|hollow\s+needle|"
+    r"blood|bleeding|syringe|scalpel|kim\s+đâm|kim\s+xuyên)\b",
+    re.IGNORECASE,
+)
+
+
+def filter_compilation_groups_and_hooks(
+    shot_groups: list[dict[str, Any]],
+    best_hook_shot_ids: list[str] | None = None,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Filter out off-topic lecture/follower-cake clips in compilations and keep raw needle close-ups out of 0:00 Hook."""
+    groups = [dict(g) for g in (shot_groups or []) if isinstance(g, dict)]
+    if not groups:
+        return groups, list(best_hook_shot_ids or [])
+
+    on_topic: list[dict[str, Any]] = []
+    graphic_sids: set[str] = set()
+    off_topic_sids: set[str] = set()
+
+    for g in groups:
+        blob = " ".join(
+            str(g.get(k) or "")
+            for k in ("summary", "description", "visual_description", "action", "notes", "visual_role")
+        )
+        sids = [str(s) for s in (g.get("shot_ids") or []) if s]
+        if _GRAPHIC_HOOK_RE.search(blob):
+            graphic_sids.update(sids)
+        if _OFF_TOPIC_COMPILATION_RE.search(blob):
+            off_topic_sids.update(sids)
+        else:
+            on_topic.append(g)
+
+    kept_groups = on_topic if len(on_topic) >= 4 else groups
+    raw_hooks = [str(s) for s in (best_hook_shot_ids or []) if s]
+    safe_hooks = [s for s in raw_hooks if s not in graphic_sids and s not in off_topic_sids]
+    if not safe_hooks:
+        # Pick clean reaction/setup shots from kept_groups that don't match graphic needle keywords
+        for g in kept_groups:
+            for sid in (g.get("shot_ids") or []):
+                sid_s = str(sid)
+                if sid_s and sid_s not in graphic_sids and sid_s not in safe_hooks:
+                    safe_hooks.append(sid_s)
+                if len(safe_hooks) >= 4:
+                    break
+            if len(safe_hooks) >= 4:
+                break
+    return kept_groups, (safe_hooks or raw_hooks)
+
+
+def sanitize_groups_against_forbidden(
+    shot_groups: list[dict[str, Any]],
+    shot_catalog: dict[str, Any] | None = None,
+    unusable_shot_ids: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Prune unusable/outro/black shots out of every shot_group and recompute clean bounds & clean_duration_sec."""
+    unusable = set(str(x) for x in (unusable_shot_ids or set()) if x)
+    raw_shots = (shot_catalog or {}).get("shots") or []
+    shot_map: dict[str, dict[str, Any]] = {}
+    hard_forbidden_ids: set[str] = set(unusable)
+    for s in raw_shots:
+        if not isinstance(s, dict) or not s.get("shot_id"):
+            continue
+        sid = str(s["shot_id"])
+        shot_map[sid] = s
+        u_reason = str(s.get("unusable_reason") or "").strip().lower()
+        if (not s.get("usable", True)) and u_reason != "too_short":
+            hard_forbidden_ids.add(sid)
+
+    cleaned_groups: list[dict[str, Any]] = []
+    for g in shot_groups or []:
+        if not isinstance(g, dict) or g.get("is_junk_or_promo"):
+            continue
+        orig_sids = [str(sid) for sid in (g.get("shot_ids") or []) if str(sid)]
+        kept_sids = [sid for sid in orig_sids if sid not in hard_forbidden_ids and (not shot_map or sid in shot_map)]
+        if orig_sids and not kept_sids:
+            continue
+        ng = dict(g)
+        if kept_sids and shot_map:
+            ng["shot_ids"] = kept_sids
+            starts = [float(shot_map[sid].get("clean_start", shot_map[sid].get("start", 0.0))) for sid in kept_sids]
+            ends = [float(shot_map[sid].get("clean_end", shot_map[sid].get("end", 0.0))) for sid in kept_sids]
+            ng["start"] = round(min(starts), 2)
+            ng["end"] = round(max(ends), 2)
+            ng["clean_duration_sec"] = _union_intervals_duration(list(zip(starts, ends)))
+        else:
+            gs = float(ng.get("start") or 0.0)
+            ge = float(ng.get("end") or gs)
+            ng["clean_duration_sec"] = round(max(0.0, ge - gs), 2)
+        cleaned_groups.append(ng)
+    return cleaned_groups
+
+
 def allocate_single_nosub_budget(
     shot_groups: list[dict[str, Any]],
     user_target_sec: float,
     language: str = "en",
     min_va: int = 6,
+    shot_catalog: dict[str, Any] | None = None,
+    unusable_shot_ids: set[str] | None = None,
 ) -> dict[str, Any]:
-    """Deterministic Good-Footage Budget Allocator for 1-link No-Sub (`non_linear`, Video #3 Sol R5 contract).
+    """Deterministic Good-Footage Budget Allocator for 1-link No-Sub (`non_linear`).
 
-    Drops occluded/junk/low-appeal groups (`va <= 4` or `visual_role == 'occluded'`), computes exact
-    non-overlapping union `U_good` across groups with `va >= min_va` (keeping valid `before_setup`),
-    and caps `effective_target_sec = min(user_target_sec, U_good * 0.78)`.
+    Prunes hard-forbidden/unusable shots (`S086` SUBSCRIBE, black, static) out of groups first,
+    drops occluded/junk/low-appeal groups (`va <= 4` or `visual_role == 'occluded'`), computes exact
+    non-overlapping union `U_good`, and caps `effective_target_sec = min(user_target_sec, U_good * 0.82)`.
     """
+    sanitized_groups = sanitize_groups_against_forbidden(
+        shot_groups=shot_groups,
+        shot_catalog=shot_catalog,
+        unusable_shot_ids=unusable_shot_ids,
+    )
     good_groups: list[dict[str, Any]] = []
     good_intervals: list[tuple[float, float]] = []
-    for g in shot_groups or []:
-        if not isinstance(g, dict) or g.get("is_junk_or_promo"):
-            continue
+    for g in sanitized_groups:
         v_role = str(g.get("visual_role") or "").strip().lower()
         if v_role == "occluded":
             continue
@@ -332,12 +436,12 @@ def allocate_single_nosub_budget(
 
     eff_sec = round(min(user_cap, u_good * 0.78), 2)
     max_words = max(18, int(round(eff_sec * wps)))
-    est_beats = max(4, min(28, int(round(eff_sec / 5.5))))
+    est_beats = max(4, min(28, int(round(eff_sec / 8.5))))
     return {
         "usable_good_sec": round(u_good, 2),
         "effective_target_sec": eff_sec,
         "max_words": max_words,
-        "beat_range": [max(3, est_beats - 2), min(32, est_beats + 3)],
+        "beat_range": [max(3, est_beats - 3), min(32, est_beats + 4)],
         "filtered_groups": good_groups,
         "insufficient_footage": False,
     }

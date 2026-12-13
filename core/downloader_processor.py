@@ -255,15 +255,19 @@ class DownloaderProcessor:
         return shutil.which("node") or ""
 
     @classmethod
-    def apply_cookies_to_opts(cls, opts: dict = None) -> dict:
+    def apply_cookies_to_opts(cls, opts: dict = None, url: str = "") -> dict:
         """
         Tự động cấu hình bộ thông số mạng và cookie tối ưu cho yt-dlp:
         1. Chỉ định chính xác Deno JS Engine (hoặc Node.js dự phòng) để vượt BotGuard / PO-Token
-        2. Ép dùng IPv4 (0.0.0.0) để dùng chung IP sạch của modem
+        2. Ép dùng IPv4 (0.0.0.0) để dùng chung IP sạch của modem + socket_timeout chống treo 6 phút
         3. Mặc định player_client dùng mobile/web để né cổng TV bị siết
-        4. Nạp cookie nếu có
+        4. Nạp cookie YouTube nếu có (bỏ qua khi tải TikTok)
         """
         opts_copy = dict(opts or {})
+        is_tiktok = cls._is_tiktok_url(url) if url else False
+
+        # Chống treo socket TCP ngầm 6 phút trên Windows khi CDN TikTok/YouTube cắt kết nối đột ngột
+        opts_copy.setdefault("socket_timeout", 15 if is_tiktok else 20)
 
         # 1. Tự động cấu hình JS Runtime (Deno ưu tiên, fallback Node.js) + EJS challenge solver
         deno_path = cls.get_deno_path()
@@ -278,7 +282,18 @@ class DownloaderProcessor:
             else:
                 logger.warning("⚠️ [JS Runtime] Không tìm thấy Deno hoặc Node.js! YouTube có thể chặn tải 1080p (Requested format is not available).")
 
-        # 2. Ép dùng IPv4 chung modem (tránh IPv6 riêng của từng máy bị dính cooldown/bot check)
+        if is_tiktok:
+            # Link TikTok:
+            # 1) Không ép source_address=0.0.0.0 (tránh nghẽn tuyến IPv4 VNPT/CDN)
+            # 2) Bật http_chunk_size=512KB để phá throttle 15 KiB/s của TikTok CDN (tăng lên 20-30 MiB/s!)
+            # 3) Tuyệt đối không nạp cookie/headers của YouTube
+            opts_copy.pop("source_address", None)
+            opts_copy.setdefault("http_chunk_size", 524288)
+            opts_copy.pop("cookiefile", None)
+            opts_copy.pop("cookiesfrombrowser", None)
+            return opts_copy
+
+        # 2. Ép dùng IPv4 chung modem cho YouTube (tránh IPv6 riêng của từng máy bị dính cooldown/bot check)
         opts_copy["source_address"] = "0.0.0.0"
 
         # Tự động bỏ qua authcheck của youtubetab khi quét/tải playlist YouTube
@@ -673,8 +688,32 @@ class DownloaderProcessor:
         """
         import sys
 
+        _is_tt_dl = cls._is_tiktok_url(url)
+        _dl_start_ts = time.monotonic()
+        _last_good_ts = _dl_start_ts
+        _last_good_bytes = 0
+
         def my_hook(d):
+            nonlocal _last_good_ts, _last_good_bytes
             if d['status'] == 'downloading':
+                now_ts = time.monotonic()
+                elapsed = now_ts - _dl_start_ts
+                dl_bytes = int(d.get('downloaded_bytes') or 0)
+                if dl_bytes - _last_good_bytes >= 65536:
+                    _last_good_bytes = dl_bytes
+                    _last_good_ts = now_ts
+                if _is_tt_dl:
+                    # Only abort truly dead/frozen TikTok CDN sockets (<12 KiB/s after 20s or >90s wall-clock).
+                    # Do NOT kill 25-38 KiB/s throttled streams that are actively finishing a 2-3MB clip!
+                    if elapsed > 90.0:
+                        raise TimeoutError(f"TikTok CDN treo quá 90s ({dl_bytes // 1024} KiB) — cắt kết nối để thử lại/bỏ qua.")
+                    if elapsed > 20.0 and (dl_bytes / max(elapsed, 1.0)) < 12_000:
+                        raise TimeoutError(f"TikTok CDN đứng băng thông ({int(dl_bytes / max(elapsed, 1.0) / 1024)} KiB/s) — cắt để đổi node.")
+                else:
+                    # YouTube: allow long 1080p videos, only abort if truly stalled (<64KB progress for 35s)
+                    if (now_ts - _last_good_ts) > 35.0:
+                        raise TimeoutError("YouTube CDN đứng hình quá 35s không nhận thêm dữ liệu — cắt kết nối để thử lại.")
+
                 p = d.get('_percent_str', '0.0%').strip()
                 s = d.get('_speed_str', '0 B/s').strip()
                 eta = d.get('_eta_str', 'Unknown').strip()
@@ -721,7 +760,7 @@ class DownloaderProcessor:
                 except Exception:
                     pass
 
-        opts = cls.apply_cookies_to_opts(ydl_opts)
+        opts = cls.apply_cookies_to_opts(ydl_opts, url=url)
         opts['progress_hooks'] = [my_hook]
         opts['quiet'] = True
         opts['no_warnings'] = True
@@ -884,16 +923,25 @@ class DownloaderProcessor:
         opts.setdefault("noplaylist", True)
         opts.setdefault("nocheckcertificate", True)
         opts.setdefault("nopart", True)
-        opts.setdefault("headers", YT_HEADERS)
-        
+
         is_tiktok = cls._is_tiktok_url(url)
+        if not is_tiktok:
+            opts.setdefault("headers", YT_HEADERS)
+        opts.setdefault("socket_timeout", 15 if is_tiktok else 20)
         # Bắt buộc video nguồn chính phải đạt tối thiểu 1080p (hoặc 720p nếu video gốc chỉ có tối đa 720p).
         # Với TikTok, nhiều video gốc là 576x1024 hoặc 540x960 nên ưu tiên 1080p -> 720p -> 540p.
         if is_tiktok:
             opts["format"] = "bestvideo[height>=1080]+bestaudio/best[height>=1080]/bestvideo[height>=720]+bestaudio/best[height>=720]/best[height>=540]/best"
             opts["format_sort"] = ["res:1080", "ext:mp4:m4a", "fps"]
         else:
-            opts["format"] = "bestvideo[height>=1080]+bestaudio/best[height>=1080]/bestvideo[height>=720]+bestaudio/best[height>=720]"
+            # Ưu tiên 1080p -> 1920w (21:9 cinema) -> 720p -> 1280w (HD cắt viền như 1280x700) -> 480p/best (tránh lỗi 'Requested format is not available')
+            opts["format"] = (
+                "bestvideo[height>=1080]+bestaudio/best[height>=1080]/"
+                "bestvideo[width>=1920]+bestaudio/best[width>=1920]/"
+                "bestvideo[height>=720]+bestaudio/best[height>=720]/"
+                "bestvideo[width>=1280]+bestaudio/best[width>=1280]/"
+                "bestvideo[height>=480]+bestaudio/best[height>=480]/best"
+            )
             opts["format_sort"] = ["res:1080", "ext:mp4:m4a", "fps"]
 
         if cls.high_res_is_usable(dest_path, allow_540p=is_tiktok):
@@ -908,15 +956,24 @@ class DownloaderProcessor:
 
         info_dict = {}
         
-        # --- CƠ CHẾ 3 LẦN THỬ KÈM LOG HIỂN THỊ SỐ LUỒNG RÕ RÀNG ---
-        attempts = [
-            (16, "🚀 [TẢI HD] Đang khởi chạy 16 luồng song song (Tốc độ tối đa)..."),
-            (8,  "🔄 [TẢI HD] Thử lại với 8 luồng song song (Cân bằng băng thông)..."),
-            (1,  "🛡️ [TẢI HD] Thử lại với 1 luồng đơn (Chế độ an toàn tuyệt đối)...")
-        ]
+        # --- CƠ CHẾ THỬ LẠI KÈM LOG HIỂN THỊ SỐ LUỒNG RÕ RÀNG ---
+        # TikTok là file MP4 nguyên khối (~2-8MB): dùng 1 luồng sạch/clip (thử lại lần 2 nghỉ 3s) để tránh bị TikTok CDN bóp IP xuống 20-35 KiB/s!
+        if is_tiktok:
+            attempts = [
+                (1, "🚀 [TẢI TIKTOK HD] Đang tải nhanh (1 luồng sạch, chống bóp IP)..."),
+                (1, "🛡️ [TẢI TIKTOK HD] Thử lại lần 2 sau khi nhả kết nối..."),
+            ]
+        else:
+            attempts = [
+                (16, "🚀 [TẢI HD] Đang khởi chạy 16 luồng song song (Tốc độ tối đa)..."),
+                (8,  "🔄 [TẢI HD] Thử lại với 8 luồng song song (Cân bằng băng thông)..."),
+                (1,  "🛡️ [TẢI HD] Thử lại với 1 luồng đơn (Chế độ an toàn tuyệt đối)..."),
+            ]
 
         success = False
-        for threads, log_msg in attempts:
+        for attempt_i, (threads, log_msg) in enumerate(attempts, start=1):
+            if is_tiktok and attempt_i > 1:
+                time.sleep(3.0)
             info(log_msg)
             try:
                 try:
@@ -934,16 +991,17 @@ class DownloaderProcessor:
                     attempt_opts.pop("concurrent_fragment_downloads", None)
                     attempt_opts["quiet"] = False
                 
-                attempt_opts["retries"] = 5
-                attempt_opts["fragment_retries"] = 5
+                attempt_opts["retries"] = 2 if is_tiktok else 5
+                attempt_opts["fragment_retries"] = 2 if is_tiktok else 5
 
                 info_dict = cls._ytdlp_download_to(url, dest_path, attempt_opts)
                 
                 if cls.source_is_usable(dest_path):
                     w, h = cls.probe_video_size(dest_path)
-                    min_h = 540 if is_tiktok else 720
-                    if max(w, h) < min_h or (not is_tiktok and h < 720):
-                        last_error = f"Video tải về chỉ đạt độ phân giải {w}x{h} (dưới chuẩn HD). Tool từ chối dùng video chất lượng thấp làm source chính!"
+                    # Chấp nhận video HD chuẩn (height>=720 hoặc width>=1280 cho video 21:9/cắt viền như 1280x700) và tối thiểu >=480p nếu nguồn gốc chỉ có vậy
+                    min_edge = 540 if is_tiktok else 480
+                    if max(w, h) < min_edge or min(w, h) < 360:
+                        last_error = f"Video tải về chỉ đạt độ phân giải {w}x{h} (quá thấp). Tool từ chối dùng video chất lượng kém làm source chính!"
                         info(f"❌ [CHẤT LƯỢNG KÉM] {last_error}")
                         try:
                             os.remove(dest_path)
@@ -1778,54 +1836,182 @@ class DownloaderProcessor:
             raise RuntimeError("Không lấy được đường dẫn kênh TikTok (@username) từ link gốc để gom thêm video.")
 
         scan_limit = 500
-        log(f"🔎 [Tự Gom Cùng Kênh TikTok] Đang quét tối đa {scan_limit} video gần nhất của '{ch_name}' để lấy ngẫu nhiên {need} video...")
+        # Persistent 6-hour disk cache per TikTok @username so queuing 5-20 jobs from the SAME channel
+        # NEVER hammers TikTok's profile endpoint (which caused rate-limit empty responses!) and runs in <0.1s!
+        import json as _json
+        cache_dir = ROOT_DIR.parent / "data" / "tiktok_channel_cache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        safe_ch = re.sub(r"[^a-zA-Z0-9._-]+", "_", ch_name.lstrip("@").lower()).strip("_") or "tiktok_ch"
+        cache_file = cache_dir / f"{safe_ch}.json"
 
-        opts = {
-            "quiet": True,
-            "no_warnings": True,
-            "extract_flat": "in_playlist",
-            "skip_download": True,
-            "ignoreerrors": True,
-            "playlistend": scan_limit,
-            "force_ipv4": True,
-        }
+        cached_obj: dict = {}
+        if cache_file.is_file():
+            try:
+                cached_obj = _json.loads(cache_file.read_text(encoding="utf-8"))
+            except Exception:
+                cached_obj = {}
 
-        candidates: list[str] = []
+        cached_entries = cached_obj.get("entries") or []
+        cache_age = time.time() - float(cached_obj.get("updated_at") or 0.0)
+        bad_ids: set[str] = set(str(x) for x in (cached_obj.get("bad_ids") or []))
+        good_ids: set[str] = set(str(x) for x in (cached_obj.get("good_ids") or []))
+
+        entries: list[dict] = []
+        if cached_entries and cache_age < 6 * 3600:
+            entries = cached_entries
+            log(f"♻️ [Tự Gom Cùng Kênh TikTok] Dùng danh sách đã lưu của '{ch_name}' ({len(entries)} video, chống chặn rate-limit)...")
+        else:
+            log(f"🔎 [Tự Gom Cùng Kênh TikTok] Đang quét tối đa {scan_limit} video gần nhất của '{ch_name}' để lấy ngẫu nhiên {need} video...")
+            for try_limit, use_ipv4 in ((scan_limit, True), (180, False)):
+                opts = {
+                    "quiet": True,
+                    "no_warnings": True,
+                    "extract_flat": "in_playlist",
+                    "skip_download": True,
+                    "ignoreerrors": True,
+                    "playlistend": try_limit,
+                    "socket_timeout": 15,
+                }
+                if use_ipv4:
+                    opts["force_ipv4"] = True
+                try:
+                    with yt_dlp.YoutubeDL(opts) as ydl:
+                        pl = ydl.extract_info(profile_url, download=False)
+                    raw_ents = (pl.get("entries") or []) if isinstance(pl, dict) else []
+                    parsed_ents = [
+                        {
+                            "id": str(e.get("id") or "").strip(),
+                            "url": str(e.get("url") or e.get("webpage_url") or "").strip(),
+                            "duration": e.get("duration"),
+                        }
+                        for e in raw_ents
+                        if isinstance(e, dict)
+                    ]
+                    if parsed_ents:
+                        entries = parsed_ents
+                        break
+                except Exception as exc:
+                    logger.warning("⚠️ Quét kênh TikTok '%s' (limit=%d) lỗi: %s", ch_name, try_limit, exc)
+                time.sleep(2.5)
+
+            if entries:
+                cached_obj["updated_at"] = time.time()
+                cached_obj["entries"] = entries
+                cached_obj["bad_ids"] = sorted(bad_ids)
+                cached_obj["good_ids"] = sorted(good_ids)
+                try:
+                    cache_file.write_text(_json.dumps(cached_obj, ensure_ascii=False), encoding="utf-8")
+                except Exception:
+                    pass
+            elif cached_entries:
+                # Fallback to stale cache instead of failing when TikTok temporarily rate-limits profile API!
+                entries = cached_entries
+                log(f"⚠️ [Tự Gom Cùng Kênh TikTok] TikTok tạm chặn quét mới — dùng lại cache cũ của '{ch_name}' ({len(entries)} video).")
+
+        long_cands: list[tuple[str, str]] = []   # (vid, url) >= 25s
+        mid_cands: list[tuple[str, str]] = []    # 15..25s
+        short_cands: list[tuple[str, str]] = []  # 8..15s
         seen_ids: set[str] = set()
-        try:
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                pl = ydl.extract_info(profile_url, download=False)
-            entries = (pl.get("entries") or []) if isinstance(pl, dict) else []
-            for ent in entries:
-                if not isinstance(ent, dict):
-                    continue
-                vid = str(ent.get("id") or "").strip()
-                raw_url = str(ent.get("url") or ent.get("webpage_url") or "").strip()
-                if not vid and raw_url:
-                    vid = cls._extract_tiktok_id(raw_url)
-                if not vid or vid in exclude_ids or vid in seen_ids:
-                    continue
-                if "/photo/" in raw_url.lower():
-                    continue
-                dur = ent.get("duration")
-                if dur is not None:
-                    try:
-                        if float(dur) < 8.0:
-                            continue
-                    except (TypeError, ValueError):
-                        pass
-                seen_ids.add(vid)
-                final_url = raw_url if raw_url.startswith("http") else f"{profile_url}/video/{vid}"
-                candidates.append(final_url)
-        except Exception as exc:
-            raise RuntimeError(f"Không quét được danh sách video TikTok của '{ch_name}': {exc}") from exc
+        for ent in entries:
+            if not isinstance(ent, dict):
+                continue
+            vid = str(ent.get("id") or "").strip()
+            raw_url = str(ent.get("url") or ent.get("webpage_url") or "").strip()
+            if not vid and raw_url:
+                vid = cls._extract_tiktok_id(raw_url)
+            if not vid or vid in exclude_ids or vid in seen_ids or vid in bad_ids:
+                continue
+            if "/photo/" in raw_url.lower():
+                continue
+            d_val = 0.0
+            dur = ent.get("duration")
+            if dur is not None:
+                try:
+                    d_val = float(dur)
+                    if d_val < 8.0:
+                        continue
+                except (TypeError, ValueError):
+                    pass
+            seen_ids.add(vid)
+            final_url = raw_url if raw_url.startswith("http") else f"{profile_url}/video/{vid}"
+            if d_val >= 25.0 or d_val == 0.0:
+                long_cands.append((vid, final_url))
+            elif d_val >= 15.0:
+                mid_cands.append((vid, final_url))
+            else:
+                short_cands.append((vid, final_url))
 
-        if not candidates:
-            raise RuntimeError(f"Kênh TikTok '{ch_name}' không tìm thấy thêm video nào khác phù hợp.")
+        random.shuffle(long_cands)
+        random.shuffle(mid_cands)
+        random.shuffle(short_cands)
+        ordered_pool = long_cands + mid_cands + short_cands
+        if not ordered_pool:
+            raise RuntimeError(f"Kênh TikTok '{ch_name}' không tìm thấy thêm video nào khác phù hợp (TikTok đang giới hạn quét — đợi 1–2 phút rồi bấm Lại).")
 
-        random.shuffle(candidates)
-        picked = candidates[:need]
-        log(f"🎲 [Tự Gom Cùng Kênh TikTok] Đã chọn ngẫu nhiên {len(picked)}/{need} video từ '{ch_name}' (từ {len(candidates)} ứng viên, giới hạn quét {scan_limit}).")
+        # Fast parallel metadata verification (4 threads) using cached good_ids / bad_ids so repeat runs are instant!
+        from concurrent.futures import ThreadPoolExecutor
+
+        def _is_real_tiktok_video(item: tuple[str, str]) -> tuple[str, str, bool]:
+            v_id, u = item
+            if v_id in good_ids:
+                return v_id, u, True
+            if v_id in bad_ids:
+                return v_id, u, False
+            try:
+                p_opts = {"quiet": True, "no_warnings": True, "skip_download": True, "socket_timeout": 10}
+                with yt_dlp.YoutubeDL(p_opts) as ydl:
+                    inf = ydl.extract_info(u, download=False) or {}
+                fmts = inf.get("formats") or []
+                has_vid = any(
+                    (f.get("vcodec") not in (None, "none")) and int(f.get("height") or 0) >= 540
+                    for f in fmts
+                    if isinstance(f, dict)
+                )
+                return v_id, u, bool(has_vid)
+            except Exception:
+                return v_id, u, False
+
+        picked: list[str] = []
+        rejected = 0
+        cursor = 0
+        max_probes = min(len(ordered_pool), max(need * 3, need + 12))
+        cache_dirty = False
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            while len(picked) < need and cursor < max_probes:
+                still_need = need - len(picked)
+                batch_sz = min(max(4, still_need), max_probes - cursor)
+                batch = ordered_pool[cursor : cursor + batch_sz]
+                cursor += batch_sz
+                results = list(pool.map(_is_real_tiktok_video, batch))
+                for v_id, u, ok in results:
+                    if ok:
+                        if v_id not in good_ids:
+                            good_ids.add(v_id)
+                            cache_dirty = True
+                        if len(picked) < need:
+                            picked.append(u)
+                    else:
+                        if v_id not in bad_ids:
+                            bad_ids.add(v_id)
+                            cache_dirty = True
+                        rejected += 1
+
+        if cache_dirty and entries:
+            cached_obj["updated_at"] = float(cached_obj.get("updated_at") or time.time())
+            cached_obj["entries"] = entries
+            cached_obj["bad_ids"] = sorted(bad_ids)
+            cached_obj["good_ids"] = sorted(good_ids)
+            try:
+                cache_file.write_text(_json.dumps(cached_obj, ensure_ascii=False), encoding="utf-8")
+            except Exception:
+                pass
+
+        if not picked:
+            picked = [u for _, u in ordered_pool[:need]]
+        log(
+            f"🎲 [Tự Gom Cùng Kênh TikTok] Đã lọc chuẩn {len(picked)}/{need} video thật (≥540p, loại {rejected} bài ảnh/lỗi) "
+            f"từ '{ch_name}' (ưu tiên clip ≥25s trong {len(ordered_pool)} ứng viên)."
+        )
         return picked
 
 

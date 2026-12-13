@@ -49,15 +49,17 @@ import core  # noqa: E402
 from core import hardware_manager  # noqa: E402
 from core.antigravity_processor import AntigravityProcessor  # noqa: E402
 from core.batch_queue import JobQueue  # noqa: E402
+from core.channel_avatar import detect_source_platform, fetch_channel_info_and_avatar  # noqa: E402
 from core.config_manager import DATA_DIR, OUTPUT_DIR, load_config, save_config  # noqa: E402
 from core.voice_engine import VoiceEngine, list_capcut_voices  # noqa: E402
 from review_engine.capcut_draft_exporter import default_capcut_drafts_dir, scan_capcut_draft_folders  # noqa: E402
 from review_engine.pipeline import ReviewPipeline  # noqa: E402
 from studios.frame_studio import FrameStudioDialog, format_frame_summary, normalize_frame_transform  # noqa: E402
 
-from PySide6.QtCore import Qt, QThread, QTimer, Signal  # noqa: E402
-from PySide6.QtGui import QFont, QIcon  # noqa: E402
+from PySide6.QtCore import QSettings, QSize, Qt, QThread, QTimer, QUrl, Signal  # noqa: E402
+from PySide6.QtGui import QColor, QDesktopServices, QFont, QIcon, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QShortcut  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
+    QAbstractSpinBox,
     QApplication,
     QButtonGroup,
     QCheckBox,
@@ -66,6 +68,7 @@ from PySide6.QtWidgets import (  # noqa: E402
     QDoubleSpinBox,
     QFileDialog,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QInputDialog,
@@ -78,7 +81,9 @@ from PySide6.QtWidgets import (  # noqa: E402
     QPushButton,
     QRadioButton,
     QScrollArea,
+    QSizePolicy,
     QSpinBox,
+    QSplitter,
     QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
@@ -87,254 +92,586 @@ from PySide6.QtWidgets import (  # noqa: E402
     QWidget,
 )
 
+APP_USER_MODEL_ID = "ReviewVideoPro.Studio.v4"
+
+
+def _load_studio_qicon() -> QIcon:
+    ico_p = PROJECT_ROOT / "assets" / "app_icon.ico"
+    png_p = PROJECT_ROOT / "assets" / "app_icon.png"
+    icon = QIcon(str(ico_p)) if ico_p.is_file() else QIcon()
+    if png_p.is_file():
+        pm = QPixmap(str(png_p))
+        if not pm.isNull():
+            for sz in (16, 24, 32, 48, 64, 128, 256, 512):
+                icon.addPixmap(pm.scaled(sz, sz, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+    return icon
+
+
+def _stamp_lnk_app_user_model_id(lnk_path: Path, app_id: str, icon_res: str, relaunch_cmd: str, display_name: str) -> bool:
+    """Write [MS-SHLLINK] PropertyStoreDataBlock (0xA0000009) so Windows 11 Taskbar resolves custom AppUserModelID icon."""
+    import struct
+    import uuid
+
+    try:
+        raw = lnk_path.read_bytes()
+        if len(raw) < 76:
+            return False
+        hdr_size, = struct.unpack_from("<I", raw, 0)
+        if hdr_size != 0x4C:
+            return False
+        if app_id.encode("utf-16-le") in raw and icon_res.encode("utf-16-le") in raw:
+            return False  # Already stamped with exact AppUserModelID + icon!
+        flags, = struct.unpack_from("<I", raw, 20)
+        pos = 76
+        if flags & 0x01:
+            idlist_sz, = struct.unpack_from("<H", raw, pos)
+            pos += 2 + idlist_sz
+        if flags & 0x02:
+            li_sz, = struct.unpack_from("<I", raw, pos)
+            pos += li_sz
+        is_unicode = bool(flags & 0x80)
+        for bit in (0x04, 0x08, 0x10, 0x20, 0x40):
+            if flags & bit:
+                cch, = struct.unpack_from("<H", raw, pos)
+                pos += 2 + (cch * 2 if is_unicode else cch)
+
+        extra_start = pos
+        kept_blocks = bytearray()
+        while pos + 4 <= len(raw):
+            blk_sz, = struct.unpack_from("<I", raw, pos)
+            if blk_sz < 4:
+                break
+            blk_sig, = struct.unpack_from("<I", raw, pos + 4)
+            if blk_sig != 0xA0000009:
+                kept_blocks.extend(raw[pos : pos + blk_sz])
+            pos += blk_sz
+
+        def _enc_lpwstr(pid: int, text: str) -> bytes:
+            u16 = (text + "\x00").encode("utf-16-le")
+            cch = len(text) + 1
+            pad_len = (4 - (len(u16) % 4)) % 4
+            total_sz = 4 + 4 + 1 + 2 + 2 + 4 + len(u16) + pad_len
+            return struct.pack("<IIBHHI", total_sz, pid, 0, 31, 0, cch) + u16 + (b"\x00" * pad_len)
+
+        props = (
+            _enc_lpwstr(5, app_id)
+            + _enc_lpwstr(3, icon_res)
+            + _enc_lpwstr(2, relaunch_cmd)
+            + _enc_lpwstr(4, display_name)
+            + struct.pack("<I", 0)
+        )
+        fmtid = uuid.UUID("{9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}").bytes_le
+        storage_body = struct.pack("<I", 0x53505331) + fmtid + props
+        storage = struct.pack("<I", 4 + len(storage_body)) + storage_body + struct.pack("<I", 0)
+        prop_block = struct.pack("<II", 8 + len(storage), 0xA0000009) + storage
+
+        lnk_path.write_bytes(raw[:extra_start] + bytes(kept_blocks) + prop_block + struct.pack("<I", 0))
+        return True
+    except Exception:
+        return False
+
+
+def _ensure_windows_shell_shortcuts() -> None:
+    """Ensure Start Menu & Desktop shortcuts carry matching AppUserModelID + DIB .ico for Windows 11 XAML Taskbar."""
+    if os.name != "nt" or os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+        return
+    try:
+        ico_p = (PROJECT_ROOT / "assets" / "app_icon.ico").resolve()
+        exe_p = (PROJECT_ROOT / "ReviewVideoPro.exe").resolve()
+        if not ico_p.is_file():
+            return
+        target = str(exe_p) if exe_p.is_file() else sys.executable
+        start_lnk = Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "ReviewVideo Pro.lnk"
+        desk_lnk = Path(os.environ.get("USERPROFILE", "")) / "Desktop" / "ReviewVideo Pro.lnk"
+
+        if not start_lnk.is_file() and start_lnk.parent.is_dir():
+            ps_create = (
+                f"$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{start_lnk}');"
+                f"$s.TargetPath='{target}';$s.WorkingDirectory='{PROJECT_ROOT.resolve()}';"
+                f"$s.IconLocation='{ico_p},0';$s.Save()"
+            )
+            subprocess.run(
+                ["powershell", "-NoProfile", "-Command", ps_create],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                creationflags=0x08000000,
+            )
+
+        changed = False
+        for lp in (start_lnk, desk_lnk):
+            if lp.is_file():
+                if _stamp_lnk_app_user_model_id(lp, APP_USER_MODEL_ID, f"{ico_p},0", f'"{target}"', "ReviewVideo Pro"):
+                    changed = True
+        if changed:
+            import ctypes
+            ctypes.windll.shell32.SHChangeNotify(0x08000000, 0, None, None)
+    except Exception:
+        pass
+
+
 COUNTRIES = [
-    ("🇺🇸 United States (US)", "en-US"),
-    ("🇻🇳 Việt Nam (VN)", "vi-VN"),
-    ("🇯🇵 Japan (JP)", "ja-JP"),
-    ("🇨🇳 China (CN)", "zh-CN"),
-    ("🇪🇸 Spain / Latin (ES)", "es-ES"),
-    ("🇩🇪 Germany (DE)", "de-DE"),
-    ("🇫🇷 France (FR)", "fr-FR"),
-    ("🇹🇭 Thailand (TH)", "th-TH"),
-    ("🇮🇩 Indonesia (ID)", "id-ID"),
-    ("🇧🇷 Brazil (BR)", "pt-BR"),
+    ("[US] United States — English (en-US)", "en-US"),
+    ("[VN] Việt Nam — Tiếng Việt (vi-VN)", "vi-VN"),
+    ("[JP] Japan — 日本語 (ja-JP)", "ja-JP"),
+    ("[CN] China — 中文 (zh-CN)", "zh-CN"),
+    ("[ES] Spain / Latin — Español (es-ES)", "es-ES"),
+    ("[DE] Germany — Deutsch (de-DE)", "de-DE"),
+    ("[FR] France — Français (fr-FR)", "fr-FR"),
+    ("[TH] Thailand — ไทย (th-TH)", "th-TH"),
+    ("[ID] Indonesia — Bahasa (id-ID)", "id-ID"),
+    ("[BR] Brazil — Português (pt-BR)", "pt-BR"),
 ]
 
 MODERN_QSS = """
 QMainWindow, QWidget {
-    background-color: #0d0f14;
-    color: #e4e7ef;
-    font-family: "Segoe UI", sans-serif;
+    background-color: #0B0E14;
+    color: #EDF2F7;
+    font-family: "Segoe UI Variable Text", "Segoe UI", sans-serif;
     font-size: 13px;
 }
 QLabel {
     background: transparent;
 }
-QFrame#Sidebar {
-    background-color: #11141c;
-    border-right: 1px solid #1e2330;
+QWidget#TransparentBox {
+    background: transparent;
 }
-QFrame#Card {
-    background-color: #141821;
-    border: 1px solid #222736;
+QFrame#Sidebar {
+    background-color: #0E121A;
+    border-right: 1px solid #1E2533;
+}
+QFrame#StudioStatusCard {
+    background-color: #131823;
+    border: 1px solid #202838;
     border-radius: 10px;
 }
+QFrame#TopStatusStrip {
+    background-color: #111620;
+    border: 1px solid #1E2636;
+    border-radius: 10px;
+}
+QFrame#Card {
+    background-color: #141923;
+    border: 1px solid #212938;
+    border-radius: 12px;
+}
+QFrame#CopyItemCard, QFrame#QueueRowCard {
+    background-color: #10151F;
+    border: 1px solid #1F2838;
+    border-radius: 8px;
+}
+QFrame#CopyItemCard:hover, QFrame#QueueRowCard:hover {
+    background-color: #161D2B;
+    border: 1px solid #2E3B52;
+}
+QFrame#QueueRowCard[jobState="running"] {
+    background-color: #121D33;
+    border: 1px solid #2563EB;
+}
+QPushButton#MiniCopyBtn {
+    background-color: #182030;
+    border: 1px solid #2B364B;
+    border-radius: 5px;
+    padding: 2px 7px;
+    min-height: 18px;
+    max-height: 24px;
+    color: #CBD5E1;
+    font-size: 11px;
+    font-weight: 600;
+}
+QPushButton#MiniCopyBtn:hover {
+    background-color: #222D42;
+    border-color: #3B82F6;
+    color: #F8FAFC;
+}
+QPushButton#MiniCopyTagBtn {
+    background-color: rgba(16, 185, 129, 0.12);
+    border: 1px solid #059669;
+    border-radius: 5px;
+    padding: 2px 8px;
+    min-height: 18px;
+    max-height: 24px;
+    color: #34D399;
+    font-size: 11px;
+    font-weight: 600;
+}
+QPushButton#MiniCopyTagBtn:hover {
+    background-color: rgba(16, 185, 129, 0.24);
+    border-color: #10B981;
+    color: #6EE7B7;
+}
+QPushButton#MiniCopiedBtn {
+    background-color: rgba(16, 185, 129, 0.22);
+    border: 1px solid #10B981;
+    border-radius: 5px;
+    padding: 2px 7px;
+    min-height: 18px;
+    max-height: 24px;
+    color: #6EE7B7;
+    font-size: 11px;
+    font-weight: 700;
+}
+QFrame#SegmentTrack {
+    background-color: #0D1118;
+    border: 1px solid #1E2534;
+    border-radius: 9px;
+}
+QFrame#StickyFooter {
+    background-color: #0F141D;
+    border-top: 1px solid #1E2636;
+}
+QFrame#EmptyStateBox {
+    background-color: #0E121A;
+    border: 1px dashed #222B3C;
+    border-radius: 9px;
+}
+QLabel#PageHeading {
+    color: #F8FAFC;
+    font-size: 14.5px;
+    font-weight: 700;
+}
 QLabel#SectionTitle {
-    color: #f8fafc;
-    font-size: 14px;
+    color: #F1F5F9;
+    font-size: 13.5px;
     font-weight: 700;
 }
 QLabel#FieldLabel {
-    color: #cbd5e1;
+    color: #CBD5E1;
     font-size: 12.5px;
     font-weight: 600;
 }
 QLabel#SubtleHint {
-    color: #94a3b8;
+    color: #9AA8BC;
     font-size: 12px;
+}
+QLabel#CountBadge {
+    background-color: #1B2333;
+    border: 1px solid #2A354B;
+    border-radius: 10px;
+    padding: 2px 9px;
+    color: #93C5FD;
+    font-size: 11.5px;
+    font-weight: 600;
+}
+QLabel#ConfigChip {
+    background-color: #161D2B;
+    border: 1px solid #253045;
+    border-radius: 6px;
+    padding: 3px 8px;
+    color: #CBD5E1;
+    font-size: 11.5px;
+    font-weight: 600;
+}
+QLabel#StepPill {
+    background-color: #111620;
+    border: 1px solid #1F2737;
+    border-radius: 6px;
+    padding: 3px 8px;
+    color: #64748B;
+    font-size: 11.5px;
+    font-weight: 600;
+}
+QLabel#StepPill[stepState="active"] {
+    background-color: #172542;
+    border: 1px solid #3B82F6;
+    color: #DBEAFE;
+}
+QLabel#StepPill[stepState="done"] {
+    background-color: #0E2620;
+    border: 1px solid #059669;
+    color: #6EE7B7;
 }
 QCheckBox {
     background: transparent;
-    color: #e2e8f0;
+    color: #E2E8F0;
     spacing: 9px;
-    font-size: 13px;
+    font-size: 12.5px;
     font-weight: 600;
-    padding: 3px 0px;
+    padding: 2px 0px;
 }
 QCheckBox::indicator {
-    width: 18px;
-    height: 18px;
+    width: 17px;
+    height: 17px;
     border-radius: 5px;
-    border: 2px solid #94a3b8;
-    background-color: #0b0d12;
+    border: 1.5px solid #64748B;
+    background-color: #0B0E14;
 }
 QCheckBox::indicator:hover {
-    border: 2px solid #60a5fa;
-    background-color: #172033;
+    border: 1.5px solid #60A5FA;
+    background-color: #151E30;
 }
 QCheckBox::indicator:checked {
-    border: 2px solid #60a5fa;
-    background-color: #2563eb;
+    border: 1.5px solid #3B82F6;
+    background-color: #2563EB;
     image: url("__CHECK_ICON_PATH__");
 }
-QCheckBox::indicator:checked:hover {
-    background-color: #1d4ed8;
-    border-color: #93c5fd;
-}
 QCheckBox:disabled {
-    color: #64748b;
+    color: #64748B;
 }
 QCheckBox::indicator:disabled {
-    border-color: #334155;
-    background-color: #11141c;
-}
-QRadioButton {
-    background: transparent;
-    color: #e2e8f0;
-    spacing: 8px;
-    font-weight: 600;
-}
-QRadioButton::indicator {
-    width: 16px;
-    height: 16px;
-    border-radius: 9px;
-    border: 2px solid #94a3b8;
-    background-color: #0b0d12;
-}
-QRadioButton::indicator:checked {
-    border: 2px solid #60a5fa;
-    background-color: #2563eb;
+    border-color: #2D3748;
+    background-color: #10141D;
 }
 QScrollBar:vertical {
-    background: #0d0f14;
+    background: transparent;
     width: 8px;
-    margin: 0px;
+    margin: 2px 0px;
 }
 QScrollBar::handle:vertical {
-    background: #2b3347;
+    background: #273145;
     border-radius: 4px;
     min-height: 28px;
 }
 QScrollBar::handle:vertical:hover {
-    background: #3b4660;
+    background: #3B4966;
 }
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
     height: 0px;
 }
+QScrollBar:horizontal {
+    background: transparent;
+    height: 8px;
+    margin: 0px 2px;
+}
+QScrollBar::handle:horizontal {
+    background: #273145;
+    border-radius: 4px;
+    min-width: 28px;
+}
+QSplitter::handle {
+    background-color: transparent;
+}
+QSplitter::handle:horizontal {
+    width: 8px;
+}
+QSplitter::handle:vertical {
+    height: 8px;
+}
+QSplitter::handle:hover {
+    background-color: #1E293B;
+    border-radius: 3px;
+}
 QPushButton#NavBtn {
     background: transparent;
     border: none;
-    border-radius: 8px;
+    border-left: 3px solid transparent;
+    border-radius: 7px;
     text-align: left;
-    padding: 10px 14px;
-    color: #94a3b8;
-    font-size: 13.5px;
+    padding: 9px 12px;
+    color: #94A3B8;
+    font-size: 13px;
     font-weight: 600;
 }
 QPushButton#NavBtn:hover {
-    background-color: #1a1f2c;
-    color: #e2e8f0;
+    background-color: #161C28;
+    color: #E2E8F0;
 }
 QPushButton#NavBtn:checked {
-    background-color: #1e3a8a;
-    color: #ffffff;
+    background-color: #192233;
+    border-left: 3px solid #3B82F6;
+    color: #F8FAFC;
 }
+/* Tier 3: Calm Studio Secondary Buttons */
 QPushButton {
-    background-color: #1e2433;
-    border: 1px solid #2d3548;
+    background-color: #1A2130;
+    border: 1px solid #2A3448;
     border-radius: 7px;
-    padding: 7px 13px;
-    color: #e2e8f0;
+    padding: 6px 12px;
+    color: #E2E8F0;
     font-weight: 600;
 }
 QPushButton:hover {
-    background-color: #283044;
-    border-color: #3b4660;
+    background-color: #232C3F;
+    border-color: #3B4963;
+}
+QPushButton:pressed {
+    background-color: #161C29;
 }
 QPushButton:disabled {
-    background-color: #161a24;
-    color: #475569;
-    border-color: #1f2433;
+    background-color: #121722;
+    color: #5B6B82;
+    border-color: #1E2636;
 }
+/* Tier 1: Single Primary CTA per screen */
 QPushButton#PrimaryBtn {
-    background-color: #2563eb;
-    border: 1px solid #3b82f6;
-    color: #ffffff;
-    padding: 9px 16px;
+    background-color: #2563EB;
+    border: 1px solid #3B82F6;
+    border-radius: 8px;
+    color: #FFFFFF;
+    padding: 8px 16px;
     font-size: 13.5px;
+    font-weight: 700;
 }
-QPushButton#PrimaryBtn:hover { background-color: #1d4ed8; }
-QPushButton#SuccessBtn {
-    background-color: #059669;
-    border: 1px solid #10b981;
-    color: #ffffff;
+QPushButton#PrimaryBtn:hover {
+    background-color: #3B82F6;
+    border-color: #60A5FA;
 }
-QPushButton#SuccessBtn:hover { background-color: #047857; }
+QPushButton#PrimaryBtn:pressed {
+    background-color: #1D4ED8;
+}
+QPushButton#PrimaryBtn:disabled {
+    background-color: #1B315E;
+    border-color: #2B4A87;
+    color: #93C5FD;
+}
+/* Contextual Positive / Copy Action (subtle emerald outline, NEVER screaming neon) */
+QPushButton#SuccessBtn, QPushButton#CopyAccentBtn {
+    background-color: rgba(16, 185, 129, 0.13);
+    border: 1px solid #059669;
+    border-radius: 7px;
+    color: #34D399;
+    padding: 6px 12px;
+    font-weight: 600;
+}
+QPushButton#SuccessBtn:hover, QPushButton#CopyAccentBtn:hover {
+    background-color: rgba(16, 185, 129, 0.24);
+    border-color: #10B981;
+    color: #6EE7B7;
+}
+QPushButton#SuccessBtn:disabled, QPushButton#CopyAccentBtn:disabled {
+    background-color: #121722;
+    border-color: #1E2636;
+    color: #5B6B82;
+}
+QPushButton#CopiedBtn {
+    background-color: rgba(16, 185, 129, 0.20);
+    border: 1px solid #10B981;
+    border-radius: 7px;
+    color: #6EE7B7;
+    padding: 6px 10px;
+    font-weight: 700;
+}
+/* Tier 4: Ghost Danger — calm outline at rest, fills red ONLY on hover */
 QPushButton#DangerBtn {
-    background-color: #991b1b;
-    border: 1px solid #dc2626;
-    color: #fee2e2;
+    background-color: rgba(239, 68, 68, 0.08);
+    border: 1px solid #5C2127;
+    border-radius: 7px;
+    color: #F87171;
+    padding: 6px 12px;
 }
-QPushButton#DangerBtn:hover { background-color: #b91c1c; }
+QPushButton#DangerBtn:hover {
+    background-color: #DC2626;
+    border-color: #EF4444;
+    color: #FFFFFF;
+}
+QPushButton#DangerBtn:disabled {
+    background-color: #121722;
+    border-color: #1D2432;
+    color: #475569;
+}
+/* Tier 2: Segmented Control Pills (distinct from Primary CTA!) */
 QPushButton#PillBtn {
-    background-color: #11141c;
-    border: 1px solid #272e3f;
+    background-color: transparent;
+    border: 1px solid transparent;
     border-radius: 6px;
     padding: 6px 10px;
-    color: #94a3b8;
+    color: #94A3B8;
     font-weight: 600;
 }
 QPushButton#PillBtn:hover {
-    color: #e2e8f0;
-    border-color: #3b4660;
+    color: #E2E8F0;
+    background-color: #151C28;
 }
 QPushButton#PillBtn:checked {
-    background-color: #2563eb;
-    border-color: #3b82f6;
-    color: #ffffff;
+    background-color: #1E293B;
+    border: 1px solid #3B82F6;
+    color: #DBEAFE;
 }
+QPushButton#PillBtn:disabled {
+    color: #475569;
+}
+/* Preset Chips + Ghost Utility Buttons */
 QPushButton#QuickPct {
-    background-color: #11141c;
-    border: 1px solid #272e3f;
-    border-radius: 5px;
-    padding: 4px 8px;
-    color: #94a3b8;
+    background-color: #10151F;
+    border: 1px solid #232C3E;
+    border-radius: 6px;
+    padding: 4px 9px;
+    color: #94A3B8;
     font-size: 12px;
+    font-weight: 600;
 }
 QPushButton#QuickPct:hover {
-    background-color: #2563eb;
-    color: #ffffff;
-    border-color: #3b82f6;
+    background-color: #1B2436;
+    color: #E2E8F0;
+    border-color: #384763;
+}
+QPushButton#QuickPct[active="true"] {
+    background-color: #1E293B;
+    border: 1px solid #3B82F6;
+    color: #93C5FD;
+}
+QPushButton#GhostLinkBtn {
+    background: transparent;
+    border: 1px solid #263145;
+    border-radius: 6px;
+    padding: 4px 10px;
+    color: #93C5FD;
+    font-size: 12px;
+    font-weight: 600;
+}
+QPushButton#GhostLinkBtn:hover {
+    background-color: #172133;
+    border-color: #3B82F6;
+    color: #DBEAFE;
 }
 QLineEdit, QPlainTextEdit, QComboBox, QSpinBox, QDoubleSpinBox {
-    background-color: #0b0d12;
-    border: 1px solid #262c3d;
+    background-color: #0D1117;
+    border: 1px solid #232B3B;
     border-radius: 7px;
     padding: 6px 10px;
     min-height: 20px;
-    color: #f1f5f9;
+    color: #F1F5F9;
+}
+QLineEdit:hover, QPlainTextEdit:hover, QComboBox:hover, QSpinBox:hover, QDoubleSpinBox:hover {
+    border-color: #334155;
 }
 QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus {
-    border: 1px solid #3b82f6;
+    border: 1.5px solid #3B82F6;
 }
 QComboBox:disabled {
-    background-color: #11141c;
+    background-color: #10141C;
     color: #475569;
 }
+QComboBox QAbstractItemView {
+    background-color: #111621;
+    border: 1px solid #2A3548;
+    selection-background-color: #1E3A8A;
+    color: #F1F5F9;
+    padding: 4px;
+}
 QTableWidget {
-    background-color: #0b0d12;
-    border: 1px solid #222736;
-    border-radius: 7px;
-    gridline-color: #1a1f2b;
-    selection-background-color: #1e3a8a;
+    background-color: #0E121A;
+    border: 1px solid #1F2737;
+    border-radius: 8px;
+    gridline-color: #171E2B;
+    selection-background-color: #1E3A8A;
 }
 QHeaderView::section {
-    background-color: #161b26;
-    color: #94a3b8;
+    background-color: #131924;
+    color: #94A3B8;
     padding: 6px 8px;
     border: none;
-    border-bottom: 1px solid #222736;
+    border-bottom: 1px solid #202838;
     font-weight: 600;
     font-size: 12px;
 }
 QProgressBar {
     border: none;
-    border-radius: 4px;
-    background-color: #1c212e;
-    height: 8px;
+    border-radius: 3px;
+    background-color: #182030;
+    height: 6px;
     text-align: center;
 }
 QProgressBar::chunk {
-    background-color: #3b82f6;
-    border-radius: 4px;
+    background-color: #3B82F6;
+    border-radius: 3px;
 }
 QTextEdit#LogView {
-    background-color: #090b10;
-    border: 1px solid #1f2433;
-    border-radius: 7px;
-    font-family: Consolas, "Cascadia Mono", monospace;
+    background-color: #0D1118;
+    border: 1px solid #1E2534;
+    border-radius: 8px;
+    font-family: "Cascadia Mono", Consolas, monospace;
     font-size: 12px;
-    padding: 6px;
 }
 """
 
@@ -346,6 +683,55 @@ def _make_card() -> tuple[QFrame, QVBoxLayout]:
     lay.setContentsMargins(16, 14, 16, 14)
     lay.setSpacing(10)
     return card, lay
+
+
+def _make_segment_track() -> tuple[QFrame, QHBoxLayout]:
+    track = QFrame()
+    track.setObjectName("SegmentTrack")
+    lay = QHBoxLayout(track)
+    lay.setContentsMargins(3, 3, 3, 3)
+    lay.setSpacing(4)
+    return track, lay
+
+
+class _ClickableLabel(QLabel):
+    clicked = Signal()
+
+    def mousePressEvent(self, ev):
+        if ev.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
+        super().mousePressEvent(ev)
+
+
+def _make_wrapped_checkbox(chk: QCheckBox, text: str, hint: str = "") -> QWidget:
+    """Pair a compact QCheckBox indicator with a word-wrapped clickable QLabel (prevents horizontal overflow!)."""
+    chk.setText("")
+    chk.setFixedWidth(24)
+    box = QWidget()
+    box.setObjectName("TransparentBox")
+    row = QHBoxLayout(box)
+    row.setContentsMargins(0, 2, 0, 2)
+    row.setSpacing(8)
+    row.addWidget(chk, 0, Qt.AlignmentFlag.AlignTop)
+
+    txt_col = QVBoxLayout()
+    txt_col.setContentsMargins(0, 0, 0, 0)
+    txt_col.setSpacing(2)
+    lbl_main = _ClickableLabel(text)
+    lbl_main.setObjectName("FieldLabel")
+    lbl_main.setWordWrap(True)
+    lbl_main.setCursor(Qt.CursorShape.PointingHandCursor)
+    lbl_main.clicked.connect(lambda: chk.toggle() if chk.isEnabled() else None)
+    txt_col.addWidget(lbl_main)
+    if hint:
+        lbl_h = _ClickableLabel(hint)
+        lbl_h.setObjectName("SubtleHint")
+        lbl_h.setWordWrap(True)
+        lbl_h.setCursor(Qt.CursorShape.PointingHandCursor)
+        lbl_h.clicked.connect(lambda: chk.toggle() if chk.isEnabled() else None)
+        txt_col.addWidget(lbl_h)
+    row.addLayout(txt_col, 1)
+    return box
 
 
 def _lbl(text: str, obj_name: str = "FieldLabel") -> QLabel:
@@ -639,24 +1025,128 @@ class AgyAuthWorker(QThread):
             self.status_ready.emit(False, str(exc))
 
 
+class ChannelAvatarBatchWorker(QThread):
+    avatar_ready = Signal(str, str, str, str)  # jid, platform, channel_name, avatar_path
+
+    def __init__(self, items: list[tuple[str, str]]):
+        super().__init__()
+        self._items = list(items)
+
+    def run(self):
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
+        if not self._items:
+            return
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futs = {
+                pool.submit(fetch_channel_info_and_avatar, url): jid
+                for jid, url in self._items
+            }
+            for fut in as_completed(futs):
+                jid = futs[fut]
+                try:
+                    info = fut.result() or {}
+                    self.avatar_ready.emit(
+                        jid,
+                        str(info.get("platform") or ""),
+                        str(info.get("channel_name") or ""),
+                        str(info.get("avatar_path") or ""),
+                    )
+                except Exception:
+                    pass
+
+
+def _make_circular_avatar_pixmap(
+    avatar_path: str = "",
+    size: int = 36,
+    platform: str = "local",
+    channel_name: str = "",
+) -> QPixmap:
+    """Render a crisp circular channel avatar with subtle border and YT/TikTok platform badge."""
+    out = QPixmap(size, size)
+    out.fill(Qt.GlobalColor.transparent)
+    p = QPainter(out)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
+    pad = 1
+    d = size - pad * 2
+    clip = QPainterPath()
+    clip.addEllipse(pad, pad, d, d)
+
+    drawn_img = False
+    if avatar_path and os.path.isfile(avatar_path):
+        src_pm = QPixmap(avatar_path)
+        if not src_pm.isNull():
+            w, h = src_pm.width(), src_pm.height()
+            side = min(w, h)
+            cropped = src_pm.copy((w - side) // 2, (h - side) // 2, side, side).scaled(
+                d, d, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation
+            )
+            p.save()
+            p.setClipPath(clip)
+            p.drawPixmap(pad, pad, cropped)
+            p.restore()
+            drawn_img = True
+
+    if not drawn_img:
+        bg_hex = {"youtube": "#3B1822", "tiktok": "#102A33"}.get(platform, "#1E293B")
+        p.fillPath(clip, QColor(bg_hex))
+        p.setPen(QColor("#E2E8F0"))
+        f = QFont("Segoe UI", 9, QFont.Weight.Bold)
+        p.setFont(f)
+        ch_clean = (channel_name or "").strip().lstrip("@")
+        initials = (ch_clean[:2].upper() if ch_clean else {"youtube": "YT", "tiktok": "TT"}.get(platform, "▶"))
+        p.drawText(out.rect(), Qt.AlignmentFlag.AlignCenter, initials)
+
+    # Subtle outer ring
+    p.setPen(QPen(QColor("#334155"), 1.2))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawEllipse(pad, pad, d, d)
+
+    # Tiny platform indicator dot at bottom-right (red=YouTube, cyan=TikTok)
+    badge_hex = {"youtube": "#EF4444", "tiktok": "#22D3EE"}.get(platform)
+    if badge_hex:
+        bd = 10
+        bx = size - bd - 1
+        by = size - bd - 1
+        p.setPen(QPen(QColor("#0F172A"), 1.5))
+        p.setBrush(QColor(badge_hex))
+        p.drawEllipse(bx, by, bd, bd)
+
+    p.end()
+    return out
+
+
 class VoicePreviewWorker(QThread):
     finished_ok = Signal(str)
     failed = Signal(str)
 
-    def __init__(self, voice_id: str, locale: str):
+    def __init__(self, voice_id: str, locale: str, provider: str = "capcut", gptsovits_url: str = ""):
         super().__init__()
         self.voice_id = voice_id
         self.locale = locale
+        self.provider = (provider or "capcut").strip().lower()
+        self.gptsovits_url = (gptsovits_url or "").strip()
 
     def run(self):
         try:
-            sample = (
-                "Xin chào! Đây là giọng đọc CapCut của ReviewVideo Pro."
-                if self.locale.lower().startswith("vi")
-                else "Hey everyone! This is a CapCut voice preview from ReviewVideo Pro."
+            if self.provider == "gptsovits":
+                sample = "Hey everyone! This is your custom trained voice running locally on ReviewVideo Pro."
+                out_wav = Path(tempfile.gettempdir()) / "reviewvideo_gptsovits_preview.wav"
+            else:
+                sample = (
+                    "Xin chào! Đây là giọng đọc CapCut của ReviewVideo Pro."
+                    if self.locale.lower().startswith("vi")
+                    else "Hey everyone! This is a CapCut voice preview from ReviewVideo Pro."
+                )
+                out_wav = Path(tempfile.gettempdir()) / "reviewvideo_capcut_preview.wav"
+            ve = VoiceEngine(
+                voice_id=self.voice_id,
+                provider=self.provider,
+                rate=1.0,
+                gptsovits_url=self.gptsovits_url,
             )
-            out_wav = Path(tempfile.gettempdir()) / "reviewvideo_capcut_preview.wav"
-            ve = VoiceEngine(voice_id=self.voice_id, provider="capcut", rate=1.0)
             ve.synthesize_text(sample, out_wav)
             self.finished_ok.emit(str(out_wav))
         except Exception as exc:
@@ -672,11 +1162,11 @@ class PipelineWorker(QThread):
     media_loaded = Signal(str)              # latest downloaded video path (always remembered for Frame Studio!)
     request_frame_edit = Signal(str, dict)  # video_path, current_frame_transform
 
-    def __init__(self, jobs: list[dict[str, Any]], queue_obj: JobQueue | None = None):
+    def __init__(self, jobs: list[dict[str, Any]] | None = None, queue_obj: JobQueue | None = None):
         super().__init__()
         import threading
 
-        self.jobs = jobs
+        self.jobs = list(jobs or [])
         self.queue_obj = queue_obj
         self._stop = False
         self._frame_event = threading.Event()
@@ -693,21 +1183,39 @@ class PipelineWorker(QThread):
         self._frame_event.set()
         cancel_manager.request_cancel()
 
+    def _claim_next_job(self) -> tuple[dict[str, Any] | None, int]:
+        """Dynamically pull the next `pending` job so newly queued items auto-render without pressing Start again!"""
+        if self.queue_obj is not None:
+            job = self.queue_obj.claim_next_pending()
+            if not job:
+                return None, 0
+            rem = sum(1 for j in self.queue_obj.snapshot() if str(j.get("status") or "") == "pending")
+            return job, rem
+        if self.jobs:
+            job = self.jobs.pop(0)
+            return job, len(self.jobs)
+        return None, 0
+
     def run(self):
         from core import cancel_manager
 
         cancel_manager.reset_cancel()
         done_cnt = 0
         fail_cnt = 0
-        total = max(1, len(self.jobs))
-        for idx, job in enumerate(self.jobs, start=1):
+        idx = 0
+        while True:
             if self._stop:
                 self.log_msg.emit("⏹ Đã dừng theo yêu cầu.", logging.WARNING)
                 break
+            job, rem_pending = self._claim_next_job()
+            if not job:
+                break
+            idx += 1
+            total = max(idx, idx + rem_pending)
             src = job["source"]
             snap = job.get("config_snapshot") or {}
             jid = job.get("id", "")
-            self.progress.emit(int(((idx - 1) / total) * 100), f"Đang xử lý ({idx}/{total}): {src[:52]}")
+            self.progress.emit(int(((idx - 1) / total) * 100), f"Đang xử lý ({idx}/{total}): {src[:56]}")
             if self.queue_obj and jid:
                 self.queue_obj.update(jid, status="running")
             try:
@@ -719,6 +1227,11 @@ class PipelineWorker(QThread):
 
                 live_cfg = load_config()
                 ai_backend = str(live_cfg.get("ai_backend") or snap.get("ai_backend") or "agy").strip().lower()
+                agy_pref = str(live_cfg.get("agy_preferred_model") or snap.get("agy_preferred_model") or "auto:hydrogen").strip()
+                if ai_backend == "agy" and agy_pref:
+                    os.environ["AGY_MODEL"] = agy_pref
+                else:
+                    os.environ.pop("AGY_MODEL", None)
                 pipe = ReviewPipeline(ai_backend=ai_backend)
                 pause_for_frame = bool(snap.get("pause_for_frame_edit", False))
 
@@ -759,33 +1272,88 @@ class PipelineWorker(QThread):
                             logging.WARNING,
                         )
 
-                common_kwargs = dict(
-                    form_name="basic_preview_16x9",
-                    voice_id=snap.get("voice_id") or "",
-                    voice_provider="capcut",
-                    voice_rate=1.0,
-                    duration_percent=float(snap.get("duration_percent", 15)),
-                    hook_placement=snap.get("hook_placement") or "start_and_middle",
-                    country_locale=snap.get("country_locale") or "en-US",
-                    auto_voice_by_ai=bool(snap.get("auto_voice_by_ai", True)),
-                    unique_variant=True,
-                    output_mode=snap.get("output_mode") or "render_form",
-                    capcut_export_style="multi_track",
-                    capcut_drafts_dir=snap.get("capcut_drafts_dir") or "",
-                    final_speed=float(snap.get("final_speed", 1.0)),
-                    final_volume_pct=float(snap.get("final_volume_pct", 100.0)),
-                    frame_transform=snap.get("frame_transform") if pause_for_frame else None,
-                    random_mirror=bool(snap.get("random_mirror", False)),
-                    max_quality_ai=bool(live_cfg.get("max_quality_ai", snap.get("max_quality_ai", False))),
-                    on_media_ready=_on_media_ready,
-                )
-                if len(sources_list) >= 2:
-                    res = pipe.run_multi_source_full(sources=sources_list, **common_kwargs)
+                work_mode = str(snap.get("work_mode") or "review").strip().lower()
+                if work_mode == "condense":
+                    condense_kwargs = dict(
+                        form_name="basic_preview_16x9",
+                        duration_percent=float(snap.get("duration_percent", 50)),
+                        subtitle_mode=str(snap.get("condense_subtitle_mode") or "original"),
+                        country_locale=snap.get("country_locale") or "en-US",
+                        output_mode=snap.get("output_mode") or "render_form",
+                        capcut_export_style="multi_track",
+                        capcut_drafts_dir=snap.get("capcut_drafts_dir") or "",
+                        skip_master_mp4=bool(snap.get("skip_master_mp4", False)),
+                        final_speed=float(snap.get("final_speed", 1.0)),
+                        final_volume_pct=float(snap.get("final_volume_pct", 100.0)),
+                        frame_transform=snap.get("frame_transform") if pause_for_frame else None,
+                        random_mirror=bool(snap.get("random_mirror", False)),
+                        max_quality_ai=bool(live_cfg.get("max_quality_ai", snap.get("max_quality_ai", False))),
+                        split_parts=int(snap.get("split_parts") or 0),
+                        on_media_ready=_on_media_ready,
+                    )
+                    if len(sources_list) >= 2:
+                        res = pipe.run_condense_multi(sources=sources_list, **condense_kwargs)
+                    else:
+                        res = pipe.run_condense_full(source=sources_list[0], **condense_kwargs)
+                elif work_mode == "documentary":
+                    res = pipe.run_documentary_full(
+                        source=sources_list[0],
+                        form_name="basic_preview_16x9",
+                        voice_id=snap.get("voice_id") or "",
+                        voice_provider=str(snap.get("voice_provider") or "capcut").strip().lower(),
+                        voice_rate=1.0,
+                        duration_percent=float(snap.get("duration_percent", 25)),
+                        country_locale=snap.get("country_locale") or "en-US",
+                        auto_voice_by_ai=bool(snap.get("auto_voice_by_ai", True)),
+                        output_mode=snap.get("output_mode") or "capcut_draft",
+                        capcut_export_style="multi_track",
+                        capcut_drafts_dir=snap.get("capcut_drafts_dir") or "",
+                        skip_master_mp4=bool(snap.get("skip_master_mp4", True)),
+                        final_speed=float(snap.get("final_speed", 1.15)),
+                        final_volume_pct=float(snap.get("final_volume_pct", 100.0)),
+                        frame_transform=snap.get("frame_transform") if pause_for_frame else None,
+                        random_mirror=bool(snap.get("random_mirror", False)),
+                        max_quality_ai=bool(live_cfg.get("max_quality_ai", snap.get("max_quality_ai", False))),
+                        split_parts=int(snap.get("split_parts") or 0),
+                        on_media_ready=_on_media_ready,
+                    )
                 else:
-                    res = pipe.run_full(source=sources_list[0], **common_kwargs)
+                    common_kwargs = dict(
+                        form_name="basic_preview_16x9",
+                        voice_id=snap.get("voice_id") or "",
+                        voice_provider=str(snap.get("voice_provider") or "capcut").strip().lower(),
+                        voice_rate=1.0,
+                        duration_percent=float(snap.get("duration_percent", 15)),
+                        hook_placement=snap.get("hook_placement") or "start_and_middle",
+                        country_locale=snap.get("country_locale") or "en-US",
+                        auto_voice_by_ai=bool(snap.get("auto_voice_by_ai", True)),
+                        unique_variant=True,
+                        output_mode=snap.get("output_mode") or "render_form",
+                        capcut_export_style="multi_track",
+                        capcut_drafts_dir=snap.get("capcut_drafts_dir") or "",
+                        skip_master_mp4=bool(snap.get("skip_master_mp4", False)),
+                        final_speed=float(snap.get("final_speed", 1.0)),
+                        final_volume_pct=float(snap.get("final_volume_pct", 100.0)),
+                        frame_transform=snap.get("frame_transform") if pause_for_frame else None,
+                        random_mirror=bool(snap.get("random_mirror", False)),
+                        max_quality_ai=bool(live_cfg.get("max_quality_ai", snap.get("max_quality_ai", False))),
+                        split_parts=int(snap.get("split_parts") or 0),
+                        on_media_ready=_on_media_ready,
+                    )
+                    if len(sources_list) >= 2:
+                        res = pipe.run_multi_source_full(sources=sources_list, **common_kwargs)
+                    else:
+                        res = pipe.run_full(source=sources_list[0], **common_kwargs)
                 done_cnt += 1
                 if self.queue_obj and jid:
-                    self.queue_obj.update(jid, status="done", output_path=res.get("output_mp4", ""))
+                    self.queue_obj.update(
+                        jid,
+                        status="done",
+                        output_path=res.get("output_mp4") or res.get("capcut_draft_path", ""),
+                        result_title=str(res.get("title") or ""),
+                        result_hashtags=list(res.get("hashtags") or []),
+                        result_caption=str(res.get("tiktok_caption") or res.get("title") or ""),
+                    )
                 self.job_done.emit(res)
             except InterruptedError:
                 if self.queue_obj and jid:
@@ -797,7 +1365,13 @@ class PipelineWorker(QThread):
                 if self.queue_obj and jid:
                     self.queue_obj.update(jid, status="failed", error=str(exc))
                 self.job_error.emit(f"Lỗi ({src}): {exc}")
-            self.progress.emit(int((idx / total) * 100), f"Hoàn tất {idx}/{total}")
+            rem_after = (
+                sum(1 for j in self.queue_obj.snapshot() if str(j.get("status") or "") == "pending")
+                if self.queue_obj is not None
+                else len(self.jobs)
+            )
+            tot_after = max(idx, idx + rem_after)
+            self.progress.emit(int((idx / tot_after) * 100), f"Hoàn tất {idx}/{tot_after}")
         self.queue_finished.emit(done_cnt, fail_cnt)
 
 
@@ -913,14 +1487,12 @@ class ReviewVideoApp(QMainWindow):
         self.ai_test_worker: AiTestWorker | None = None
 
         self.setWindowTitle("ReviewVideo Pro")
-        icon_ico = PROJECT_ROOT / "assets" / "app_icon.ico"
-        icon_png = PROJECT_ROOT / "assets" / "app_icon.png"
-        if icon_ico.is_file():
-            self.setWindowIcon(QIcon(str(icon_ico)))
-        elif icon_png.is_file():
-            self.setWindowIcon(QIcon(str(icon_png)))
-        self.resize(1240, 760)
-        self.setMinimumSize(1040, 650)
+        self._win32_hicons: list[int] = []
+        studio_icon = _load_studio_qicon()
+        if not studio_icon.isNull():
+            self.setWindowIcon(studio_icon)
+        self.resize(1300, 800)
+        self.setMinimumSize(1100, 680)
         chk_ico = (PROJECT_ROOT / "assets" / "check_white.png").resolve().as_posix()
         self.setStyleSheet(MODERN_QSS.replace("__CHECK_ICON_PATH__", chk_ico))
 
@@ -945,52 +1517,81 @@ class ReviewVideoApp(QMainWindow):
     def _append_log(self, msg: str, level: int = logging.INFO):
         esc = html.escape(msg)
         if level >= logging.ERROR or "❌" in msg:
-            color = "#f87171"
+            color = "#F87171"
+            if getattr(self, "_log_collapsed", False):
+                self._toggle_log_panel(force_expand=True)
         elif level >= logging.WARNING or "⚠" in msg:
-            color = "#fbbf24"
+            color = "#FBBF24"
         elif "✅" in msg or "HOÀN TẤT" in msg:
-            color = "#34d399"
+            color = "#34D399"
         else:
-            color = "#cbd5e1"
+            color = "#CBD5E1"
+        self._advance_stepper_from_text(msg)
         self.log_view.append(f'<span style="color:{color};">{esc}</span>')
 
     # ------------------------------------------------------------------ SHELL + SIDEBAR
     def _build_ui(self):
+        from core import update_manager as _um
+
+        self._copied_titles_session: set[str] = set()
+        self._copied_captions_session: set[str] = set()
+        self._checked_job_ids: set[str] = set()
+        self._avatar_fetched_ids: set[str] = set()
+        self._avatar_lbl_refs: dict[str, QLabel] = {}
+        self._avatar_workers: list[ChannelAvatarBatchWorker] = []
+        self._manual_stopped: bool = False
+        self._log_collapsed: bool = False
+
         central = QWidget()
         self.setCentralWidget(central)
         outer = QHBoxLayout(central)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
 
-        # Sidebar
+        # Sidebar (208px Calm Studio Rail + Live Studio Status Card)
         sidebar = QFrame()
         sidebar.setObjectName("Sidebar")
-        sidebar.setFixedWidth(196)
+        sidebar.setFixedWidth(208)
         sb = QVBoxLayout(sidebar)
         sb.setContentsMargins(12, 16, 12, 14)
         sb.setSpacing(6)
 
+        brand_row = QHBoxLayout()
+        brand_row.setContentsMargins(2, 0, 2, 0)
+        brand_row.setSpacing(8)
+        logo_png = PROJECT_ROOT / "assets" / "app_icon.png"
+        if logo_png.is_file():
+            pm_logo = QPixmap(str(logo_png))
+            if not pm_logo.isNull():
+                lbl_logo = QLabel()
+                lbl_logo.setFixedSize(26, 26)
+                lbl_logo.setPixmap(
+                    pm_logo.scaled(26, 26, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+                )
+                brand_row.addWidget(lbl_logo)
         brand = QLabel("ReviewVideo Pro")
-        brand.setFont(QFont("Segoe UI", 14, QFont.Weight.Bold))
-        brand.setStyleSheet("color: #f8fafc; padding: 2px 6px;")
-        sub_brand = QLabel("Shot-First AI Studio")
-        sub_brand.setStyleSheet("color: #64748b; font-size: 11.5px; padding: 0 6px 12px 6px;")
-        sb.addWidget(brand)
+        brand.setStyleSheet("color: #F8FAFC; font-size: 13.5px; font-weight: 700;")
+        brand_row.addWidget(brand)
+        brand_row.addStretch()
+        sb.addLayout(brand_row)
+
+        sub_brand = QLabel(f"AI Video Studio  •  v{_um.current_version()}")
+        sub_brand.setStyleSheet("color: #8B98AD; font-size: 11.5px; padding: 0 4px 10px 4px;")
         sb.addWidget(sub_brand)
 
         self.nav_grp = QButtonGroup(self)
         self.nav_grp.setExclusive(True)
 
-        self.btn_nav_work = QPushButton("🎬  Chạy Video")
+        self.btn_nav_work = QPushButton("▶   Không Gian Chạy")
         self.btn_nav_work.setObjectName("NavBtn")
         self.btn_nav_work.setCheckable(True)
         self.btn_nav_work.setChecked(True)
 
-        self.btn_nav_cfg = QPushButton("🎛️  Cấu Hình Video")
+        self.btn_nav_cfg = QPushButton("◈   Cấu Hình Video")
         self.btn_nav_cfg.setObjectName("NavBtn")
         self.btn_nav_cfg.setCheckable(True)
 
-        self.btn_nav_set = QPushButton("⚙️  Cài Đặt")
+        self.btn_nav_set = QPushButton("⚙   Cài Đặt Hệ Thống")
         self.btn_nav_set.setObjectName("NavBtn")
         self.btn_nav_set.setCheckable(True)
 
@@ -1002,53 +1603,142 @@ class ReviewVideoApp(QMainWindow):
         sb.addWidget(self.btn_nav_set)
         sb.addStretch()
 
-        # Status pills at bottom of sidebar
+        # Unified Studio Status Card (replaces scattered hardcoded status lines!)
+        status_card = QFrame()
+        status_card.setObjectName("StudioStatusCard")
+        sc_lay = QVBoxLayout(status_card)
+        sc_lay.setContentsMargins(10, 9, 10, 9)
+        sc_lay.setSpacing(4)
+
+        sc_hdr = QLabel("TRẠNG THÁI STUDIO")
+        sc_hdr.setStyleSheet("color: #64748B; font-size: 10.5px; font-weight: 700; letter-spacing: 0.5px;")
+        sc_lay.addWidget(sc_hdr)
+
         hw = hardware_manager.get_hardware_profile()
         agy_ok = bool(AntigravityProcessor.executable())
+        self.lbl_sb_agy = QLabel("● AI: Đang nạp...")
+        self.lbl_sb_agy.setWordWrap(True)
+        self.lbl_sb_agy.setStyleSheet(f"color: {'#34D399' if agy_ok else '#F87171'}; font-size: 11.5px; font-weight: 600;")
         s_gpu = QLabel(f"● GPU: {hw.get('encoder', 'libx264')}")
-        s_gpu.setStyleSheet("color: #60a5fa; font-size: 11.5px; padding: 2px 6px;")
-        self.lbl_sb_agy = QLabel(f"● agy CLI: {'Sẵn sàng' if agy_ok else 'Chưa cài (tự cài)'}")
-        self.lbl_sb_agy.setStyleSheet(f"color: {'#34d399' if agy_ok else '#f87171'}; font-size: 11.5px; padding: 2px 6px;")
-        self.lbl_sb_quota = QLabel("⚡ Quota: đang kiểm tra...")
-        self.lbl_sb_quota.setStyleSheet("color: #94a3b8; font-size: 11px; padding: 1px 6px 8px 6px;")
-        sb.addWidget(s_gpu)
-        sb.addWidget(self.lbl_sb_agy)
-        sb.addWidget(self.lbl_sb_quota)
+        s_gpu.setStyleSheet("color: #93C5FD; font-size: 11.5px;")
+        self.lbl_sb_quota = QLabel("● Quota: đang kiểm tra...")
+        self.lbl_sb_quota.setWordWrap(True)
+        self.lbl_sb_quota.setStyleSheet("color: #94A3B8; font-size: 11px;")
 
-        from core import update_manager as _um
+        sc_lay.addWidget(self.lbl_sb_agy)
+        sc_lay.addWidget(s_gpu)
+        sc_lay.addWidget(self.lbl_sb_quota)
+        sb.addWidget(status_card)
 
-        self.btn_check_update = QPushButton(f"🔄  Cập nhật (v{_um.current_version()})")
+        self.btn_check_update = QPushButton("↻  Kiểm tra cập nhật")
         self.btn_check_update.clicked.connect(lambda: self._check_github_update(silent=False))
         sb.addWidget(self.btn_check_update)
 
-        btn_out_dir = QPushButton("📁  Mở Output")
+        btn_out_dir = QPushButton("▤  Mở Thư Mục Output")
         btn_out_dir.clicked.connect(lambda: os.startfile(str(OUTPUT_DIR)) if OUTPUT_DIR.exists() else None)
         sb.addWidget(btn_out_dir)
 
-        # Stacked Pages (1: Run & Log | 2: Video Config | 3: Settings)
+        # Stacked Pages (0: Workspace | 1: Video Config | 2: Settings)
         self.pages = QStackedWidget()
         self.pages.addWidget(self._build_work_page())
         self.pages.addWidget(self._build_video_config_page())
         self.pages.addWidget(self._build_settings_page())
         self.nav_grp.idClicked.connect(self.pages.setCurrentIndex)
+        self._sync_work_mode_ui(initial=True)
 
         outer.addWidget(sidebar)
         outer.addWidget(self.pages, 1)
 
-    # ------------------------------------------------------------------ PAGE 1: RUN & LOG ONLY
+        # Productivity keyboard shortcuts (Sol + Carbon consensus)
+        QShortcut(QKeySequence("Ctrl+Return"), self, activated=self._run_immediate)
+        QShortcut(QKeySequence("Ctrl+Shift+Return"), self, activated=self._add_to_queue)
+        QShortcut(QKeySequence("Ctrl+Shift+C"), self, activated=self._copy_latest_tiktok_caption)
+        QTimer.singleShot(120, self._restore_workspace_splitters)
+
+    # ------------------------------------------------------------------ PAGE 1: STUDIO WORKSPACE
     def _build_work_page(self) -> QWidget:
         page = QWidget()
-        lay = QHBoxLayout(page)
-        lay.setContentsMargins(16, 16, 16, 16)
-        lay.setSpacing(14)
+        root_lay = QVBoxLayout(page)
+        root_lay.setContentsMargins(16, 14, 16, 14)
+        root_lay.setSpacing(10)
 
-        # === LEFT (42%): LINK INPUT + QUEUE ===
-        left_col = QVBoxLayout()
-        left_col.setSpacing(12)
+        # Top Workspace Status Strip (replaces cramped 2-line blue box inside Input Card!)
+        top_strip = QFrame()
+        top_strip.setObjectName("TopStatusStrip")
+        ts_lay = QHBoxLayout(top_strip)
+        ts_lay.setContentsMargins(14, 8, 12, 8)
+        ts_lay.setSpacing(10)
 
+        lbl_ws_title = QLabel("Không Gian Sản Xuất")
+        lbl_ws_title.setObjectName("PageHeading")
+        lbl_ws_title.setWordWrap(False)
+        ts_lay.addWidget(lbl_ws_title)
+
+        self.lbl_active_cfg = QLabel("")
+        self.lbl_active_cfg.setObjectName("SubtleHint")
+        self.lbl_active_cfg.setWordWrap(True)
+        self.lbl_active_cfg.setStyleSheet("color: #CBD5E1; font-size: 12px; font-weight: 600; padding-left: 6px;")
+        ts_lay.addWidget(self.lbl_active_cfg, 1)
+
+        btn_jump_cfg = QPushButton("Chỉnh cấu hình ↗")
+        btn_jump_cfg.setObjectName("GhostLinkBtn")
+        btn_jump_cfg.setToolTip("Mở trang Cấu Hình Video (Thị trường, Giọng đọc, Hook, Tốc độ, Khung hình)")
+        btn_jump_cfg.clicked.connect(self._jump_to_video_config)
+        ts_lay.addWidget(btn_jump_cfg)
+        root_lay.addWidget(top_strip)
+
+        # Main 2-Column Resizable QSplitter (41% Left Input : 59% Right Unified Render Queue + Log)
+        self.main_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.main_splitter.setChildrenCollapsible(False)
+
+        # === LEFT COLUMN: CREATE TASK & INPUT SOURCE ===
         link_card, l = _make_card()
+
+        # Recessed Segmented Mode Switcher
+        mode_track, mode_row = _make_segment_track()
+        self.work_mode_grp = QButtonGroup(self)
+        self.work_mode_grp.setExclusive(True)
+        self.btn_mode_review = QPushButton("🎙️ Review AI")
+        self.btn_mode_review.setObjectName("PillBtn")
+        self.btn_mode_review.setCheckable(True)
+        self.btn_mode_condense = QPushButton("✂️ Thu Gọn Gốc")
+        self.btn_mode_condense.setObjectName("PillBtn")
+        self.btn_mode_condense.setCheckable(True)
+        self.btn_mode_condense.setToolTip(
+            "Giữ nguyên âm thanh & lời thoại thật của video gốc (không chèn giọng AI).\n"
+            "AI tự gọt bỏ đoạn rườm rà và giữ lại các mảng liền mạch đủ Mở – Thân – Kết."
+        )
+        self.btn_mode_doc = QPushButton("🎬 Phóng Sự 50/50")
+        self.btn_mode_doc.setObjectName("PillBtn")
+        self.btn_mode_doc.setCheckable(True)
+        self.btn_mode_doc.setToolTip(
+            "Chế độ Phóng Sự Mini-Doc (50% Giọng Dẫn + B-Roll cắt nhanh 2–4s ↔ 50% Tiếng Gốc nhân vật 4–12s).\n"
+            "Phá sạch dấu vân tay cả âm thanh lẫn hình ảnh (Fair Use), vẫn giữ cảm xúc thật!"
+        )
+        saved_wmode = str(self.cfg.get("default_work_mode") or "review").strip().lower()
+        self._active_work_mode = saved_wmode if saved_wmode in ("review", "condense", "documentary") else "review"
+        if self._active_work_mode == "condense":
+            self.btn_mode_condense.setChecked(True)
+        elif self._active_work_mode == "documentary":
+            self.btn_mode_doc.setChecked(True)
+        else:
+            self.btn_mode_review.setChecked(True)
+        self.work_mode_grp.addButton(self.btn_mode_review, 0)
+        self.work_mode_grp.addButton(self.btn_mode_condense, 1)
+        self.work_mode_grp.addButton(self.btn_mode_doc, 2)
+        self.work_mode_grp.idClicked.connect(self._on_work_mode_clicked)
+        mode_row.addWidget(self.btn_mode_review, 1)
+        mode_row.addWidget(self.btn_mode_condense, 1)
+        mode_row.addWidget(self.btn_mode_doc, 1)
+        l.addWidget(mode_track)
+
         link_hdr = QHBoxLayout()
-        link_hdr.addWidget(_lbl("Nạp Link YouTube", "SectionTitle"))
+        self.lbl_src_hdr = _lbl("Nguồn Video (YouTube / TikTok / Local)", "SectionTitle")
+        self.lbl_src_hdr.setWordWrap(False)
+        link_hdr.addWidget(self.lbl_src_hdr)
+        self.lbl_link_counter = QLabel("Chưa dán link")
+        self.lbl_link_counter.setObjectName("CountBadge")
+        link_hdr.addWidget(self.lbl_link_counter)
         link_hdr.addStretch()
         btn_local = QPushButton("+ File từ máy")
         btn_local.setObjectName("QuickPct")
@@ -1058,10 +1748,10 @@ class ReviewVideoApp(QMainWindow):
 
         self.src_input = QPlainTextEdit()
         self.src_input.setPlaceholderText(
-            "• Dán 1 link YouTube → làm 1 video review riêng\n"
-            "• Dán từ 2 link trở lên (mỗi dòng 1 link) → tự động gộp tinh hoa tất cả thành 1 video tổng hợp!"
+            "• Dán 1 link YouTube/TikTok → làm 1 video riêng\n"
+            "• Dán từ 2 link trở lên (mỗi dòng 1 link) → tự động gộp tinh hoa thành 1 video tổng hợp!"
         )
-        self.src_input.setFixedHeight(115)
+        self.src_input.setFixedHeight(124)
         saved_links = str(self.cfg.get("last_input_links") or "")
         if saved_links:
             self.src_input.setPlainText(saved_links)
@@ -1069,27 +1759,33 @@ class ReviewVideoApp(QMainWindow):
         self._links_save_timer.setSingleShot(True)
         self._links_save_timer.setInterval(400)
         self._links_save_timer.timeout.connect(self._persist_input_links)
-        self.src_input.textChanged.connect(lambda: self._links_save_timer.start())
+        self.src_input.textChanged.connect(self._on_src_input_changed)
         l.addWidget(self.src_input)
 
-        # Quick per-run controls right on Page 1: Thời lượng % & Tự gom thêm video cùng kênh
+        # Quick per-run controls with live synchronized preset chip highlights
         q_pct_row = QHBoxLayout()
         q_pct_row.setSpacing(6)
         lbl_q_pct = _lbl("Thời lượng:")
         lbl_q_pct.setWordWrap(False)
+        lbl_q_pct.setFixedWidth(106)
         q_pct_row.addWidget(lbl_q_pct)
         self.spn_pct = QSpinBox()
-        self.spn_pct.setRange(5, 85)
-        self.spn_pct.setValue(int(self.cfg.get("default_duration_percent", 15)))
+        self.spn_pct.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+        self.spn_pct.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.spn_pct.setRange(5, 90)
+        self.spn_pct.setValue(int(self.cfg.get("default_duration_percent", 25)))
         self.spn_pct.setSuffix("%")
-        self.spn_pct.setFixedWidth(82)
+        self.spn_pct.setMinimumWidth(88)
         self.spn_pct.valueChanged.connect(self._on_quick_run_param_changed)
         q_pct_row.addWidget(self.spn_pct)
+        self._pct_preset_btns: list[QPushButton] = []
         for pval in (15, 25, 40, 50):
             pb = QPushButton(f"{pval}%")
             pb.setObjectName("QuickPct")
-            pb.clicked.connect(lambda _=False, v=pval: self.spn_pct.setValue(v))
+            pb._pct_val = pval
+            pb.clicked.connect(lambda _=False, btn=pb: self.spn_pct.setValue(int(getattr(btn, "_pct_val", 25))))
             q_pct_row.addWidget(pb)
+            self._pct_preset_btns.append(pb)
         q_pct_row.addStretch()
         l.addLayout(q_pct_row)
 
@@ -1097,121 +1793,267 @@ class ReviewVideoApp(QMainWindow):
         q_ch_row.setSpacing(6)
         lbl_q_ch = _lbl("Gom cùng kênh:")
         lbl_q_ch.setWordWrap(False)
+        lbl_q_ch.setFixedWidth(106)
         q_ch_row.addWidget(lbl_q_ch)
         self.spn_auto_extra = QSpinBox()
+        self.spn_auto_extra.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+        self.spn_auto_extra.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.spn_auto_extra.setRange(0, 15)
         self.spn_auto_extra.setValue(int(self.cfg.get("default_auto_channel_extra_count", 0)))
         self.spn_auto_extra.setSpecialValueText("0 (Tắt)")
         self.spn_auto_extra.setPrefix("+")
         self.spn_auto_extra.setSuffix(" vid")
-        self.spn_auto_extra.setFixedWidth(104)
+        self.spn_auto_extra.setMinimumWidth(88)
         self.spn_auto_extra.setToolTip(
             "0 = Chỉ chạy đúng link dán ở trên.\n"
-            "Điền > 0 = Giữ Link #1 làm Hook chính, tự vào đúng kênh YouTube/TikTok đó tìm ngẫu nhiên thêm N video khác rồi gộp chung!"
+            "Điền > 0 = Giữ Link #1 làm Hook chính, tự vào đúng kênh đó tìm ngẫu nhiên thêm N video khác rồi gộp chung!"
         )
         self.spn_auto_extra.valueChanged.connect(self._on_quick_run_param_changed)
         q_ch_row.addWidget(self.spn_auto_extra)
+        self._extra_preset_btns: list[tuple[int, QPushButton]] = []
         for nval, nlbl in ((0, "Tắt"), (5, "+5"), (7, "+7"), (10, "+10")):
             nb = QPushButton(nlbl)
             nb.setObjectName("QuickPct")
             nb.clicked.connect(lambda _=False, v=nval: self.spn_auto_extra.setValue(v))
             q_ch_row.addWidget(nb)
+            self._extra_preset_btns.append((nval, nb))
         q_ch_row.addStretch()
         l.addLayout(q_ch_row)
 
-        # Active config summary strip (updates live when user changes Page 1/2)
-        self.lbl_active_cfg = _lbl("", "SubtleHint")
-        self.lbl_active_cfg.setStyleSheet(
-            "background:#0b0d12; border:1px solid #1f2433; border-radius:6px; padding:6px 10px; color:#93c5fd; font-size:12px;"
+        q_part_row = QHBoxLayout()
+        q_part_row.setSpacing(6)
+        lbl_q_part = _lbl("Chia Part:")
+        lbl_q_part.setWordWrap(False)
+        lbl_q_part.setFixedWidth(106)
+        q_part_row.addWidget(lbl_q_part)
+        self.spn_parts = QSpinBox()
+        self.spn_parts.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+        self.spn_parts.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.spn_parts.setRange(0, 10)
+        self.spn_parts.setValue(int(self.cfg.get("default_split_parts", 0)))
+        self.spn_parts.setSpecialValueText("0 (Tắt)")
+        self.spn_parts.setSuffix(" part")
+        self.spn_parts.setMinimumWidth(88)
+        self.spn_parts.setToolTip(
+            "0 = Xuất liền 1 video như bình thường.\n"
+            "Nhập >= 2 = AI tự chọn điểm cắt kịch tính & tạo track chữ Part 1, Part 2... ở CapCut PC\n"
+            "(kèm gợi ý câu hỏi mở đầu hấp dẫn cho từng Part sau để bạn kéo cắt nhanh chuẩn xác)."
         )
-        l.addWidget(self.lbl_active_cfg)
+        self.spn_parts.valueChanged.connect(self._on_quick_run_param_changed)
+        q_part_row.addWidget(self.spn_parts)
+        self._part_preset_btns: list[tuple[int, QPushButton]] = []
+        for pval, plbl in ((0, "Tắt"), (2, "2"), (3, "3"), (4, "4"), (5, "5")):
+            ptb = QPushButton(plbl)
+            ptb.setObjectName("QuickPct")
+            ptb.clicked.connect(lambda _=False, v=pval: self.spn_parts.setValue(v))
+            q_part_row.addWidget(ptb)
+            self._part_preset_btns.append((pval, ptb))
+        q_part_row.addStretch()
+        l.addLayout(q_part_row)
+
+        # Subtitle Mode row (shown ONLY in Smart Condense mode)
+        self.condense_sub_widget = QWidget()
+        self.condense_sub_widget.setObjectName("TransparentBox")
+        cs_row = QHBoxLayout(self.condense_sub_widget)
+        cs_row.setContentsMargins(0, 0, 0, 0)
+        cs_row.setSpacing(6)
+        lbl_cs = _lbl("Phụ đề:")
+        lbl_cs.setWordWrap(False)
+        lbl_cs.setFixedWidth(106)
+        cs_row.addWidget(lbl_cs)
+        self.cmb_condense_sub = QComboBox()
+        self.cmb_condense_sub.addItem("Giữ phụ đề ngôn ngữ gốc", "original")
+        self.cmb_condense_sub.addItem("Dịch phụ đề sang ngôn ngữ đích", "translate")
+        self.cmb_condense_sub.addItem("Tắt phụ đề", "off")
+        saved_csub = str(((self.cfg.get("mode_profiles") or {}).get("condense") or {}).get("subtitle_mode") or "original")
+        idx_cs = self.cmb_condense_sub.findData(saved_csub)
+        self.cmb_condense_sub.setCurrentIndex(idx_cs if idx_cs >= 0 else 0)
+        self.cmb_condense_sub.currentIndexChanged.connect(self._on_quick_run_param_changed)
+        cs_row.addWidget(self.cmb_condense_sub, 1)
+        l.addWidget(self.condense_sub_widget)
+
+        l.addStretch(1)
 
         act_row = QHBoxLayout()
         act_row.setSpacing(8)
-        btn_run_now = QPushButton("▶  Bắt Đầu Chạy")
-        btn_run_now.setObjectName("PrimaryBtn")
-        btn_run_now.clicked.connect(self._run_immediate)
-        btn_add_q = QPushButton("+ Vào Hàng Đợi")
-        btn_add_q.clicked.connect(self._add_to_queue)
-        btn_stop = QPushButton("■ Dừng")
-        btn_stop.setObjectName("DangerBtn")
-        btn_stop.setFixedWidth(82)
-        btn_stop.clicked.connect(self._stop_worker)
-        act_row.addWidget(btn_run_now, 2)
-        act_row.addWidget(btn_add_q, 1)
-        act_row.addWidget(btn_stop)
+        self.btn_run_now = QPushButton("▶  Bắt Đầu Chạy")
+        self.btn_run_now.setObjectName("PrimaryBtn")
+        self.btn_run_now.setToolTip(
+            "Đưa vào Danh sách & bắt đầu render ngay (nếu máy đang chạy bài khác sẽ tự động xếp chạy nối tiếp luôn!)"
+        )
+        self.btn_run_now.clicked.connect(self._run_immediate)
+        self.btn_add_q = QPushButton("+ Hàng Đợi")
+        self.btn_add_q.setToolTip(
+            "Thêm vào Danh sách Render (nếu đang chạy dở máy sẽ tự động render tiếp bài này mà không cần bấm lại!)"
+        )
+        self.btn_add_q.clicked.connect(self._add_to_queue)
+        self.btn_stop = QPushButton("■ Dừng")
+        self.btn_stop.setObjectName("DangerBtn")
+        self.btn_stop.setFixedWidth(82)
+        self.btn_stop.setEnabled(False)
+        self.btn_stop.clicked.connect(self._stop_worker)
+        act_row.addWidget(self.btn_run_now, 2)
+        act_row.addWidget(self.btn_add_q, 1)
+        act_row.addWidget(self.btn_stop)
         l.addLayout(act_row)
-        left_col.addWidget(link_card)
 
-        # Queue Card
+        # === RIGHT SPLITTER: UNIFIED RENDER QUEUE + INLINE COPY (TOP) & STEPPER/LOG (BOTTOM) ===
+        self.right_splitter = QSplitter(Qt.Orientation.Vertical)
+        self.right_splitter.setChildrenCollapsible(False)
+
         q_card, ql = _make_card()
         qh = QHBoxLayout()
-        qh.addWidget(_lbl("Hàng Đợi Tự Động", "SectionTitle"))
+        qh.setSpacing(6)
+        self.chk_q_all = QCheckBox("Tất cả")
+        self.chk_q_all.setToolTip("Tích chọn toàn bộ danh sách để xóa sạch 1 phát")
+        self.chk_q_all.toggled.connect(self._on_select_all_queue_toggled)
+        qh.addWidget(self.chk_q_all)
+        self.lbl_q_hdr = _lbl("Danh Sách Render", "SectionTitle")
+        self.lbl_q_hdr.setWordWrap(False)
+        qh.addWidget(self.lbl_q_hdr)
+        self.lbl_queue_count = QLabel("0 mục")
+        self.lbl_queue_count.setObjectName("CountBadge")
+        qh.addWidget(self.lbl_queue_count)
         qh.addStretch()
-        btn_run_q = QPushButton("▶ Chạy tất cả")
-        btn_run_q.setObjectName("SuccessBtn")
-        btn_run_q.clicked.connect(self._run_queue)
-        btn_retry_q = QPushButton("🔄 Chạy lại")
-        btn_retry_q.setToolTip("Chạy lại các dòng đang chọn (hoặc tự chọn tất cả dòng bị lỗi failed nếu chưa chọn dòng nào)")
-        btn_retry_q.clicked.connect(self._retry_queue_jobs)
-        btn_del_q = QPushButton("Xóa chọn")
-        btn_del_q.clicked.connect(self._remove_selected_queue)
-        qh.addWidget(btn_run_q)
-        qh.addWidget(btn_retry_q)
-        qh.addWidget(btn_del_q)
+        self.btn_run_q = QPushButton("▶ Chạy chờ")
+        self.btn_run_q.setObjectName("CopyAccentBtn")
+        self.btn_run_q.setToolTip("Chạy toàn bộ các mục đang ở trạng thái Chờ")
+        self.btn_run_q.clicked.connect(self._run_queue)
+        self.btn_retry_q = QPushButton("↻ Chạy lại")
+        self.btn_retry_q.setToolTip("Chạy lại các mục đã tích chọn (hoặc toàn bộ mục bị lỗi)")
+        self.btn_retry_q.clicked.connect(self._retry_queue_jobs)
+        self.btn_del_q = QPushButton("🗑 Xóa")
+        self.btn_del_q.setObjectName("DangerBtn")
+        self.btn_del_q.setToolTip("Xóa ngay tất cả các mục đã tích chọn khỏi danh sách (tích 'Tất cả' để xóa hết 1 phát)")
+        self.btn_del_q.clicked.connect(self._remove_selected_queue)
+        qh.addWidget(self.btn_run_q)
+        qh.addWidget(self.btn_retry_q)
+        qh.addWidget(self.btn_del_q)
         ql.addLayout(qh)
 
+        # Keep hidden q_table synced for programmatic compatibility while rendering rich unified QueueRowCards
         self.q_table = QTableWidget(0, 3)
-        self.q_table.setHorizontalHeaderLabels(["Trạng thái", "Cấu hình", "Nguồn"])
-        self.q_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        self.q_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
-        self.q_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self.q_table.verticalHeader().setVisible(False)
-        self.q_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.q_table.customContextMenuRequested.connect(self._on_queue_context_menu)
-        self.q_table.cellDoubleClicked.connect(self._on_queue_double_clicked)
-        ql.addWidget(self.q_table, 1)
-        left_col.addWidget(q_card, 1)
+        self.q_table.setVisible(False)
 
-        # === RIGHT (58%): FULL-HEIGHT LIVE LOG ===
+        self.queue_stack = QStackedWidget()
+        q_empty = QFrame()
+        q_empty.setObjectName("EmptyStateBox")
+        qe_lay = QVBoxLayout(q_empty)
+        qe_lay.setContentsMargins(18, 22, 18, 22)
+        qe_lbl = QLabel(
+            "Danh sách render đang trống\n"
+            "• Dán link bên trái rồi bấm '▶ Bắt Đầu Chạy' hoặc '+ Hàng Đợi' (đang chạy mà thêm mới máy sẽ tự render nối tiếp luôn).\n"
+            "• Bài nào render xong sẽ hiện sẵn nút nhỏ 'Copy Title' và 'Title+#Tag' ngay cạnh để sao chép."
+        )
+        qe_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        qe_lbl.setWordWrap(True)
+        qe_lbl.setStyleSheet("color: #9AA8BC; font-size: 12px; line-height: 1.45;")
+        qe_lay.addStretch()
+        qe_lay.addWidget(qe_lbl)
+        qe_lay.addStretch()
+
+        self.q_scroll = QScrollArea()
+        self.q_scroll.setWidgetResizable(True)
+        self.q_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.q_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        self.q_cards_host = QWidget()
+        self.q_cards_host.setObjectName("TransparentBox")
+        self.q_cards_lay = QVBoxLayout(self.q_cards_host)
+        self.q_cards_lay.setContentsMargins(0, 2, 4, 2)
+        self.q_cards_lay.setSpacing(6)
+        self.q_cards_lay.addStretch()
+        self.q_scroll.setWidget(self.q_cards_host)
+
+        self.queue_stack.addWidget(q_empty)
+        self.queue_stack.addWidget(self.q_scroll)
+        ql.addWidget(self.queue_stack, 1)
+        self.right_splitter.addWidget(q_card)
+
+        # Progress Stepper & Collapsible Log Card
         log_card, ll = _make_card()
-        self.log_view = QTextEdit()
-        self.log_view.setObjectName("LogView")
-        self.log_view.setReadOnly(True)
-
         lh = QHBoxLayout()
-        lh.addWidget(_lbl("Tiến Độ & Log Chi Tiết", "SectionTitle"))
+        lh.setSpacing(6)
+        lh.addWidget(_lbl("Tiến Độ & Nhật Ký", "SectionTitle"))
         lh.addStretch()
-        btn_copy_log = QPushButton("Copy Log")
+        self.btn_toggle_log = QPushButton("Thu gọn Log")
+        self.btn_toggle_log.setObjectName("QuickPct")
+        self.btn_toggle_log.clicked.connect(lambda: self._toggle_log_panel())
+        btn_copy_log = QPushButton("Sao chép Log")
         btn_copy_log.setObjectName("QuickPct")
         btn_copy_log.clicked.connect(lambda: QApplication.clipboard().setText(self.log_view.toPlainText()))
         btn_clr_log = QPushButton("Xóa Log")
         btn_clr_log.setObjectName("QuickPct")
-        btn_clr_log.clicked.connect(self.log_view.clear)
+        btn_clr_log.clicked.connect(lambda: self.log_view.clear())
+        lh.addWidget(self.btn_toggle_log)
         lh.addWidget(btn_copy_log)
         lh.addWidget(btn_clr_log)
         ll.addLayout(lh)
 
-        self.lbl_status = _lbl("Sẵn sàng — dán link YouTube bên trái rồi bấm Bắt Đầu Chạy.", "SubtleHint")
+        # 5-Stage Pipeline Stepper
+        step_row = QHBoxLayout()
+        step_row.setSpacing(6)
+        self._step_pills: list[QLabel] = []
+        for s_lbl in ("1. Tải nguồn", "2. Tách cảnh", "3. Kịch bản AI", "4. Giọng & Sub", "5. Xuất CapCut"):
+            sp = QLabel(s_lbl)
+            sp.setObjectName("StepPill")
+            sp.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            sp.setProperty("stepState", "idle")
+            step_row.addWidget(sp, 1)
+            self._step_pills.append(sp)
+        ll.addLayout(step_row)
+
+        self.lbl_status = _lbl("Sẵn sàng — dán link bên trái rồi bấm '▶ Bắt Đầu Chạy' (Ctrl+Enter).", "SubtleHint")
         self.prog_bar = QProgressBar()
+        self.prog_bar.setFixedHeight(7)
         self.prog_bar.setTextVisible(False)
         self.prog_bar.setValue(0)
         ll.addWidget(self.lbl_status)
         ll.addWidget(self.prog_bar)
-        ll.addWidget(self.log_view, 1)
 
-        lay.addLayout(left_col, 42)
-        lay.addWidget(log_card, 58)
+        self.log_view = QTextEdit()
+        self.log_view.setObjectName("LogView")
+        self.log_view.setReadOnly(True)
+        self.log_view.document().setDocumentMargin(8)
+        self.log_view.setPlaceholderText("Nhật ký xử lý chi tiết sẽ hiển thị tại đây ngay khi bắt đầu chạy video...")
+        ll.addWidget(self.log_view, 1)
+        self.right_splitter.addWidget(log_card)
+        self.right_splitter.setStretchFactor(0, 64)
+        self.right_splitter.setStretchFactor(1, 36)
+
+        self.main_splitter.addWidget(link_card)
+        self.main_splitter.addWidget(self.right_splitter)
+        self.main_splitter.setStretchFactor(0, 41)
+        self.main_splitter.setStretchFactor(1, 59)
+        self.main_splitter.splitterMoved.connect(lambda *_: self._sync_responsive_compact_labels())
+        root_lay.addWidget(self.main_splitter, 1)
+
+        self._update_link_counter_badge()
         return page
 
-    # ------------------------------------------------------------------ PAGE 2: VIDEO CONFIG
+    # ------------------------------------------------------------------ PAGE 2: VIDEO CONFIG (2-COLUMN BENTO + STICKY SAVE)
     def _build_video_config_page(self) -> QWidget:
+        wrapper = QWidget()
+        w_lay = QVBoxLayout(wrapper)
+        w_lay.setContentsMargins(0, 0, 0, 0)
+        w_lay.setSpacing(0)
+
         page = QWidget()
         lay = QVBoxLayout(page)
-        lay.setContentsMargins(20, 18, 20, 18)
-        lay.setSpacing(14)
+        lay.setContentsMargins(20, 16, 20, 16)
+        lay.setSpacing(12)
 
-        # Card 1: Market / Language (Duration % & Auto-Channel Fetch live directly on Page 1 for fast per-run tweaks)
+        hdr_row = QHBoxLayout()
+        hdr_row.addWidget(_lbl("Cấu Hình Sản Xuất Video", "PageHeading"))
+        hdr_row.addStretch()
+        lbl_p2_sub = _lbl("Thiết lập giọng đọc, hook âm thanh gốc, tốc độ, khung hình và đích xuất mặc định.", "SubtleHint")
+        lbl_p2_sub.setWordWrap(False)
+        hdr_row.addWidget(lbl_p2_sub)
+        lay.addLayout(hdr_row)
+
+        # Bento Row 1 (2 Columns): Market/Language (Left) | CapCut Voice (Right)
+        r1 = QHBoxLayout()
+        r1.setSpacing(12)
+
         c1, l1 = _make_card()
         l1.addWidget(_lbl("Thị Trường & Ngôn Ngữ Đầu Ra", "SectionTitle"))
         self.cmb_country = QComboBox()
@@ -1222,36 +2064,83 @@ class ReviewVideoApp(QMainWindow):
         self.cmb_country.setCurrentIndex(idx_loc if idx_loc >= 0 else 0)
         self.cmb_country.currentIndexChanged.connect(self._on_country_changed)
         l1.addWidget(self.cmb_country)
-        l1.addWidget(_lbl("Mẹo: Thời lượng (%) và Tự gom thêm video cùng kênh đã được đặt ngay tại trang Chạy Video để tiện đổi mỗi lần chạy.", "SubtleHint"))
-        lay.addWidget(c1)
+        l1.addWidget(
+            _lbl(
+                "Thời lượng (%) và Gom video cùng kênh nằm sẵn ngoài trang Không Gian Chạy để chỉnh nhanh từng lượt.",
+                "SubtleHint",
+            )
+        )
+        l1.addStretch()
 
-        # Card 2: CapCut Voice (AI Auto vs Manual)
         c2, l2 = _make_card()
-        l2.addWidget(_lbl("Giọng Đọc CapCut", "SectionTitle"))
-        self.chk_ai_voice = QCheckBox("AI tự chọn giọng CapCut hợp chủ đề && trend (tự lọc theo quốc gia)")
+        self.voice_card = c2
+        l2.addWidget(_lbl("Giọng Đọc (CapCut / Tự Train)", "SectionTitle"))
+        self.lbl_voice_condense_note = _lbl(
+            "● Đang ở chế độ Thu Gọn Gốc — giữ nguyên tiếng thật của video gốc, không chèn giọng AI.",
+            "SubtleHint",
+        )
+        self.lbl_voice_condense_note.setStyleSheet("color: #34D399; font-size: 12px;")
+        self.lbl_voice_condense_note.setVisible(False)
+        l2.addWidget(self.lbl_voice_condense_note)
+
+        vp_track, vp_row = _make_segment_track()
+        self.vprov_grp = QButtonGroup(self)
+        self.vprov_grp.setExclusive(True)
+        saved_vp = str(self.cfg.get("default_voice_provider") or "capcut").strip().lower()
+        for vp_idx, (vp_lbl, vp_val) in enumerate([
+            ("🎙️ Giọng CapCut", "capcut"),
+            ("🧬 Tự Train (GPT-SoVITS)", "gptsovits"),
+        ]):
+            vb = QPushButton(vp_lbl)
+            vb.setObjectName("PillBtn")
+            vb.setCheckable(True)
+            if saved_vp == vp_val:
+                vb.setChecked(True)
+            self.vprov_grp.addButton(vb, vp_idx)
+            vp_row.addWidget(vb, 1)
+        if self.vprov_grp.checkedId() < 0:
+            self.vprov_grp.button(0).setChecked(True)
+        self.vprov_grp.idClicked.connect(lambda _id: self._on_voice_provider_changed())
+        l2.addWidget(vp_track)
+
+        self.chk_ai_voice = QCheckBox()
         self.chk_ai_voice.setChecked(bool(self.cfg.get("default_auto_voice", True)))
         self.chk_ai_voice.toggled.connect(self._toggle_manual_voice)
-        l2.addWidget(self.chk_ai_voice)
+        self.w_ai_voice_row = _make_wrapped_checkbox(self.chk_ai_voice, "AI tự chọn giọng CapCut hợp chủ đề & xu hướng (lọc theo quốc gia)")
+        l2.addWidget(self.w_ai_voice_row)
 
         v_row = QHBoxLayout()
+        v_row.setSpacing(8)
         self.cmb_voice = QComboBox()
         self.cmb_voice.setEnabled(not self.chk_ai_voice.isChecked())
         self.cmb_voice.currentIndexChanged.connect(self._refresh_active_cfg_summary)
         self.btn_preview = QPushButton("▶ Nghe thử")
         self.btn_preview.setEnabled(not self.chk_ai_voice.isChecked())
-        self.btn_preview.setFixedWidth(106)
+        self.btn_preview.setFixedWidth(98)
         self.btn_preview.clicked.connect(self._preview_voice)
+        self.btn_manage_gsv = QPushButton("🧬 Train / Kho")
+        self.btn_manage_gsv.setFixedWidth(112)
+        self.btn_manage_gsv.setToolTip("Train giọng mới 1-Click, thêm giọng từ Drive/.zip & bật Server GPT-SoVITS")
+        self.btn_manage_gsv.clicked.connect(self._open_gptsovits_manager)
+        self.btn_manage_gsv.setVisible(saved_vp == "gptsovits")
         v_row.addWidget(self.cmb_voice, 1)
         v_row.addWidget(self.btn_preview)
+        v_row.addWidget(self.btn_manage_gsv)
         l2.addLayout(v_row)
-        lay.addWidget(c2)
+        l2.addStretch()
 
-        # Card 3: Hook & Output Mode
-        c3, l3 = _make_card()
-        l3.addWidget(_lbl("Hook Âm Thanh Gốc & Chế Độ Xuất", "SectionTitle"))
-        l3.addWidget(_lbl("Hook giọng gốc (tự tìm đoạn hay nhất & cắt tròn 1 câu hoàn chỉnh)"))
-        hook_row = QHBoxLayout()
-        hook_row.setSpacing(8)
+        r1.addWidget(c1, 1)
+        r1.addWidget(c2, 1)
+        lay.addLayout(r1)
+
+        # Bento Row 2 (2 Columns): Original Audio Hook (Left) | Output Destination (Right)
+        r2 = QHBoxLayout()
+        r2.setSpacing(12)
+
+        c3_hook, l3h = _make_card()
+        l3h.addWidget(_lbl("Hook Âm Thanh Gốc", "SectionTitle"))
+        l3h.addWidget(_lbl("Tự tìm khoảnh khắc cao trào nhất và cắt tròn câu nói hoàn chỉnh:", "SubtleHint"))
+        hook_track, hook_row = _make_segment_track()
         self.hook_grp = QButtonGroup(self)
         self.hook_grp.setExclusive(True)
         self._hook_values = ["none", "start_only", "middle_only", "start_and_middle"]
@@ -1267,11 +2156,19 @@ class ReviewVideoApp(QMainWindow):
             self.hook_grp.addButton(b, i)
             hook_row.addWidget(b, 1)
         self.hook_grp.idClicked.connect(lambda _i: self._refresh_active_cfg_summary())
-        l3.addLayout(hook_row)
+        l3h.addWidget(hook_track)
+        self.lbl_hook_condense_note = _lbl(
+            "● Chế độ Thu Gọn Gốc tự tắt lặp Hook để tránh phát lại cùng 1 câu nói gốc 2 lần.",
+            "SubtleHint",
+        )
+        self.lbl_hook_condense_note.setStyleSheet("color: #34D399; font-size: 11.5px;")
+        self.lbl_hook_condense_note.setVisible(False)
+        l3h.addWidget(self.lbl_hook_condense_note)
+        l3h.addStretch()
 
-        l3.addWidget(_lbl("Đầu ra video"))
-        out_row = QHBoxLayout()
-        out_row.setSpacing(8)
+        c3_out, l3o = _make_card()
+        l3o.addWidget(_lbl("Đích Xuất Thành Phẩm", "SectionTitle"))
+        out_track, out_row = _make_segment_track()
         self.out_grp = QButtonGroup(self)
         self.out_grp.setExclusive(True)
         b_mp4 = QPushButton("Xuất MP4 cơ bản")
@@ -1289,106 +2186,135 @@ class ReviewVideoApp(QMainWindow):
         self.out_grp.idClicked.connect(lambda _i: self._refresh_active_cfg_summary())
         out_row.addWidget(b_mp4, 1)
         out_row.addWidget(b_cc, 1)
-        l3.addLayout(out_row)
-        lay.addWidget(c3)
+        l3o.addWidget(out_track)
+        self.chk_skip_mp4 = QCheckBox()
+        self.chk_skip_mp4.setChecked(bool(self.cfg.get("default_skip_master_mp4", False)))
+        self.chk_skip_mp4.setEnabled(self.out_grp.checkedId() == 1)
+        self.chk_skip_mp4.stateChanged.connect(lambda _s: self._refresh_active_cfg_summary())
+        self.out_grp.idClicked.connect(lambda i: self.chk_skip_mp4.setEnabled(i == 1))
+        l3o.addWidget(
+            _make_wrapped_checkbox(
+                self.chk_skip_mp4,
+                "Chỉ xuất dự án CapCut PC (bỏ qua ghép file MP4 xem trước)",
+                "Tăng tốc độ hoàn tất và tiết kiệm dung lượng ổ cứng khi chỉ dựng tiếp trong CapCut.",
+            )
+        )
+        l3o.addStretch()
 
-        # Card 4: Post-Render Speed & Volume (100% synced video + audio + subtitles)
+        r2.addWidget(c3_hook, 1)
+        r2.addWidget(c3_out, 1)
+        lay.addLayout(r2)
+
+        # Bento Row 3 (Full Width, 2 Internal Columns): Speed/Volume (Left) | Frame/Mirror/Quality (Right)
         c4, l4 = _make_card()
-        l4.addWidget(_lbl("Tốc Độ & Âm Lượng Thành Phẩm (chỉnh sau khi khớp hình + tiếng + sub)", "SectionTitle"))
-        sv_row = QHBoxLayout()
-        sv_row.setSpacing(16)
+        l4.addWidget(_lbl("Hậu Kỳ Tốc Độ, Âm Lượng, Khung Hình & Xử Lý Hình Ảnh", "SectionTitle"))
+        post_cols = QHBoxLayout()
+        post_cols.setSpacing(20)
 
-        spd_col = QVBoxLayout()
-        spd_col.setSpacing(5)
-        spd_col.addWidget(_lbl("Tốc độ video đầu ra (giữ khớp 100% hình, tiếng & sub)"))
+        left_post = QVBoxLayout()
+        left_post.setSpacing(10)
+        left_post.addWidget(_lbl("Tốc độ video đầu ra (giữ khớp 100% hình, tiếng & phụ đề):"))
         spd_r = QHBoxLayout()
-        spd_r.setSpacing(6)
+        spd_r.setSpacing(5)
         self.spn_speed = QDoubleSpinBox()
+        self.spn_speed.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+        self.spn_speed.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.spn_speed.setRange(0.75, 2.00)
         self.spn_speed.setSingleStep(0.05)
         self.spn_speed.setDecimals(2)
         self.spn_speed.setSuffix("x")
         self.spn_speed.setValue(float(self.cfg.get("default_final_speed", 1.0)))
-        self.spn_speed.setFixedWidth(98)
+        self.spn_speed.setMinimumWidth(88)
         self.spn_speed.valueChanged.connect(self._refresh_active_cfg_summary)
         spd_r.addWidget(self.spn_speed)
+        self._spd_preset_btns: list[tuple[float, QPushButton]] = []
         for sval in (1.0, 1.15, 1.20, 1.30, 1.40):
             lbl_s = "1.0x" if sval == 1.0 else f"{sval:.2f}x"
             sb = QPushButton(lbl_s)
             sb.setObjectName("QuickPct")
             sb.clicked.connect(lambda _=False, v=sval: self.spn_speed.setValue(v))
             spd_r.addWidget(sb)
+            self._spd_preset_btns.append((sval, sb))
         spd_r.addStretch()
-        spd_col.addLayout(spd_r)
+        left_post.addLayout(spd_r)
 
-        vol_col = QVBoxLayout()
-        vol_col.setSpacing(5)
-        vol_col.addWidget(_lbl("Âm lượng tổng đầu ra (có chống vỡ tiếng kiểu CapCut)"))
+        left_post.addWidget(_lbl("Âm lượng tổng đầu ra (có cân bằng chống vỡ tiếng):"))
         vol_r = QHBoxLayout()
-        vol_r.setSpacing(6)
+        vol_r.setSpacing(5)
         self.spn_vol = QSpinBox()
+        self.spn_vol.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+        self.spn_vol.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.spn_vol.setRange(20, 1000)
         self.spn_vol.setSingleStep(10)
         self.spn_vol.setSuffix("%")
         self.spn_vol.setValue(int(self.cfg.get("default_final_volume_pct", 100)))
-        self.spn_vol.setFixedWidth(104)
-        self.spn_vol.setToolTip("100% = 0 dB • 200% = +6 dB • 400% = +12 dB • 1000% = +20 dB (Max CapCut)")
+        self.spn_vol.setMinimumWidth(88)
+        self.spn_vol.setToolTip("100% = 0 dB • 200% = +6 dB • 400% = +12 dB • 1000% = +20 dB")
         self.spn_vol.valueChanged.connect(self._refresh_active_cfg_summary)
         vol_r.addWidget(self.spn_vol)
+        self._vol_preset_btns: list[tuple[int, QPushButton]] = []
         for vlabel, vval in (("100%", 100), ("+6dB", 200), ("+12dB", 400), ("Max 20dB", 1000)):
             vb = QPushButton(vlabel)
             vb.setObjectName("QuickPct")
             vb.clicked.connect(lambda _=False, v=vval: self.spn_vol.setValue(v))
             vol_r.addWidget(vb)
+            self._vol_preset_btns.append((vval, vb))
         vol_r.addStretch()
-        vol_col.addLayout(vol_r)
+        left_post.addLayout(vol_r)
+        left_post.addStretch()
 
-        sv_row.addLayout(spd_col, 52)
-        sv_row.addLayout(vol_col, 48)
-        l4.addLayout(sv_row)
-
-        # Frame & Position Studio (CapCut-style ratio + interactive drag/zoom) — single compact row
-        fr_row = QHBoxLayout()
-        fr_row.setSpacing(10)
-        self.chk_pause_frame = QCheckBox("Chỉnh trên video tải về")
-        self.chk_pause_frame.setToolTip(
-            "Chỉ áp dụng chỉnh khung hình khi tích ô này (tải xong sẽ mở bảng Chỉnh Khung Hình trên video thật). "
-            "Nếu bỏ tích, tool luôn giữ nguyên 100% khung hình gốc của video."
-        )
+        right_post = QVBoxLayout()
+        right_post.setSpacing(8)
+        fr_top = QHBoxLayout()
+        fr_top.setSpacing(8)
+        self.chk_pause_frame = QCheckBox()
         self.chk_pause_frame.setChecked(bool(self.cfg.get("default_pause_for_frame_edit", False)))
         self.chk_pause_frame.toggled.connect(self._refresh_active_cfg_summary)
+        fr_top.addWidget(
+            _make_wrapped_checkbox(
+                self.chk_pause_frame,
+                "Tạm dừng mở bảng Chỉnh Khung Hình trên video vừa tải",
+            ),
+            1,
+        )
+        btn_edit_frame = QPushButton("Chỉnh Khung Hình...")
+        btn_edit_frame.clicked.connect(self._open_frame_studio)
+        fr_top.addWidget(btn_edit_frame)
+        right_post.addLayout(fr_top)
+
         self.lbl_frame_summary = _lbl(f"Khung hình: {format_frame_summary(self.frame_transform)}", "SubtleHint")
         self.lbl_frame_summary.setStyleSheet(
-            "background:#0b0d12; border:1px solid #1f2433; border-radius:6px; padding:6px 10px; color:#93c5fd; font-size:12px;"
+            "background:#0E121A; border:1px solid #1F2838; border-radius:6px; padding:5px 10px; color:#93C5FD; font-size:12px;"
         )
-        btn_edit_frame = QPushButton("🖼️ Chỉnh Khung Hình (Kiểu CapCut)")
-        btn_edit_frame.setObjectName("PrimaryBtn")
-        btn_edit_frame.clicked.connect(self._open_frame_studio)
-        fr_row.addWidget(self.chk_pause_frame)
-        fr_row.addWidget(self.lbl_frame_summary, 1)
-        fr_row.addWidget(btn_edit_frame)
-        l4.addLayout(fr_row)
+        right_post.addWidget(self.lbl_frame_summary)
 
-        self.chk_random_mirror = QCheckBox("Random lật gương (~50% theo từng câu — lách bản quyền, tắt nếu video gốc có nhiều chữ)")
+        self.chk_random_mirror = QCheckBox()
         self.chk_random_mirror.setChecked(bool(self.cfg.get("default_random_mirror", False)))
         self.chk_random_mirror.toggled.connect(self._refresh_active_cfg_summary)
-        l4.addWidget(self.chk_random_mirror)
+        right_post.addWidget(
+            _make_wrapped_checkbox(
+                self.chk_random_mirror,
+                "Lật gương ngẫu nhiên khoảng 30% số cảnh",
+                "OpenCV tự động bỏ qua các đoạn phát hiện có chữ/phụ đề để hạn chế chữ bị đảo ngược.",
+            )
+        )
 
-        self.chk_max_quality_ai = QCheckBox("Chất lượng AI Tối Đa (Max Quality — lưới 4×4 Full HD, tư duy sâu + kiểm duyệt chuốt lời Pass 3B)")
+        self.chk_max_quality_ai = QCheckBox()
         self.chk_max_quality_ai.setChecked(bool(self.cfg.get("max_quality_ai", False)))
         self.chk_max_quality_ai.toggled.connect(self._refresh_active_cfg_summary)
-        l4.addWidget(self.chk_max_quality_ai)
-        lay.addWidget(c4)
+        right_post.addWidget(
+            _make_wrapped_checkbox(
+                self.chk_max_quality_ai,
+                "Chất lượng AI Tối Đa (Max Quality)",
+                "Đọc lưới ảnh 4×4 Full HD sắc nét và bật thêm bước kiểm duyệt chuốt lời Pass 3B.",
+            )
+        )
+        right_post.addStretch()
 
-        # Save Video Config as Default
-        s_row = QHBoxLayout()
-        btn_save_vcfg = QPushButton("💾  Lưu Cấu Hình Video Mặc Định")
-        btn_save_vcfg.setObjectName("SuccessBtn")
-        btn_save_vcfg.setFixedWidth(250)
-        btn_save_vcfg.clicked.connect(self._save_video_config)
-        s_row.addWidget(btn_save_vcfg)
-        s_row.addStretch()
-        lay.addLayout(s_row)
+        post_cols.addLayout(left_post, 48)
+        post_cols.addLayout(right_post, 52)
+        l4.addLayout(post_cols)
+        lay.addWidget(c4)
         lay.addStretch()
 
         scroll = QScrollArea()
@@ -1396,24 +2322,52 @@ class ReviewVideoApp(QMainWindow):
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
         scroll.setWidget(page)
-        return scroll
+        w_lay.addWidget(scroll, 1)
 
-    # ------------------------------------------------------------------ PAGE 2: CLEAN SETTINGS
+        # Sticky Footer outside QScrollArea (always visible on 1366x768 & 150% DPI!)
+        footer = QFrame()
+        footer.setObjectName("StickyFooter")
+        f_lay = QHBoxLayout(footer)
+        f_lay.setContentsMargins(20, 10, 20, 10)
+        lbl_f2 = _lbl("Các thay đổi trên trang này được áp dụng cho mọi tác vụ mới.", "SubtleHint")
+        lbl_f2.setWordWrap(False)
+        f_lay.addWidget(lbl_f2)
+        f_lay.addStretch()
+        btn_save_vcfg = QPushButton("Lưu Cấu Hình Mặc Định")
+        btn_save_vcfg.setObjectName("PrimaryBtn")
+        btn_save_vcfg.clicked.connect(self._save_video_config)
+        f_lay.addWidget(btn_save_vcfg)
+        w_lay.addWidget(footer)
+        return wrapper
+
+    # ------------------------------------------------------------------ PAGE 3: SYSTEM SETTINGS (BENTO + SCROLL + STICKY SAVE)
     def _build_settings_page(self) -> QWidget:
+        wrapper = QWidget()
+        w_lay = QVBoxLayout(wrapper)
+        w_lay.setContentsMargins(0, 0, 0, 0)
+        w_lay.setSpacing(0)
+
         page = QWidget()
         lay = QVBoxLayout(page)
-        lay.setContentsMargins(20, 18, 20, 18)
-        lay.setSpacing(14)
+        lay.setContentsMargins(20, 16, 20, 16)
+        lay.setSpacing(12)
 
-        # Card 1: AI Brain Selector — Antigravity/Gemini CLI (Hydrogen) OR Codex CLI (ChatGPT gpt-6.1-sol)
+        hdr_row = QHBoxLayout()
+        hdr_row.addWidget(_lbl("Cài Đặt Hệ Thống & Kết Nối", "PageHeading"))
+        hdr_row.addStretch()
+        lbl_p3_sub = _lbl("Quản lý Bộ não AI, Cookie YouTube Cloud, Thư mục CapCut PC và Bộ nhớ đệm.", "SubtleHint")
+        lbl_p3_sub.setWordWrap(False)
+        hdr_row.addWidget(lbl_p3_sub)
+        lay.addLayout(hdr_row)
+
+        # Bento Row 1 (Full Width): AI Brain Selector
         c1, l1 = _make_card()
-        l1.addWidget(_lbl("Bộ Não AI (Chọn 1 trong 2)", "SectionTitle"))
+        l1.addWidget(_lbl("Bộ Não AI Đạo Diễn", "SectionTitle"))
 
-        ai_row = QHBoxLayout()
-        ai_row.setSpacing(8)
+        ai_track, ai_row = _make_segment_track()
         self.ai_grp = QButtonGroup(self)
         self.ai_grp.setExclusive(True)
-        b_agy = QPushButton("⚡ Gemini CLI (AGY)")
+        b_agy = QPushButton("⚡ Gemini CLI (Antigravity — AGY)")
         b_agy.setObjectName("PillBtn")
         b_agy.setCheckable(True)
         b_codex = QPushButton("🧠 Codex CLI (ChatGPT — gpt-6.1-sol)")
@@ -1428,31 +2382,49 @@ class ReviewVideoApp(QMainWindow):
         self.ai_grp.addButton(b_codex, 1)
         ai_row.addWidget(b_agy, 1)
         ai_row.addWidget(b_codex, 1)
-        l1.addLayout(ai_row)
+        l1.addWidget(ai_track)
 
         # Panel A: Antigravity CLI
         self.agy_panel = QWidget()
+        self.agy_panel.setObjectName("TransparentBox")
         agy_v = QVBoxLayout(self.agy_panel)
-        agy_v.setContentsMargins(0, 6, 0, 0)
+        agy_v.setContentsMargins(0, 4, 0, 0)
         agy_v.setSpacing(8)
-        exe_path = AntigravityProcessor.executable() or "Chưa cài (bấm Đăng nhập Google sẽ tự tải & cài từ Google)"
+        exe_path = AntigravityProcessor.executable() or "Chưa cài (bấm Đăng nhập Google sẽ tự tải & cài đặt)"
         self.lbl_agy_status = _lbl(f"CLI: {exe_path}", "SubtleHint")
         agy_v.addWidget(self.lbl_agy_status)
+
+        agy_mdl_row = QHBoxLayout()
+        agy_mdl_row.setSpacing(8)
+        lbl_agy_m = _lbl("Model AGY:")
+        lbl_agy_m.setWordWrap(False)
+        agy_mdl_row.addWidget(lbl_agy_m)
+        self.cmb_agy_model = QComboBox()
+        self.cmb_agy_model.setMinimumWidth(280)
+        self._populate_agy_model_combo(force_refresh=False)
+        self.cmb_agy_model.currentIndexChanged.connect(self._on_agy_model_changed)
+        agy_mdl_row.addWidget(self.cmb_agy_model, 1)
+        btn_agy_reload_m = QPushButton("↻ Tải lại Model")
+        btn_agy_reload_m.setToolTip("Quét trực tiếp danh sách model mới nhất từ lệnh `agy models`")
+        btn_agy_reload_m.clicked.connect(lambda: self._populate_agy_model_combo(force_refresh=True))
+        agy_mdl_row.addWidget(btn_agy_reload_m)
+        agy_v.addLayout(agy_mdl_row)
+
         self.lbl_agy_quota = _lbl("⚡ Quota Gemini còn lại: đang kiểm tra...", "SubtleHint")
         self.lbl_agy_quota.setStyleSheet(
-            "background:#0b0d12; border:1px solid #1f2433; border-radius:6px; padding:6px 10px; color:#93c5fd; font-size:12px;"
+            "background:#0E121A; border:1px solid #1F2838; border-radius:6px; padding:6px 10px; color:#93C5FD; font-size:12px;"
         )
         agy_v.addWidget(self.lbl_agy_quota)
         agy_row = QHBoxLayout()
-        self.btn_agy_login = QPushButton("🔐 Đăng nhập Google")
-        self.btn_agy_login.setObjectName("PrimaryBtn")
+        agy_row.setSpacing(8)
+        self.btn_agy_login = QPushButton("Đăng nhập Google")
         self.btn_agy_login.clicked.connect(lambda: self._run_agy_auth("login"))
-        self.btn_agy_logout = QPushButton("🔄 Đổi tài khoản")
+        self.btn_agy_logout = QPushButton("Đổi tài khoản")
         self.btn_agy_logout.clicked.connect(lambda: self._run_agy_auth("logout"))
-        self.btn_agy_check = QPushButton("🔎 Kiểm tra kết nối")
+        self.btn_agy_check = QPushButton("Kiểm tra kết nối")
         self.btn_agy_check.clicked.connect(lambda: self._run_agy_auth("check"))
-        self.btn_agy_quota = QPushButton("📊 Xem Quota %")
-        self.btn_agy_quota.clicked.connect(self._refresh_agy_quota)
+        self.btn_agy_quota = QPushButton("Xem Quota %")
+        self.btn_agy_quota.clicked.connect(lambda: self._refresh_agy_quota(manual=True))
         agy_row.addWidget(self.btn_agy_login)
         agy_row.addWidget(self.btn_agy_logout)
         agy_row.addWidget(self.btn_agy_check)
@@ -1461,12 +2433,13 @@ class ReviewVideoApp(QMainWindow):
         agy_v.addLayout(agy_row)
         l1.addWidget(self.agy_panel)
 
-        # Panel B: Codex CLI (keys auto-synced from Google Sheet — zero exposed raw keys on UI!)
+        # Panel B: Codex CLI
         from review_engine.llm_client import LLMClient as _LLMCheck
 
         self.codex_panel = QWidget()
+        self.codex_panel.setObjectName("TransparentBox")
         cdx_v = QVBoxLayout(self.codex_panel)
-        cdx_v.setContentsMargins(0, 6, 0, 0)
+        cdx_v.setContentsMargins(0, 4, 0, 0)
         cdx_v.setSpacing(8)
         codex_exe = _LLMCheck.find_codex_executable() or "Chưa tìm thấy codex.cmd"
         saved_k_cnt = len([k for k in (self.cfg.get("codex_api_keys") or []) if str(k).strip()])
@@ -1481,16 +2454,16 @@ class ReviewVideoApp(QMainWindow):
         srv_row.addWidget(_lbl("Server API:"))
         self.cmb_codex_provider = QComboBox()
         self.cmb_codex_provider.addItem("XingchiAPI (gpt-6.1-sol)", "xingchi")
-        self.cmb_codex_provider.addItem("AgentRouter (agentrouter.org — gpt-6.2-sol)", "agentrouter")
+        self.cmb_codex_provider.addItem("AgentRouter (agentrouter.org — DeepSeek)", "agentrouter")
         cur_prov = str(self.cfg.get("codex_provider") or "xingchi").strip().lower()
         self.cmb_codex_provider.setCurrentIndex(1 if cur_prov == "agentrouter" else 0)
         self.cmb_codex_provider.currentIndexChanged.connect(self._on_codex_provider_changed)
-        srv_row.addWidget(self.cmb_codex_provider)
+        srv_row.addWidget(self.cmb_codex_provider, 1)
         srv_row.addStretch()
         cdx_v.addLayout(srv_row)
 
-        # AgentRouter quick config panel (Base URL, Model, Multi-Key box — shown only when AgentRouter is selected)
         self.ar_box = QWidget()
+        self.ar_box.setObjectName("TransparentBox")
         ar_v = QVBoxLayout(self.ar_box)
         ar_v.setContentsMargins(0, 4, 0, 4)
         ar_v.setSpacing(6)
@@ -1498,28 +2471,38 @@ class ReviewVideoApp(QMainWindow):
         ar_top.setSpacing(6)
         ar_top.addWidget(_lbl("Base URL:"))
         self.edt_ar_url = QLineEdit(str(self.cfg.get("agentrouter_base_url") or "https://agentrouter.org/v1"))
-        self.edt_ar_url.setMinimumWidth(210)
         ar_top.addWidget(self.edt_ar_url, 2)
         ar_top.addWidget(_lbl("Model:"))
-        self.edt_ar_model = QLineEdit(str(self.cfg.get("agentrouter_model") or "gpt-6.2-sol"))
-        self.edt_ar_model.setFixedWidth(130)
-        ar_top.addWidget(self.edt_ar_model, 1)
+        self.edt_ar_model = QLineEdit(str(self.cfg.get("agentrouter_model") or "deepseek-v3.2"))
+        self.edt_ar_model.setFixedWidth(140)
+        ar_top.addWidget(self.edt_ar_model)
         ar_v.addLayout(ar_top)
 
-        ar_v.addWidget(_lbl("API Keys AgentRouter (mỗi dòng 1 key — tự xoay vòng khi hết/lỗi):", "SubtleHint"))
+        ar_key_hdr = QHBoxLayout()
+        ar_key_hdr.addWidget(_lbl("API Keys AgentRouter (mỗi dòng 1 key — tự xoay vòng khi hết/lỗi):", "SubtleHint"))
+        ar_key_hdr.addStretch()
+        self.btn_toggle_ar_keys = QPushButton("Hiện / Sửa key")
+        self.btn_toggle_ar_keys.setObjectName("QuickPct")
+        self.btn_toggle_ar_keys.setCheckable(True)
+        self.btn_toggle_ar_keys.toggled.connect(self._on_toggle_ar_keys_visibility)
+        ar_key_hdr.addWidget(self.btn_toggle_ar_keys)
+        ar_v.addLayout(ar_key_hdr)
+
         self.edt_ar_keys = QPlainTextEdit()
-        self.edt_ar_keys.setFixedHeight(64)
-        self.edt_ar_keys.setPlaceholderText("Dán 1 hoặc nhiều key sk-... (mỗi dòng 1 key)")
-        existing_ar = list(self.cfg.get("agentrouter_api_keys") or [])
+        self.edt_ar_keys.setFixedHeight(68)
+        self.edt_ar_keys.setPlaceholderText("Bấm 'Hiện / Sửa key' để dán hoặc chỉnh sửa danh sách key sk-...")
+        existing_ar = [str(k).strip() for k in (self.cfg.get("agentrouter_api_keys") or []) if str(k).strip()]
         s_ar = str(self.cfg.get("agentrouter_api_key") or "").strip()
         if s_ar and s_ar not in existing_ar:
             existing_ar.insert(0, s_ar)
-        self.edt_ar_keys.setPlainText("\n".join(existing_ar))
+        self._ar_keys_raw: list[str] = existing_ar
+        self._ar_keys_revealed: bool = False
+        self._render_ar_keys_box()
         ar_v.addWidget(self.edt_ar_keys)
 
         ar_btn_row = QHBoxLayout()
-        btn_save_ar = QPushButton("💾 Lưu API AgentRouter")
-        btn_save_ar.setObjectName("PrimaryBtn")
+        btn_save_ar = QPushButton("Lưu API AgentRouter")
+        btn_save_ar.setObjectName("CopyAccentBtn")
         btn_save_ar.clicked.connect(self._save_agentrouter_settings)
         ar_btn_row.addWidget(btn_save_ar)
         ar_btn_row.addStretch()
@@ -1528,12 +2511,12 @@ class ReviewVideoApp(QMainWindow):
         cdx_v.addWidget(self.ar_box)
 
         cdx_row = QHBoxLayout()
-        self.btn_test_codex = QPushButton("🧪 Kiểm tra Codex CLI")
-        self.btn_test_codex.setObjectName("PrimaryBtn")
+        cdx_row.setSpacing(8)
+        self.btn_test_codex = QPushButton("Kiểm tra Codex CLI")
         self.btn_test_codex.clicked.connect(self._test_codex_cli)
-        self.btn_install_codex = QPushButton("⬇ Tự cài Codex CLI")
+        self.btn_install_codex = QPushButton("Tự cài Codex CLI")
         self.btn_install_codex.clicked.connect(lambda: self._install_cli_auto("codex"))
-        btn_sync_now = QPushButton("🔄 Đồng bộ Cloud ngay")
+        btn_sync_now = QPushButton("Đồng bộ Cloud ngay")
         btn_sync_now.clicked.connect(lambda: self._run_cloud_sync(mode="pull", silent=False, force_cookie=False))
         cdx_row.addWidget(self.btn_test_codex)
         cdx_row.addWidget(self.btn_install_codex)
@@ -1546,17 +2529,20 @@ class ReviewVideoApp(QMainWindow):
         self._on_ai_backend_toggled(1 if cur_backend == "codex" else 0, save_now=False)
         lay.addWidget(c1)
 
-        # Card 2: Shared YouTube Cookie (Firefox Dedicated Profile + Auto Cloud Sync)
+        # Bento Row 2 (2 Equal Columns): YouTube Cloud Cookie (Left) | CapCut Drafts Folder (Right)
         from core import cloud_sync as _cs
 
         _sync_url, _sync_sec, sync_owner = _cs.get_sync_settings(self.cfg)
+        mid_row = QHBoxLayout()
+        mid_row.setSpacing(12)
+
         c2, l2 = _make_card()
         ck_hdr = QHBoxLayout()
-        ck_hdr.addWidget(_lbl("Cookie YouTube Dùng Chung (Tự Đồng Bộ Cloud)", "SectionTitle"))
+        ck_hdr.addWidget(_lbl("Cookie YouTube Dùng Chung (Cloud)", "SectionTitle"))
         ck_hdr.addStretch()
-        ck_hdr.addWidget(_lbl("Tên máy:"))
+        ck_hdr.addWidget(_lbl("Máy:"))
         self.edt_sync_owner = QLineEdit(sync_owner)
-        self.edt_sync_owner.setFixedWidth(160)
+        self.edt_sync_owner.setFixedWidth(135)
         ck_hdr.addWidget(self.edt_sync_owner)
         l2.addLayout(ck_hdr)
 
@@ -1564,15 +2550,16 @@ class ReviewVideoApp(QMainWindow):
         l2.addWidget(self.lbl_ff_status)
 
         ff_lay = QHBoxLayout()
-        self.btn_grab_ff = QPushButton("🦊 Lấy Cookie mới (tự đẩy Cloud)")
-        self.btn_grab_ff.setObjectName("PrimaryBtn")
+        ff_lay.setSpacing(6)
+        self.btn_grab_ff = QPushButton("Lấy Cookie mới")
         self.btn_grab_ff.clicked.connect(lambda: self._run_firefox_cookie_grab(reset_profile=True))
-        self.btn_sync_rot_ck = QPushButton("♻️ Đổi Cookie khác")
+        self.btn_sync_rot_ck = QPushButton("Đổi Cookie")
         self.btn_sync_rot_ck.setToolTip("Đánh dấu cookie hiện tại đã chết trên Cloud và lấy cookie sống của máy khác.")
         self.btn_sync_rot_ck.clicked.connect(lambda: self._run_cloud_sync(mode="rotate_cookie", silent=False))
-        btn_test_ff = QPushButton("🧪 Test Cookie")
+        btn_test_ff = QPushButton("Test")
         btn_test_ff.clicked.connect(self._test_firefox_cookie)
-        btn_del_ff = QPushButton("🗑 Xóa")
+        btn_del_ff = QPushButton("Xóa")
+        btn_del_ff.setObjectName("DangerBtn")
         btn_del_ff.clicked.connect(self._clear_firefox_cookie)
         ff_lay.addWidget(self.btn_grab_ff)
         ff_lay.addWidget(self.btn_sync_rot_ck)
@@ -1580,64 +2567,82 @@ class ReviewVideoApp(QMainWindow):
         ff_lay.addWidget(btn_del_ff)
         ff_lay.addStretch()
         l2.addLayout(ff_lay)
-        lay.addWidget(c2)
+        l2.addStretch()
 
-        # Card 3: CapCut PC Drafts Folder (with PC-wide scanner!)
         c3, l3 = _make_card()
-        l3.addWidget(_lbl("Thư Mục Dự Án CapCut PC (khi chọn Bắn sang CapCut)", "SectionTitle"))
-        cc_row = QHBoxLayout()
+        l3.addWidget(_lbl("Thư Mục Dự Án CapCut PC", "SectionTitle"))
         self.edt_cc_dir = QLineEdit(str(self.cfg.get("capcut_drafts_dir") or default_capcut_drafts_dir()))
-        self.btn_cc_scan = QPushButton("🔍 Quét toàn PC")
-        self.btn_cc_scan.setObjectName("PrimaryBtn")
+        l3.addWidget(self.edt_cc_dir)
+        cc_row = QHBoxLayout()
+        cc_row.setSpacing(6)
+        self.btn_cc_scan = QPushButton("Quét toàn PC")
         self.btn_cc_scan.clicked.connect(self._scan_capcut_folders)
-        btn_cc_browse = QPushButton("📂 Chọn...")
+        btn_cc_browse = QPushButton("Chọn thư mục...")
         btn_cc_browse.clicked.connect(self._pick_capcut_dir)
-        btn_cc_open = QPushButton("Mở")
+        btn_cc_open = QPushButton("Mở thư mục")
         btn_cc_open.clicked.connect(self._open_capcut_dir)
-        cc_row.addWidget(self.edt_cc_dir, 1)
         cc_row.addWidget(self.btn_cc_scan)
         cc_row.addWidget(btn_cc_browse)
         cc_row.addWidget(btn_cc_open)
+        cc_row.addStretch()
         l3.addLayout(cc_row)
         self.lbl_cc_status = _lbl("Bấm 'Quét toàn PC' để tự tìm thư mục chứa project CapCut trên mọi ổ đĩa.", "SubtleHint")
         l3.addWidget(self.lbl_cc_status)
-        lay.addWidget(c3)
+        l3.addStretch()
 
-        # Card 4: Disk Cleanup (temp/ + output/ + completed queue items)
+        mid_row.addWidget(c2, 1)
+        mid_row.addWidget(c3, 1)
+        lay.addLayout(mid_row)
+
+        # Bento Row 3 (Full Width): Disk Storage & Isolated Ghost Danger Action
         c4, l4 = _make_card()
-        l4.addWidget(_lbl("🧹 Dọn Dẹp Bộ Nhớ & Video Cũ (Giải Phóng Ổ Đĩa)", "SectionTitle"))
+        l4.addWidget(_lbl("Dung Lượng Lưu Trữ & Dọn Dẹp Ổ Đĩa", "SectionTitle"))
         self.lbl_disk_usage = _lbl("Đang tính dung lượng temp/ và output/...", "SubtleHint")
         l4.addWidget(self.lbl_disk_usage)
         cln_row = QHBoxLayout()
-        btn_scan_disk = QPushButton("🔄 Quét dung lượng")
+        cln_row.setSpacing(8)
+        btn_scan_disk = QPushButton("↻ Quét dung lượng")
         btn_scan_disk.clicked.connect(self._refresh_disk_usage)
-        btn_clean_temp = QPushButton("🧹 Xóa file tạm (temp/)")
+        btn_clean_temp = QPushButton("Xóa file tạm (temp/)")
         btn_clean_temp.clicked.connect(lambda: self._cleanup_storage("temp"))
-        btn_clean_output = QPushButton("🗑 Xóa video đã xuất (output/)")
+        btn_clean_output = QPushButton("Xóa video cũ (output/)")
         btn_clean_output.clicked.connect(lambda: self._cleanup_storage("output"))
-        btn_clean_all = QPushButton("💥 Dọn SẠCH TẤT CẢ (temp + output + lịch sử đã xong)")
+        btn_clean_all = QPushButton("Dọn SẠCH TẤT CẢ (temp + output + lịch sử)")
         btn_clean_all.setObjectName("DangerBtn")
         btn_clean_all.clicked.connect(lambda: self._cleanup_storage("all"))
         cln_row.addWidget(btn_scan_disk)
         cln_row.addWidget(btn_clean_temp)
         cln_row.addWidget(btn_clean_output)
-        cln_row.addWidget(btn_clean_all)
         cln_row.addStretch()
+        cln_row.addWidget(btn_clean_all)
         l4.addLayout(cln_row)
         lay.addWidget(c4)
+        lay.addStretch()
         QTimer.singleShot(800, self._refresh_disk_usage)
 
-        # Save Button
-        save_row = QHBoxLayout()
-        btn_save = QPushButton("💾  Lưu Cài Đặt")
-        btn_save.setObjectName("SuccessBtn")
-        btn_save.setFixedWidth(180)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        scroll.setWidget(page)
+        w_lay.addWidget(scroll, 1)
+
+        # Sticky Save Footer outside QScrollArea
+        footer = QFrame()
+        footer.setObjectName("StickyFooter")
+        f_lay = QHBoxLayout(footer)
+        f_lay.setContentsMargins(20, 10, 20, 10)
+        lbl_f3 = _lbl("Cài đặt hệ thống được lưu cục bộ an toàn vào config.json.", "SubtleHint")
+        lbl_f3.setWordWrap(False)
+        f_lay.addWidget(lbl_f3)
+        f_lay.addStretch()
+        btn_save = QPushButton("Lưu Cài Đặt")
+        btn_save.setObjectName("PrimaryBtn")
+        btn_save.setFixedWidth(170)
         btn_save.clicked.connect(self._save_settings)
-        save_row.addWidget(btn_save)
-        save_row.addStretch()
-        lay.addLayout(save_row)
-        lay.addStretch()
-        return page
+        f_lay.addWidget(btn_save)
+        w_lay.addWidget(footer)
+        return wrapper
 
     # ------------------------------------------------------------------ INTERACTION LOGIC
     @staticmethod
@@ -1740,27 +2745,89 @@ class ReviewVideoApp(QMainWindow):
             f"Đã xóa {removed} mục cũ!" + (f"\n(Có {failed} file đang được ứng dụng khác mở nên được bỏ qua.)" if failed else ""),
         )
 
-    def _on_country_changed(self):
-        loc = self.cmb_country.currentData() or "en-US"
-        voices = list_capcut_voices(locale=loc)
-        saved_vid = str(self.cfg.get("default_voice_id") or "").strip()
+    def _current_voice_provider(self) -> str:
+        if hasattr(self, "vprov_grp") and self.vprov_grp.checkedId() == 1:
+            return "gptsovits"
+        return "capcut"
+
+    def _on_voice_provider_changed(self):
+        self._populate_voice_combo()
+        self._refresh_active_cfg_summary()
+
+    def _open_gptsovits_manager(self):
+        from studios.gptsovits_voice_studio import GPTSoVITSVoiceStudioDialog
+
+        cur_url = str(self.cfg.get("gptsovits_api_url") or "http://127.0.0.1:9880")
+        cur_dir = str(self.cfg.get("gptsovits_dir") or "")
+        dlg = GPTSoVITSVoiceStudioDialog(api_url=cur_url, gptsovits_dir=cur_dir, parent=self)
+        if dlg.exec():
+            self.cfg = load_config()
+            self.cfg["gptsovits_api_url"] = dlg.get_api_url()
+            self.cfg["gptsovits_dir"] = dlg.get_gptsovits_dir()
+            save_config(self.cfg)
+        self._populate_voice_combo()
+        self._refresh_active_cfg_summary()
+
+    def _populate_voice_combo(self):
+        if not hasattr(self, "cmb_voice"):
+            return
+        prov = self._current_voice_provider()
+        is_gsv = prov == "gptsovits"
+        is_cond = self._current_work_mode() == "condense"
+
+        if hasattr(self, "w_ai_voice_row"):
+            self.w_ai_voice_row.setVisible(not is_gsv)
+        if hasattr(self, "btn_manage_gsv"):
+            self.btn_manage_gsv.setVisible(is_gsv)
+            self.btn_manage_gsv.setEnabled(not is_cond)
+
         self.cmb_voice.blockSignals(True)
         self.cmb_voice.clear()
-        match_idx = 0
-        for i, v in enumerate(voices):
-            self.cmb_voice.addItem(f"{v['name']}  ({v['id']})", v["id"])
-            if saved_vid and v["id"] == saved_vid:
-                match_idx = i
-        if not voices:
-            self.cmb_voice.addItem("(Không có giọng CapCut)", "")
+        if is_gsv:
+            from core.gptsovits_voices import list_gptsovits_voices
+
+            gsv_voices = list_gptsovits_voices()
+            saved_gsv = str(self.cfg.get("default_gptsovits_voice_id") or "").strip()
+            match_idx = 0
+            for i, v in enumerate(gsv_voices):
+                tag = "✅" if v["ready"] else ("☁️ Drive" if v["drive_url"] else "⚠️")
+                self.cmb_voice.addItem(f"{tag} {v['name']}  [{v['language']}]", v["id"])
+                if saved_gsv and v["id"] == saved_gsv:
+                    match_idx = i
+            if not gsv_voices:
+                self.cmb_voice.addItem("(Chưa có giọng — bấm '⚙️ Kho giọng' để thêm)", "")
+            else:
+                self.cmb_voice.setCurrentIndex(match_idx)
+            self.cmb_voice.setEnabled(not is_cond)
+            self.btn_preview.setEnabled((not is_cond) and bool(gsv_voices))
         else:
-            self.cmb_voice.setCurrentIndex(match_idx)
+            loc = self.cmb_country.currentData() or "en-US"
+            voices = list_capcut_voices(locale=loc)
+            saved_vid = str(self.cfg.get("default_voice_id") or "").strip()
+            match_idx = 0
+            for i, v in enumerate(voices):
+                self.cmb_voice.addItem(f"{v['name']}  ({v['id']})", v["id"])
+                if saved_vid and v["id"] == saved_vid:
+                    match_idx = i
+            if not voices:
+                self.cmb_voice.addItem("(Không có giọng CapCut)", "")
+            else:
+                self.cmb_voice.setCurrentIndex(match_idx)
+            manual_ok = (not is_cond) and (not self.chk_ai_voice.isChecked())
+            self.cmb_voice.setEnabled(manual_ok)
+            self.btn_preview.setEnabled(manual_ok)
         self.cmb_voice.blockSignals(False)
+
+    def _on_country_changed(self):
+        self._populate_voice_combo()
         self._refresh_active_cfg_summary()
 
     def _toggle_manual_voice(self, ai_checked: bool):
-        self.cmb_voice.setEnabled(not ai_checked)
-        self.btn_preview.setEnabled(not ai_checked)
+        if self._current_voice_provider() == "gptsovits":
+            return
+        is_cond = self._current_work_mode() == "condense"
+        self.cmb_voice.setEnabled((not is_cond) and (not ai_checked))
+        self.btn_preview.setEnabled((not is_cond) and (not ai_checked))
         self._refresh_active_cfg_summary()
 
     def _resolve_latest_sample_video(self) -> str:
@@ -1796,41 +2863,458 @@ class ReviewVideoApp(QMainWindow):
             self.lbl_frame_summary.setText(f"Khung hình: {format_frame_summary(self.frame_transform)}")
             self._refresh_active_cfg_summary()
 
+    def _current_work_mode(self) -> str:
+        if hasattr(self, "work_mode_grp"):
+            cid = self.work_mode_grp.checkedId()
+            if cid == 1:
+                return "condense"
+            if cid == 2:
+                return "documentary"
+        return "review"
+
+    def _on_work_mode_clicked(self, btn_id: int):
+        new_mode = "condense" if btn_id == 1 else ("documentary" if btn_id == 2 else "review")
+        old_mode = getattr(self, "_active_work_mode", "review")
+        if new_mode == old_mode:
+            return
+        # Save outgoing mode's independent parameters first (never clobber Review <-> Condense!)
+        self.cfg = load_config()
+        profs = dict(self.cfg.get("mode_profiles") or {})
+        old_p = dict(profs.get(old_mode) or {})
+        old_p["pct"] = int(self.spn_pct.value())
+        if old_mode == "review" and hasattr(self, "hook_grp"):
+            h_i = max(0, self.hook_grp.checkedId())
+            old_p["hook"] = self._hook_values[h_i] if h_i < len(self._hook_values) else "start_and_middle"
+        elif old_mode == "condense" and hasattr(self, "cmb_condense_sub"):
+            old_p["subtitle_mode"] = str(self.cmb_condense_sub.currentData() or "original")
+        profs[old_mode] = old_p
+        self.cfg["mode_profiles"] = profs
+        self.cfg["default_work_mode"] = new_mode
+        save_config(self.cfg)
+
+        self._active_work_mode = new_mode
+        self._sync_work_mode_ui(initial=False)
+
+    def _sync_work_mode_ui(self, initial: bool = False):
+        mode = self._current_work_mode()
+        is_cond = (mode == "condense")
+        profs = dict(self.cfg.get("mode_profiles") or {})
+
+        # Update quick % preset buttons cleanly for each mode
+        presets = (30, 40, 50, 65) if is_cond else (15, 25, 40, 50)
+        for btn, pval in zip(getattr(self, "_pct_preset_btns", []), presets):
+            btn._pct_val = pval
+            btn.setText(f"{pval}%")
+
+        # Restore target mode's saved % (default 50% for Condense, saved default_duration_percent for Review)
+        if is_cond:
+            cond_prof = dict(profs.get("condense") or {})
+            target_pct = int(cond_prof.get("pct") or 50)
+            sub_val = str(cond_prof.get("subtitle_mode") or "original")
+            if hasattr(self, "cmb_condense_sub"):
+                idx_s = self.cmb_condense_sub.findData(sub_val)
+                self.cmb_condense_sub.blockSignals(True)
+                self.cmb_condense_sub.setCurrentIndex(idx_s if idx_s >= 0 else 0)
+                self.cmb_condense_sub.blockSignals(False)
+        else:
+            rev_prof = dict(profs.get("review") or {})
+            target_pct = int(rev_prof.get("pct") or self.cfg.get("default_duration_percent", 25))
+            if hasattr(self, "hook_grp") and rev_prof.get("hook") in self._hook_values:
+                h_idx = self._hook_values.index(rev_prof["hook"])
+                btn_h = self.hook_grp.button(h_idx)
+                if btn_h:
+                    btn_h.setChecked(True)
+
+        if hasattr(self, "spn_pct"):
+            self.spn_pct.blockSignals(True)
+            self.spn_pct.setValue(target_pct)
+            self.spn_pct.blockSignals(False)
+
+        if hasattr(self, "condense_sub_widget"):
+            self.condense_sub_widget.setVisible(is_cond)
+
+        if hasattr(self, "src_input"):
+            if is_cond:
+                self.src_input.setPlaceholderText(
+                    "• Dán 1 link YouTube/TikTok → Thu gọn giữ nguyên tiếng gốc (cắt mảng dài, đủ Mở–Thân–Kết, 0 băm nhỏ!)\n"
+                    "• Dán từ 2 link trở lên → Cắt khúc hay nhất của từng clip nối liền (giữ nguyên tiếng gốc)!"
+                )
+            else:
+                self.src_input.setPlaceholderText(
+                    "• Dán 1 link YouTube → làm 1 video review kể chuyện riêng\n"
+                    "• Dán từ 2 link trở lên (mỗi dòng 1 link) → tự động gộp tinh hoa tất cả thành 1 video tổng hợp!"
+                )
+
+        # Toggle Voice & Hook controls on Page 2 without shifting card positions
+        if hasattr(self, "lbl_voice_condense_note"):
+            self.lbl_voice_condense_note.setVisible(is_cond)
+        if hasattr(self, "vprov_grp"):
+            for b in self.vprov_grp.buttons():
+                b.setEnabled(not is_cond)
+        if hasattr(self, "chk_ai_voice"):
+            self.chk_ai_voice.setEnabled(not is_cond)
+        self._populate_voice_combo()
+        if hasattr(self, "hook_grp"):
+            for b in self.hook_grp.buttons():
+                b.setEnabled(not is_cond)
+        if hasattr(self, "lbl_hook_condense_note"):
+            self.lbl_hook_condense_note.setVisible(is_cond)
+
+        self._refresh_active_cfg_summary()
+
+    def _jump_to_video_config(self):
+        if hasattr(self, "btn_nav_cfg"):
+            self.btn_nav_cfg.setChecked(True)
+        if hasattr(self, "pages"):
+            self.pages.setCurrentIndex(1)
+
+    def _on_src_input_changed(self):
+        if hasattr(self, "_links_save_timer"):
+            self._links_save_timer.start()
+        self._update_link_counter_badge()
+
+    _VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".flv", ".m4v", ".ts", ".wmv"}
+
+    @classmethod
+    def _parse_valid_sources(cls, raw_text: str) -> tuple[list[str], list[str]]:
+        """Filter `Nguồn Video` lines into `(valid_sources, invalid_lines)`.
+
+        Accepts only clean HTTP(S) URLs or existing local video files so pasted logs / plain text
+        are automatically blocked instead of becoming `[Gộp 100 video]` errors.
+        """
+        valid: list[str] = []
+        invalid: list[str] = []
+        seen: set[str] = set()
+        for raw_ln in (raw_text or "").splitlines():
+            ln = raw_ln.strip()
+            if not ln:
+                continue
+            cand = ln.strip('"').strip("'").strip()
+            low = cand.lower()
+            is_url = (
+                (low.startswith("http://") or low.startswith("https://") or low.startswith("www."))
+                and not any(ch.isspace() for ch in cand)
+                and "." in cand
+            )
+            if is_url:
+                url = f"https://{cand}" if low.startswith("www.") else cand
+                if url not in seen:
+                    seen.add(url)
+                    valid.append(url)
+                continue
+            # Check existing local video file (guard against overly long / invalid path strings)
+            is_local_vid = False
+            if len(cand) <= 320 and not any(ch in cand for ch in ("\r", "\n", "\x00")):
+                try:
+                    p = Path(cand)
+                    if p.suffix.lower() in cls._VIDEO_EXTS and p.is_file():
+                        is_local_vid = True
+                except OSError:
+                    is_local_vid = False
+            if is_local_vid:
+                if cand not in seen:
+                    seen.add(cand)
+                    valid.append(cand)
+            else:
+                invalid.append(ln)
+        return valid, invalid
+
+    def _update_link_counter_badge(self):
+        if not hasattr(self, "lbl_link_counter") or not hasattr(self, "src_input"):
+            return
+        compact = bool(getattr(self, "_left_pane_compact", False))
+        valid, invalid = self._parse_valid_sources(self.src_input.toPlainText())
+        n = len(valid)
+        n_bad = len(invalid)
+        if n == 0 and n_bad > 0:
+            self.lbl_link_counter.setText(f"⚠️ {n_bad} dòng lỗi" if compact else f"⚠️ Chặn {n_bad} dòng không phải link/video")
+        elif n == 0:
+            self.lbl_link_counter.setText("0 link" if compact else "Chưa dán link")
+        elif n == 1:
+            suffix = f" · bỏ {n_bad} rác" if n_bad > 0 else ""
+            self.lbl_link_counter.setText((f"1 link{suffix}") if compact else (f"1 link · Làm riêng{suffix}"))
+        else:
+            suffix = f" · bỏ {n_bad} rác" if n_bad > 0 else ""
+            self.lbl_link_counter.setText((f"{n} link · Gộp{suffix}") if compact else (f"{n} link · Tự gộp tổng hợp{suffix}"))
+
+    def _sync_responsive_compact_labels(self):
+        if not hasattr(self, "main_splitter"):
+            return
+        sizes = self.main_splitter.sizes()
+        avail = max(600, self.width() - 240)
+        left_w = sizes[0] if len(sizes) == 2 and sizes[0] > 60 else int(avail * 0.45)
+        right_w = sizes[1] if len(sizes) == 2 and sizes[1] > 60 else int(avail * 0.55)
+
+        left_compact = left_w < 500
+        right_compact = right_w < 540
+        self._left_pane_compact = left_compact
+
+        if hasattr(self, "btn_mode_review"):
+            self.btn_mode_review.setText("🎙️ Review AI" if left_compact else "🎙️ Review Kể Chuyện (Giọng AI)")
+        if hasattr(self, "btn_mode_condense"):
+            self.btn_mode_condense.setText("✂️ Thu Gọn" if left_compact else "✂️ Thu Gọn Gốc")
+        if hasattr(self, "btn_mode_doc"):
+            self.btn_mode_doc.setText("🎬 Phóng Sự" if left_compact else "🎬 Phóng Sự 50/50")
+        if hasattr(self, "lbl_src_hdr"):
+            self.lbl_src_hdr.setText("Nguồn Video" if left_compact else "Nguồn Video (YouTube / TikTok / Local)")
+        if hasattr(self, "lbl_q_hdr"):
+            self.lbl_q_hdr.setText("Hàng Đợi" if right_compact else "Danh Sách Render")
+        if hasattr(self, "btn_run_q"):
+            self.btn_run_q.setText("Chạy" if right_compact else "▶ Chạy chờ")
+        if hasattr(self, "btn_retry_q"):
+            self.btn_retry_q.setText("Lại" if right_compact else "↻ Chạy lại")
+        self._right_pane_compact = right_compact
+        self._update_delete_btn_label()
+
+        step_texts = (
+            ("1. Tải", "2. Cảnh", "3. Kịch bản", "4. Sub", "5. Xuất")
+            if right_compact
+            else ("1. Tải nguồn", "2. Tách cảnh", "3. Kịch bản AI", "4. Giọng & Sub", "5. Xuất CapCut")
+        )
+        for sp, stxt in zip(getattr(self, "_step_pills", []), step_texts):
+            sp.setText(stxt)
+
+        self._update_link_counter_badge()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._apply_win32_hwnd_icon()
+
+    def _apply_win32_hwnd_icon(self):
+        """Force native Win32 WM_SETICON + GCLP_HICON so Windows 11 Taskbar never falls back to generic white box."""
+        if os.name != "nt" or getattr(self, "_win32_hicons", None):
+            return
+        ico_p = PROJECT_ROOT / "assets" / "app_icon.ico"
+        if not ico_p.is_file():
+            return
+        try:
+            import ctypes
+
+            hwnd = int(self.winId())
+            user32 = ctypes.windll.user32
+            h_big = user32.LoadImageW(0, str(ico_p.resolve()), 1, 256, 256, 0x00000010)
+            h_sml = user32.LoadImageW(0, str(ico_p.resolve()), 1, 32, 32, 0x00000010)
+            if h_big:
+                user32.SendMessageW(hwnd, 0x0080, 1, h_big)   # WM_SETICON, ICON_BIG
+                user32.SetClassLongPtrW(hwnd, -14, h_big)     # GCLP_HICON
+                self._win32_hicons.append(h_big)
+            if h_sml:
+                user32.SendMessageW(hwnd, 0x0080, 0, h_sml)   # WM_SETICON, ICON_SMALL
+                user32.SetClassLongPtrW(hwnd, -34, h_sml)     # GCLP_HICONSM
+                self._win32_hicons.append(h_sml)
+        except Exception:
+            pass
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._sync_responsive_compact_labels()
+
+    def _toggle_log_panel(self, force_expand: bool = False):
+        if force_expand:
+            self._log_collapsed = False
+        else:
+            self._log_collapsed = not getattr(self, "_log_collapsed", False)
+        collapsed = self._log_collapsed
+        if hasattr(self, "log_view"):
+            self.log_view.setVisible(not collapsed)
+        if hasattr(self, "btn_toggle_log"):
+            self.btn_toggle_log.setText("Mở rộng Log" if collapsed else "Thu gọn Log")
+        if hasattr(self, "right_splitter"):
+            tot = max(320, sum(self.right_splitter.sizes()))
+            if collapsed:
+                self.right_splitter.setSizes([max(200, tot - 125), 125])
+            else:
+                self.right_splitter.setSizes([int(tot * 0.60), int(tot * 0.40)])
+
+    def _set_stepper_stage(self, active_idx: int, all_done: bool = False):
+        for i, sp in enumerate(getattr(self, "_step_pills", [])):
+            if all_done or (active_idx >= 0 and i < active_idx):
+                state = "done"
+            elif i == active_idx:
+                state = "active"
+            else:
+                state = "idle"
+            if sp.property("stepState") != state:
+                sp.setProperty("stepState", state)
+                sp.style().unpolish(sp)
+                sp.style().polish(sp)
+                sp.update()
+
+    def _advance_stepper_from_text(self, msg: str):
+        m = msg.lower()
+        if "hoàn tất" in m and ("✅" in msg or "dự án capcut" in m):
+            self._set_stepper_stage(-1, all_done=True)
+        elif any(k in m for k in ("capcut", "ghép video", "xuất mp4", "condenserenderer", "beatlockededitor")):
+            self._set_stepper_stage(4)
+        elif any(k in m for k in ("voice", "giọng đọc", "tổng hợp giọng", "phụ đề", "sub", "whisperx", "ass")):
+            self._set_stepper_stage(3)
+        elif any(k in m for k in ("pass 1", "pass 2", "pass 3", "kịch bản", "storyteller", "smartcondenser", "thu gọn")):
+            self._set_stepper_stage(2)
+        elif any(k in m for k in ("shotindexer", "atomic shots", "tách 100% cảnh", "pyscenedetect", "whisper")):
+            self._set_stepper_stage(1)
+        elif any(k in m for k in ("đang tải video", "tải 1/", "[tải hd]", "tạo proxy 360p", "tự gom cùng kênh")):
+            self._set_stepper_stage(0)
+
+    def _restore_workspace_splitters(self):
+        try:
+            qs = QSettings("ReviewVideoPro", "StudioLayoutV3")
+            for attr, key, defaults in (
+                ("main_splitter", "main_sizes", [430, 610]),
+                ("right_splitter", "right_sizes", [420, 230]),
+            ):
+                sp = getattr(self, attr, None)
+                if sp is None:
+                    continue
+                raw = qs.value(key)
+                sizes = [int(x) for x in raw] if isinstance(raw, (list, tuple)) and len(raw) == 2 else []
+                if len(sizes) == 2 and all(sz >= 130 for sz in sizes):
+                    sp.setSizes(sizes)
+                else:
+                    sp.setSizes(defaults)
+            self._sync_responsive_compact_labels()
+        except Exception:
+            pass
+
+    def _save_workspace_splitters(self):
+        try:
+            qs = QSettings("ReviewVideoPro", "StudioLayoutV3")
+            for attr, key in (
+                ("main_splitter", "main_sizes"),
+                ("right_splitter", "right_sizes"),
+            ):
+                sp = getattr(self, attr, None)
+                if sp is not None:
+                    sizes = sp.sizes()
+                    if len(sizes) == 2 and all(sz >= 100 for sz in sizes):
+                        qs.setValue(key, sizes)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _set_btn_active(btn: QPushButton, active: bool):
+        val = "true" if active else "false"
+        if btn.property("active") != val:
+            btn.setProperty("active", val)
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+            btn.update()
+
+    def _sync_preset_highlights(self):
+        if hasattr(self, "spn_pct"):
+            cur_pct = int(self.spn_pct.value())
+            for pb in getattr(self, "_pct_preset_btns", []):
+                self._set_btn_active(pb, int(getattr(pb, "_pct_val", -1)) == cur_pct)
+        if hasattr(self, "spn_auto_extra"):
+            cur_ex = int(self.spn_auto_extra.value())
+            for ex_v, eb in getattr(self, "_extra_preset_btns", []):
+                self._set_btn_active(eb, int(ex_v) == cur_ex)
+        if hasattr(self, "spn_parts"):
+            cur_pt = int(self.spn_parts.value())
+            for pt_v, ptb in getattr(self, "_part_preset_btns", []):
+                self._set_btn_active(ptb, int(pt_v) == cur_pt)
+        if hasattr(self, "spn_speed"):
+            cur_spd = round(float(self.spn_speed.value()), 2)
+            for sv, sb in getattr(self, "_spd_preset_btns", []):
+                self._set_btn_active(sb, abs(float(sv) - cur_spd) < 0.005)
+        if hasattr(self, "spn_vol"):
+            cur_vol = int(self.spn_vol.value())
+            for vv, vb in getattr(self, "_vol_preset_btns", []):
+                self._set_btn_active(vb, int(vv) == cur_vol)
+
     def _refresh_active_cfg_summary(self):
+        self._sync_preset_highlights()
         if not hasattr(self, "lbl_active_cfg") or not hasattr(self, "hook_grp") or not hasattr(self, "spn_speed"):
             return
+        is_cond = (self._current_work_mode() == "condense")
         loc = self.cmb_country.currentData() or "en-US"
         pct = self.spn_pct.value()
-        v_txt = "AI Tự Chọn Giọng" if self.chk_ai_voice.isChecked() else (self.cmb_voice.currentText().split("  (")[0] or "Thủ công")
-        h_idx = max(0, self.hook_grp.checkedId())
-        h_txt = self._hook_labels[h_idx] if h_idx < len(self._hook_labels) else "Đầu + Giữa"
-        o_txt = "CapCut PC" if self.out_grp.checkedId() == 1 else "MP4"
         spd = self.spn_speed.value()
         vol = self.spn_vol.value()
         use_custom_frame = hasattr(self, "chk_pause_frame") and self.chk_pause_frame.isChecked()
         fr = self.frame_transform.get("ratio", "16:9") if use_custom_frame else "Khung Gốc"
         cur_be = self._current_ai_backend()
-        ai_lbl = "Codex CLI (gpt-6.1-sol)" if cur_be == "codex" else "AGY Hydrogen"
+        if cur_be == "codex":
+            ai_lbl = "Codex CLI (gpt-6.1-sol)"
+            if hasattr(self, "lbl_sb_agy"):
+                self.lbl_sb_agy.setText("● AI: Codex CLI")
+                self.lbl_sb_agy.setStyleSheet("color: #38BDF8; font-size: 11.5px; font-weight: 600;")
+        else:
+            sel_agy = (
+                str(self.cmb_agy_model.currentData() or "").strip()
+                if hasattr(self, "cmb_agy_model")
+                else str(self.cfg.get("agy_preferred_model") or "auto:hydrogen")
+            )
+            ai_lbl = AntigravityProcessor.describe_selected_model(sel_agy)
+            if hasattr(self, "lbl_sb_agy"):
+                agy_ok = bool(AntigravityProcessor.executable())
+                self.lbl_sb_agy.setText(f"● AI: {ai_lbl}" if agy_ok else "● AI: AGY chưa cài")
+                self.lbl_sb_agy.setStyleSheet(
+                    f"color: {'#34D399' if agy_ok else '#F87171'}; font-size: 11.5px; font-weight: 600;"
+                )
         if hasattr(self, "lbl_frame_summary"):
             if use_custom_frame:
                 self.lbl_frame_summary.setText(f"Khung hình: {format_frame_summary(self.frame_transform)}")
             else:
-                self.lbl_frame_summary.setText("Khung hình: Giữ nguyên khung gốc của video (tích ô bên trái để chỉnh)")
+                self.lbl_frame_summary.setText("Khung hình: Giữ nguyên khung gốc của video (tích ô trên để chỉnh)")
         extra_n = self.spn_auto_extra.value() if hasattr(self, "spn_auto_extra") else 0
         extra_txt = f"  •  +{extra_n} cùng kênh" if extra_n > 0 else ""
+        part_n = self.spn_parts.value() if hasattr(self, "spn_parts") else 0
+        part_txt = f"  •  Chia {part_n} Part" if part_n >= 2 else ""
         mir_txt = "  •  Lật gương" if (hasattr(self, "chk_random_mirror") and self.chk_random_mirror.isChecked()) else ""
         mq_txt = "  •  Max AI" if (hasattr(self, "chk_max_quality_ai") and self.chk_max_quality_ai.isChecked()) else ""
-        self.lbl_active_cfg.setText(
-            f"Cấu hình:  {ai_lbl}{mq_txt}  •  {loc}  •  {pct}%{extra_txt}  •  {fr}{mir_txt}  •  {v_txt}  •  Hook: {h_txt}  •  {spd:.2f}x / {vol}%  •  {o_txt}"
-        )
+        is_cc = (self.out_grp.checkedId() == 1)
+        is_fast_cc = is_cc and hasattr(self, "chk_skip_mp4") and self.chk_skip_mp4.isChecked()
+        o_txt = "⚡ Chỉ CapCut PC" if is_fast_cc else ("CapCut PC" if is_cc else "MP4")
+
+        if is_cond:
+            sub_lbl = {
+                "original": "Sub Gốc",
+                "translate": f"Dịch Sub ({loc})",
+                "off": "Tắt Sub",
+            }.get(str(self.cmb_condense_sub.currentData() if hasattr(self, "cmb_condense_sub") else "original"), "Sub Gốc")
+            self.lbl_active_cfg.setStyleSheet("color: #6EE7B7; font-size: 12px; font-weight: 600; padding-left: 6px;")
+            self.lbl_active_cfg.setText(
+                f"✂️ Thu Gọn Gốc  •  {ai_lbl}{mq_txt}  •  Giữ {pct}%{extra_txt}{part_txt}  •  {sub_lbl}  •  {fr}{mir_txt}  •  {spd:.2f}x / {vol}%  •  {o_txt}"
+            )
+        else:
+            vprov = self._current_voice_provider()
+            if vprov == "gptsovits":
+                v_name = (self.cmb_voice.currentText().split("  [")[0] or "Chưa chọn").strip()
+                v_txt = f"🧬 GPT-SoVITS: {v_name}"
+            else:
+                v_txt = "AI Tự Chọn Giọng" if self.chk_ai_voice.isChecked() else (self.cmb_voice.currentText().split("  (")[0] or "Thủ công")
+            h_idx = max(0, self.hook_grp.checkedId())
+            h_txt = self._hook_labels[h_idx] if h_idx < len(self._hook_labels) else "Đầu + Giữa"
+            is_doc = (self._current_work_mode() == "documentary")
+            mode_badge = "🎬 Phóng Sự 50/50" if is_doc else "🎙️ Review AI"
+            self.lbl_active_cfg.setStyleSheet(
+                "color: #93C5FD; font-size: 12px; font-weight: 600; padding-left: 6px;"
+                if is_doc
+                else "color: #CBD5E1; font-size: 12px; font-weight: 600; padding-left: 6px;"
+            )
+            self.lbl_active_cfg.setText(
+                f"{mode_badge}  •  {ai_lbl}{mq_txt}  •  {loc}  •  {pct}%{extra_txt}{part_txt}  •  {fr}{mir_txt}  •  {v_txt}  •  Hook: {h_txt}  •  {spd:.2f}x / {vol}%  •  {o_txt}"
+            )
 
     def _on_quick_run_param_changed(self):
         try:
             self.cfg = load_config()
+            wmode = self._current_work_mode()
+            profs = dict(self.cfg.get("mode_profiles") or {})
+            mp = dict(profs.get(wmode) or {})
             if hasattr(self, "spn_pct"):
-                self.cfg["default_duration_percent"] = int(self.spn_pct.value())
+                mp["pct"] = int(self.spn_pct.value())
+                if wmode == "review":
+                    self.cfg["default_duration_percent"] = int(self.spn_pct.value())
+            if wmode == "condense" and hasattr(self, "cmb_condense_sub"):
+                mp["subtitle_mode"] = str(self.cmb_condense_sub.currentData() or "original")
+            profs[wmode] = mp
+            self.cfg["mode_profiles"] = profs
+            self.cfg["default_work_mode"] = wmode
             if hasattr(self, "spn_auto_extra"):
                 self.cfg["default_auto_channel_extra_count"] = int(self.spn_auto_extra.value())
+            if hasattr(self, "spn_parts"):
+                self.cfg["default_split_parts"] = int(self.spn_parts.value())
             save_config(self.cfg)
         except Exception:
             pass
@@ -1842,12 +3326,31 @@ class ReviewVideoApp(QMainWindow):
         h_idx = max(0, self.hook_grp.checkedId())
         self.cfg["ai_backend"] = self._current_ai_backend()
         self.cfg["default_country_locale"] = self.cmb_country.currentData() or "en-US"
-        self.cfg["default_duration_percent"] = int(self.spn_pct.value())
+        wmode = self._current_work_mode()
+        self.cfg["default_work_mode"] = wmode
+        profs = dict(self.cfg.get("mode_profiles") or {})
+        mp = dict(profs.get(wmode) or {})
+        mp["pct"] = int(self.spn_pct.value())
+        if wmode == "review":
+            mp["hook"] = self._hook_values[h_idx]
+            self.cfg["default_duration_percent"] = int(self.spn_pct.value())
+            self.cfg["default_hook_placement"] = self._hook_values[h_idx]
+        elif hasattr(self, "cmb_condense_sub"):
+            mp["subtitle_mode"] = str(self.cmb_condense_sub.currentData() or "original")
+        profs[wmode] = mp
+        self.cfg["mode_profiles"] = profs
         self.cfg["default_auto_channel_extra_count"] = int(self.spn_auto_extra.value())
+        if hasattr(self, "spn_parts"):
+            self.cfg["default_split_parts"] = int(self.spn_parts.value())
+        vprov = self._current_voice_provider()
+        self.cfg["default_voice_provider"] = vprov
         self.cfg["default_auto_voice"] = self.chk_ai_voice.isChecked()
-        self.cfg["default_voice_id"] = str(self.cmb_voice.currentData() or "").strip()
-        self.cfg["default_hook_placement"] = self._hook_values[h_idx]
+        if vprov == "gptsovits":
+            self.cfg["default_gptsovits_voice_id"] = str(self.cmb_voice.currentData() or "").strip()
+        else:
+            self.cfg["default_voice_id"] = str(self.cmb_voice.currentData() or "").strip()
         self.cfg["default_output_mode"] = "capcut_draft" if self.out_grp.checkedId() == 1 else "render_form"
+        self.cfg["default_skip_master_mp4"] = self.chk_skip_mp4.isChecked() if hasattr(self, "chk_skip_mp4") else False
         self.cfg["default_final_speed"] = round(float(self.spn_speed.value()), 2)
         self.cfg["default_final_volume_pct"] = int(self.spn_vol.value())
         self.cfg["default_frame_transform"] = self.frame_transform
@@ -1855,6 +3358,27 @@ class ReviewVideoApp(QMainWindow):
         self.cfg["default_random_mirror"] = self.chk_random_mirror.isChecked() if hasattr(self, "chk_random_mirror") else False
         self.cfg["max_quality_ai"] = self.chk_max_quality_ai.isChecked() if hasattr(self, "chk_max_quality_ai") else False
         save_config(self.cfg)
+        # Sync updated voice settings onto all pending jobs in queue so already-added links pick up the new voice!
+        if hasattr(self, "job_queue") and self.job_queue is not None:
+            try:
+                cur_vid = (
+                    str(self.cmb_voice.currentData() or "").strip()
+                    if vprov == "gptsovits"
+                    else ("" if self.chk_ai_voice.isChecked() else str(self.cmb_voice.currentData() or "").strip())
+                )
+                changed_q = False
+                for _j in self.job_queue.list_jobs():
+                    if str(_j.get("status") or "").lower() in ("pending", "queued"):
+                        _sn = dict(_j.get("config_snapshot") or {})
+                        _sn["voice_provider"] = vprov
+                        _sn["auto_voice_by_ai"] = False if vprov == "gptsovits" else self.chk_ai_voice.isChecked()
+                        _sn["voice_id"] = cur_vid
+                        _j["config_snapshot"] = _sn
+                        changed_q = True
+                if changed_q:
+                    self.job_queue._save()
+            except Exception:
+                pass
         self._refresh_active_cfg_summary()
         if not silent:
             QMessageBox.information(self, "Đã lưu", "✅ Đã lưu cấu hình video, giọng đọc & khung hình mặc định.")
@@ -1862,6 +3386,7 @@ class ReviewVideoApp(QMainWindow):
     def closeEvent(self, event):
         try:
             self._persist_input_links()
+            self._save_workspace_splitters()
             self._save_video_config(silent=True)
         except Exception:
             pass
@@ -1886,17 +3411,22 @@ class ReviewVideoApp(QMainWindow):
     def _preview_voice(self):
         vid = self.cmb_voice.currentData()
         if not vid:
+            if self._current_voice_provider() == "gptsovits":
+                QMessageBox.information(self, "Chưa có giọng", "Hãy bấm '⚙️ Kho giọng' để thêm gói giọng GPT-SoVITS trước.")
             return
         loc = self.cmb_country.currentData() or "en-US"
+        prov = self._current_voice_provider()
+        gsv_url = str(self.cfg.get("gptsovits_api_url") or "http://127.0.0.1:9880")
         self.btn_preview.setEnabled(False)
         self.btn_preview.setText("⏳...")
-        self.preview_worker = VoicePreviewWorker(vid, loc)
+        self.preview_worker = VoicePreviewWorker(vid, loc, provider=prov, gptsovits_url=gsv_url)
         self.preview_worker.finished_ok.connect(self._on_preview_ok)
         self.preview_worker.failed.connect(self._on_preview_err)
         self.preview_worker.start()
 
     def _on_preview_ok(self, wav_path: str):
-        self.btn_preview.setEnabled(not self.chk_ai_voice.isChecked())
+        can_prev = (self._current_voice_provider() == "gptsovits") or (not self.chk_ai_voice.isChecked())
+        self.btn_preview.setEnabled(can_prev)
         self.btn_preview.setText("▶ Nghe thử")
         try:
             import winsound
@@ -1905,7 +3435,8 @@ class ReviewVideoApp(QMainWindow):
             os.startfile(wav_path)
 
     def _on_preview_err(self, err: str):
-        self.btn_preview.setEnabled(not self.chk_ai_voice.isChecked())
+        can_prev = (self._current_voice_provider() == "gptsovits") or (not self.chk_ai_voice.isChecked())
+        self.btn_preview.setEnabled(can_prev)
         self.btn_preview.setText("▶ Nghe thử")
         QMessageBox.warning(self, "Lỗi nghe thử giọng", err)
 
@@ -1918,7 +3449,7 @@ class ReviewVideoApp(QMainWindow):
             self.src_input.setPlainText("\n".join(([cur] if cur else []) + files))
 
     def _collect_snapshot(self) -> dict[str, Any]:
-        for spn_name in ("spn_pct", "spn_auto_extra", "spn_speed", "spn_vol"):
+        for spn_name in ("spn_pct", "spn_auto_extra", "spn_parts", "spn_speed", "spn_vol"):
             spn = getattr(self, spn_name, None)
             if spn is not None:
                 try:
@@ -1926,14 +3457,32 @@ class ReviewVideoApp(QMainWindow):
                 except Exception:
                     pass
         h_idx = max(0, self.hook_grp.checkedId())
+        wmode = self._current_work_mode()
         return {
+            "work_mode": wmode,
+            "condense_subtitle_mode": (
+                str(self.cmb_condense_sub.currentData() or "original")
+                if hasattr(self, "cmb_condense_sub")
+                else "original"
+            ),
             "ai_backend": self._current_ai_backend(),
+            "agy_preferred_model": (
+                str(self.cmb_agy_model.currentData() or "auto:hydrogen").strip()
+                if hasattr(self, "cmb_agy_model")
+                else str(self.cfg.get("agy_preferred_model") or "auto:hydrogen")
+            ),
             "country_locale": self.cmb_country.currentData() or "en-US",
-            "auto_voice_by_ai": self.chk_ai_voice.isChecked(),
-            "voice_id": "" if self.chk_ai_voice.isChecked() else (self.cmb_voice.currentData() or ""),
-            "hook_placement": self._hook_values[h_idx],
+            "voice_provider": self._current_voice_provider(),
+            "auto_voice_by_ai": False if self._current_voice_provider() == "gptsovits" else self.chk_ai_voice.isChecked(),
+            "voice_id": (
+                (self.cmb_voice.currentData() or "")
+                if self._current_voice_provider() == "gptsovits"
+                else ("" if self.chk_ai_voice.isChecked() else (self.cmb_voice.currentData() or ""))
+            ),
+            "hook_placement": "none" if wmode == "condense" else self._hook_values[h_idx],
             "duration_percent": int(self.spn_pct.value()),
             "auto_channel_extra_count": int(self.spn_auto_extra.value()) if hasattr(self, "spn_auto_extra") else 0,
+            "split_parts": int(self.spn_parts.value()) if hasattr(self, "spn_parts") else 0,
             "final_speed": round(float(self.spn_speed.value()), 2),
             "final_volume_pct": int(self.spn_vol.value()),
             "frame_transform": dict(self.frame_transform),
@@ -1941,73 +3490,430 @@ class ReviewVideoApp(QMainWindow):
             "random_mirror": self.chk_random_mirror.isChecked() if hasattr(self, "chk_random_mirror") else False,
             "max_quality_ai": self.chk_max_quality_ai.isChecked() if hasattr(self, "chk_max_quality_ai") else False,
             "output_mode": "capcut_draft" if self.out_grp.checkedId() == 1 else "render_form",
+            "skip_master_mp4": self.chk_skip_mp4.isChecked() if hasattr(self, "chk_skip_mp4") else False,
             "capcut_drafts_dir": self.edt_cc_dir.text().strip(),
             "cookie_mode": self._current_cookie_mode(),
         }
 
-    def _add_to_queue(self):
-        lines = [ln.strip() for ln in self.src_input.toPlainText().splitlines() if ln.strip()]
+    def _enqueue_current_input(self) -> dict[str, Any] | None:
+        raw_txt = self.src_input.toPlainText()
+        if not raw_txt.strip():
+            return None
+        lines, invalid = self._parse_valid_sources(raw_txt)
         if not lines:
-            QMessageBox.information(self, "Thiếu link", "Hãy dán ít nhất 1 link YouTube hoặc chọn file local.")
-            return
+            sample = invalid[0][:80] if invalid else ""
+            QMessageBox.warning(
+                self,
+                "Nguồn video không hợp lệ",
+                f"Đã tự chặn {len(invalid)} dòng văn bản/log không phải link YouTube/TikTok hoặc file video có thật trên máy.\n\n"
+                f"Ví dụ dòng bị chặn:\n{sample}\n\n"
+                "Hãy xóa ô Nguồn Video rồi dán đúng link video hoặc chọn '+ File từ máy'.",
+            )
+            return None
+        if invalid:
+            self._append_log(
+                f"🧹 [Bộ lọc Nguồn Video] Đã tự bỏ qua {len(invalid)} dòng văn bản không hợp lệ, giữ lại {len(lines)} link/file video chuẩn.",
+                logging.INFO,
+            )
         snap = self._collect_snapshot()
         if len(lines) >= 2:
-            self.queue.add({
-                "source": f"[Gộp {len(lines)} video] {lines[0][:38]}",
+            added = self.queue.add({
+                "source": f"[Gộp {len(lines)} video] {lines[0]}",
                 "sources": lines,
                 "config_snapshot": snap,
             })
         else:
-            self.queue.add({"source": lines[0], "config_snapshot": snap})
+            added = self.queue.add({"source": lines[0], "config_snapshot": snap})
         self.src_input.clear()
+        self._persist_input_links()
         self._refresh_queue_table()
+        return added
+
+    def _add_to_queue(self):
+        raw_txt = self.src_input.toPlainText().strip()
+        if not raw_txt:
+            QMessageBox.information(self, "Thiếu link", "Hãy dán ít nhất 1 link hoặc chọn file từ máy.")
+            return
+        added = self._enqueue_current_input()
+        if not added:
+            return
+        if self.worker and self.worker.isRunning():
+            self.lbl_status.setText("➕ Đã thêm vào Danh sách — máy đang chạy sẽ TỰ ĐỘNG render nối tiếp bài này!")
+            self._append_log(
+                f"➕ [Hàng Đợi Động] Đã xếp nối tiếp: {added.get('source', '')[:72]} → tự động render ngay sau bài đang chạy!",
+                logging.INFO,
+            )
+        else:
+            self.lbl_status.setText("➕ Đã thêm vào Danh sách chờ — bấm '▶ Bắt Đầu Chạy' để render.")
+
+    @staticmethod
+    def _resolve_job_copy_data(job: dict[str, Any]) -> tuple[str, str, list[str]]:
+        """Extract `(title, tiktok_caption, hashtags)` strictly from a job inside `self.queue`."""
+        ttl = str(job.get("result_title") or "").strip()
+        cap = str(job.get("result_caption") or "").strip()
+        tags = [str(t).strip() for t in (job.get("result_hashtags") or []) if str(t).strip()]
+        out_p = str(job.get("output_path") or "").strip()
+        if not ttl and out_p:
+            p = Path(out_p)
+            cand_dir = p if p.is_dir() else p.parent
+            sidecar = cand_dir / "tiktok_caption.txt"
+            if sidecar.is_file():
+                try:
+                    raw_txt = sidecar.read_text(encoding="utf-8")
+                    lines_sc = [ln.strip() for ln in raw_txt.splitlines() if ln.strip()]
+                    for i, ln in enumerate(lines_sc):
+                        if "COPY DÁN NGAY" in ln and i + 1 < len(lines_sc):
+                            cap = cap or lines_sc[i + 1]
+                        elif "CHỈ TITLE" in ln and i + 1 < len(lines_sc):
+                            ttl = ttl or lines_sc[i + 1]
+                except Exception:
+                    pass
+            if not ttl:
+                ttl = p.stem.replace("？", "?") if p.suffix else p.name.replace("？", "?")
+        if not tags and "#" in cap:
+            tags = [w for w in cap.split() if w.startswith("#")]
+        if ttl and not cap:
+            cap = f"{ttl} {' '.join(tags)}".strip()
+        return ttl, cap, tags
+
+    def _update_delete_btn_label(self):
+        if not hasattr(self, "btn_del_q"):
+            return
+        n_sel = len(getattr(self, "_checked_job_ids", set()))
+        compact = bool(getattr(self, "_right_pane_compact", False))
+        if n_sel > 0:
+            self.btn_del_q.setText(f"Xóa ({n_sel})" if compact else f"🗑 Xóa ({n_sel})")
+        else:
+            self.btn_del_q.setText("Xóa" if compact else "🗑 Xóa")
+
+    def _on_select_all_queue_toggled(self, checked: bool):
+        jobs = self.queue.snapshot()
+        selectable = {
+            str(j.get("id"))
+            for j in jobs
+            if j.get("id") and str(j.get("status") or "").lower() != "running"
+        }
+        if checked:
+            self._checked_job_ids = set(selectable)
+        else:
+            self._checked_job_ids.clear()
+        for jid, chk_w in getattr(self, "_q_chk_refs", {}).items():
+            chk_w.blockSignals(True)
+            chk_w.setChecked(jid in self._checked_job_ids)
+            chk_w.blockSignals(False)
+        self._update_delete_btn_label()
+
+    def _on_queue_item_checked(self, jid: str, checked: bool):
+        if checked:
+            self._checked_job_ids.add(str(jid))
+        else:
+            self._checked_job_ids.discard(str(jid))
+        jobs = self.queue.snapshot()
+        selectable = {
+            str(j.get("id"))
+            for j in jobs
+            if j.get("id") and str(j.get("status") or "").lower() != "running"
+        }
+        if hasattr(self, "chk_q_all"):
+            self.chk_q_all.blockSignals(True)
+            self.chk_q_all.setChecked(bool(selectable) and selectable.issubset(self._checked_job_ids))
+            self.chk_q_all.blockSignals(False)
+        self._update_delete_btn_label()
 
     def _refresh_queue_table(self):
         jobs = self.queue.snapshot()
+        valid_ids = {str(j.get("id")) for j in jobs if j.get("id")}
+        self._checked_job_ids &= valid_ids
+        selectable_ids = {
+            str(j.get("id"))
+            for j in jobs
+            if j.get("id") and str(j.get("status") or "").lower() != "running"
+        }
+        has_jobs = len(jobs) > 0
+        is_running = bool(self.worker and self.worker.isRunning())
+        has_pending = any(str(j.get("status") or "") == "pending" for j in jobs)
+
+        if hasattr(self, "lbl_queue_count"):
+            self.lbl_queue_count.setText(f"{len(jobs)} mục")
+        if hasattr(self, "queue_stack"):
+            self.queue_stack.setCurrentIndex(1 if has_jobs else 0)
+        if hasattr(self, "chk_q_all"):
+            self.chk_q_all.blockSignals(True)
+            self.chk_q_all.setEnabled(bool(selectable_ids))
+            self.chk_q_all.setChecked(bool(selectable_ids) and selectable_ids.issubset(self._checked_job_ids))
+            self.chk_q_all.blockSignals(False)
+        if hasattr(self, "btn_run_q"):
+            self.btn_run_q.setEnabled(has_pending and not is_running)
+        if hasattr(self, "btn_retry_q"):
+            self.btn_retry_q.setEnabled(has_jobs)
+        if hasattr(self, "btn_del_q"):
+            self.btn_del_q.setEnabled(bool(selectable_ids))
+        self._update_delete_btn_label()
+
+        # Keep hidden q_table synced
         self.q_table.setRowCount(0)
-        for j in jobs:
-            snap = j.get("config_snapshot") or {}
-            r = self.q_table.rowCount()
+        for r, j in enumerate(jobs):
             self.q_table.insertRow(r)
             self.q_table.setItem(r, 0, QTableWidgetItem(str(j.get("status", "pending"))))
+            self.q_table.setItem(r, 1, QTableWidgetItem(str((j.get("config_snapshot") or {}).get("work_mode", "review"))))
+            it_hidden = QTableWidgetItem(str(j.get("source", "")))
+            it_hidden.setData(Qt.ItemDataRole.UserRole, j.get("id"))
+            self.q_table.setItem(r, 2, it_hidden)
+
+        if not hasattr(self, "q_cards_lay"):
+            return
+        self._q_chk_refs: dict[str, QCheckBox] = {}
+        self._q_copy_ttl_btns: dict[str, QPushButton] = {}
+        self._q_copy_tag_btns: dict[str, QPushButton] = {}
+        self._avatar_lbl_refs = {}
+        missing_avatars: list[tuple[str, str]] = []
+
+        while self.q_cards_lay.count() > 0:
+            child = self.q_cards_lay.takeAt(0)
+            if child.widget():
+                child.widget().deleteLater()
+
+        st_map = {
+            "done": ("✓ Đã xong", "#34D399"),
+            "running": ("● Đang chạy", "#60A5FA"),
+            "failed": ("✕ Bị lỗi", "#F87171"),
+            "error": ("✕ Bị lỗi", "#F87171"),
+            "pending": ("⏳ Đang chờ", "#94A3B8"),
+        }
+
+        for j in jobs:
+            jid = str(j.get("id") or "")
+            raw_st = str(j.get("status", "pending")).lower()
+            snap = j.get("config_snapshot") or {}
+            src_str = str(j.get("source") or "")
+
             extra_n = int(snap.get("auto_channel_extra_count") or 0)
-            extra_tag = f" • +{extra_n} kênh" if extra_n > 0 else ""
-            meta = f"{snap.get('country_locale', 'en-US')} • {snap.get('duration_percent', 15)}%{extra_tag} • {snap.get('hook_placement', 'start_and_middle')}"
-            self.q_table.setItem(r, 1, QTableWidgetItem(meta))
-            it = QTableWidgetItem(str(j.get("source", "")))
-            it.setData(Qt.ItemDataRole.UserRole, j.get("id"))
-            self.q_table.setItem(r, 2, it)
+            extra_tag = f" · +{extra_n} kênh" if extra_n > 0 else ""
+            part_n = int(snap.get("split_parts") or 0)
+            part_tag = f" · {part_n} Part" if part_n >= 2 else ""
+            if snap.get("work_mode") == "condense":
+                sub_tag = {"original": "SubGốc", "translate": "DịchSub", "off": "TắtSub"}.get(
+                    str(snap.get("condense_subtitle_mode") or "original"), "SubGốc"
+                )
+                meta = f"✂️ Thu Gọn {snap.get('duration_percent', 50)}%{extra_tag}{part_tag} · {sub_tag}"
+            else:
+                meta = f"🎙️ Review {snap.get('country_locale', 'en-US')} · {snap.get('duration_percent', 25)}%{extra_tag}{part_tag}"
+
+            first_src = self._resolve_job_primary_source(j)
+            plat = str(j.get("channel_platform") or detect_source_platform(first_src))
+            ch_name = str(j.get("channel_name") or "").strip()
+            ch_av = str(j.get("channel_avatar_path") or "").strip()
+            if ch_av and not os.path.isfile(ch_av):
+                ch_av = ""
+            if plat in ("youtube", "tiktok") and not ch_av and jid and jid not in self._avatar_fetched_ids:
+                self._avatar_fetched_ids.add(jid)
+                missing_avatars.append((jid, first_src))
+
+            ch_prefix = f"{ch_name} · " if ch_name else ""
+            meta = f"{ch_prefix}{meta}"
+
+            srcs_all = [str(s).strip() for s in (j.get("sources") or []) if str(s).strip()]
+            multi_hint = f"\n(+ {len(srcs_all) - 1} link gộp cùng)" if len(srcs_all) >= 2 else ""
+            ch_tip = f"Kênh: {ch_name}\n" if ch_name else ""
+            dbl_tip = (
+                f"{ch_tip}Nhấp đúp để mở ngay Link #1:\n{first_src}{multi_hint}\n"
+                "(Chuột phải để xem toàn bộ danh sách link & cấu hình)"
+            )
+
+            card = QFrame()
+            card.setObjectName("QueueRowCard")
+            card.setProperty("jobState", raw_st)
+            card.setCursor(Qt.CursorShape.PointingHandCursor)
+            card.setToolTip(dbl_tip)
+            card.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            card.customContextMenuRequested.connect(
+                lambda pos, j_id=jid, w=card: self._show_queue_row_menu(j_id, w.mapToGlobal(pos))
+            )
+            card.mouseDoubleClickEvent = lambda _ev, j_id=jid: self._open_job_original_source(j_id)
+
+            row_lay = QHBoxLayout(card)
+            row_lay.setContentsMargins(10, 7, 10, 7)
+            row_lay.setSpacing(8)
+
+            chk = QCheckBox()
+            chk.setFixedWidth(20)
+            chk.setEnabled(raw_st != "running")
+            chk.setChecked(jid in self._checked_job_ids)
+            chk.toggled.connect(lambda c, j_id=jid: self._on_queue_item_checked(j_id, c))
+            row_lay.addWidget(chk, 0, Qt.AlignmentFlag.AlignVCenter)
+            self._q_chk_refs[jid] = chk
+
+            lbl_av = QLabel()
+            lbl_av.setFixedSize(36, 36)
+            lbl_av.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            lbl_av.setPixmap(_make_circular_avatar_pixmap(ch_av, size=36, platform=plat, channel_name=ch_name))
+            lbl_av.setToolTip(dbl_tip)
+            lbl_av.mouseDoubleClickEvent = lambda _ev, j_id=jid: self._open_job_original_source(j_id)
+            row_lay.addWidget(lbl_av, 0, Qt.AlignmentFlag.AlignVCenter)
+            self._avatar_lbl_refs[jid] = lbl_av
+
+            st_lbl, st_hex = st_map.get(raw_st, (raw_st, "#CBD5E1"))
+            lbl_st = QLabel(st_lbl)
+            lbl_st.setFixedWidth(78)
+            lbl_st.setStyleSheet(f"color: {st_hex}; font-size: 11.5px; font-weight: 700;")
+            lbl_st.mouseDoubleClickEvent = lambda _ev, j_id=jid: self._open_job_original_source(j_id)
+            row_lay.addWidget(lbl_st, 0, Qt.AlignmentFlag.AlignVCenter)
+
+            txt_col = QVBoxLayout()
+            txt_col.setContentsMargins(0, 0, 0, 0)
+            txt_col.setSpacing(2)
+
+            ttl, cap, tags = self._resolve_job_copy_data(j) if raw_st == "done" else ("", "", [])
+            if raw_st == "done" and (ttl or cap):
+                lbl_main = QLabel(ttl or cap)
+                lbl_main.setWordWrap(True)
+                lbl_main.setStyleSheet("color: #F8FAFC; font-size: 12px; font-weight: 700;")
+                lbl_main.mouseDoubleClickEvent = lambda _ev, j_id=jid: self._open_job_original_source(j_id)
+                txt_col.addWidget(lbl_main)
+
+                tags_html = f'<span style="color:#60A5FA; font-weight:600;">{html.escape(" ".join(tags))}</span>  •  ' if tags else ""
+                lbl_sub = QLabel(f'{tags_html}<span style="color:#8B98AD;">{html.escape(meta)}</span>')
+                lbl_sub.setTextFormat(Qt.TextFormat.RichText)
+                lbl_sub.setWordWrap(True)
+                lbl_sub.setStyleSheet("font-size: 11px;")
+                lbl_sub.mouseDoubleClickEvent = lambda _ev, j_id=jid: self._open_job_original_source(j_id)
+                txt_col.addWidget(lbl_sub)
+            else:
+                lbl_main = QLabel(src_str)
+                lbl_main.setWordWrap(True)
+                lbl_main.setToolTip(dbl_tip)
+                main_col = "#FCA5A5" if raw_st in ("failed", "error") else "#E2E8F0"
+                lbl_main.setStyleSheet(f"color: {main_col}; font-size: 12px; font-weight: 600;")
+                lbl_main.mouseDoubleClickEvent = lambda _ev, j_id=jid: self._open_job_original_source(j_id)
+                txt_col.addWidget(lbl_main)
+
+                err_txt = str(j.get("error") or "").strip()
+                sub_txt = f"Lỗi: {err_txt[:110]}" if (raw_st in ("failed", "error") and err_txt) else meta
+                sub_col = "#F87171" if raw_st in ("failed", "error") else "#8B98AD"
+                lbl_sub = QLabel(sub_txt)
+                lbl_sub.setWordWrap(True)
+                lbl_sub.setStyleSheet(f"color: {sub_col}; font-size: 11px;")
+                lbl_sub.mouseDoubleClickEvent = lambda _ev, j_id=jid: self._open_job_original_source(j_id)
+                txt_col.addWidget(lbl_sub)
+
+            row_lay.addLayout(txt_col, 1)
+
+            # Compact inline action buttons on the right
+            if raw_st == "done" and (ttl or cap):
+                btn_box = QHBoxLayout()
+                btn_box.setContentsMargins(0, 0, 0, 0)
+                btn_box.setSpacing(4)
+
+                ttl_copied = jid in self._copied_titles_session
+                b_ttl = QPushButton("✓ Title" if ttl_copied else "Copy Title")
+                b_ttl.setObjectName("MiniCopiedBtn" if ttl_copied else "MiniCopyBtn")
+                b_ttl.setCursor(Qt.CursorShape.PointingHandCursor)
+                b_ttl.setToolTip(f"Sao chép riêng Title:\n{ttl}")
+                b_ttl.clicked.connect(lambda _=False, j_id=jid: self._copy_queue_job_text(j_id, with_hashtags=False))
+                btn_box.addWidget(b_ttl)
+                self._q_copy_ttl_btns[jid] = b_ttl
+
+                cap_copied = jid in self._copied_captions_session
+                b_tag = QPushButton("✓ Title+#Tag" if cap_copied else "Title+#Tag")
+                b_tag.setObjectName("MiniCopiedBtn" if cap_copied else "MiniCopyTagBtn")
+                b_tag.setCursor(Qt.CursorShape.PointingHandCursor)
+                b_tag.setToolTip(f"Sao chép Title + #Hashtag TikTok:\n{cap}")
+                b_tag.clicked.connect(lambda _=False, j_id=jid: self._copy_queue_job_text(j_id, with_hashtags=True))
+                btn_box.addWidget(b_tag)
+                self._q_copy_tag_btns[jid] = b_tag
+
+                row_lay.addLayout(btn_box)
+            elif raw_st in ("failed", "error"):
+                b_ret = QPushButton("↻ Lại")
+                b_ret.setObjectName("MiniCopyBtn")
+                b_ret.setCursor(Qt.CursorShape.PointingHandCursor)
+                b_ret.setToolTip("Chạy lại mục bị lỗi này")
+                b_ret.clicked.connect(lambda _=False, j_id=jid: self._retry_queue_jobs([j_id], auto_start=True))
+                row_lay.addWidget(b_ret, 0, Qt.AlignmentFlag.AlignVCenter)
+
+            self.q_cards_lay.addWidget(card)
+        self.q_cards_lay.addStretch()
+        if missing_avatars:
+            self._start_avatar_batch(missing_avatars)
+
+    def _start_avatar_batch(self, items: list[tuple[str, str]]):
+        if not items:
+            return
+        worker = ChannelAvatarBatchWorker(items)
+        worker.avatar_ready.connect(self._on_channel_avatar_ready)
+        worker.finished.connect(lambda w=worker: self._cleanup_avatar_worker(w))
+        self._avatar_workers.append(worker)
+        worker.start()
+
+    def _cleanup_avatar_worker(self, worker: ChannelAvatarBatchWorker):
+        try:
+            if worker in self._avatar_workers:
+                self._avatar_workers.remove(worker)
+            worker.deleteLater()
+        except Exception:
+            pass
+
+    def _on_channel_avatar_ready(self, jid: str, platform: str, channel_name: str, avatar_path: str):
+        if not jid or (not channel_name and not avatar_path):
+            return
+        try:
+            self.queue.update(
+                jid,
+                channel_platform=platform,
+                channel_name=channel_name,
+                channel_avatar_path=avatar_path,
+            )
+        except Exception:
+            pass
+        lbl_av = (getattr(self, "_avatar_lbl_refs", None) or {}).get(jid)
+        if lbl_av is not None:
+            try:
+                lbl_av.setPixmap(
+                    _make_circular_avatar_pixmap(
+                        avatar_path=avatar_path,
+                        size=36,
+                        platform=platform,
+                        channel_name=channel_name,
+                    )
+                )
+                if channel_name:
+                    cur_tip = lbl_av.toolTip() or ""
+                    if f"Kênh: {channel_name}" not in cur_tip:
+                        lbl_av.setToolTip(f"Kênh: {channel_name}\n{cur_tip}")
+            except Exception:
+                pass
 
     def _remove_selected_queue(self):
-        rows = self.q_table.selectionModel().selectedRows()
-        for idx in sorted([r.row() for r in rows], reverse=True):
-            jid = self.q_table.item(idx, 2).data(Qt.ItemDataRole.UserRole)
-            if jid:
-                self.queue.remove(jid)
+        target_ids = set(getattr(self, "_checked_job_ids", set()))
+        if not target_ids:
+            self.lbl_status.setText("💡 Hãy tích ô chọn bên trái mục cần xóa (hoặc tích 'Tất cả' để xóa sạch 1 phát)!")
+            return
+        removed = self.queue.remove_many(target_ids, skip_running=True)
+        self._checked_job_ids.clear()
+        if hasattr(self, "chk_q_all"):
+            self.chk_q_all.blockSignals(True)
+            self.chk_q_all.setChecked(False)
+            self.chk_q_all.blockSignals(False)
         self._refresh_queue_table()
+        self.lbl_status.setText(f"🧹 Đã xóa {removed} mục khỏi danh sách render!")
 
     def _retry_queue_jobs(self, job_ids: list[str] | None = None, auto_start: bool = True):
-        """Reset selected (or all failed/stopped) queue jobs back to pending and optionally start queue."""
+        """Reset ticked (or all failed/stopped) queue jobs back to pending and optionally start queue."""
         target_ids: list[str] = list(job_ids or [])
+        if not target_ids and getattr(self, "_checked_job_ids", None):
+            target_ids = list(self._checked_job_ids)
         if not target_ids:
-            sel_rows = self.q_table.selectionModel().selectedRows()
-            for r in sel_rows:
-                it = self.q_table.item(r.row(), 2)
-                if it and it.data(Qt.ItemDataRole.UserRole):
-                    target_ids.append(str(it.data(Qt.ItemDataRole.UserRole)))
-        if not target_ids:
-            # No row selected → automatically pick all failed / stopped jobs
             for j in self.queue.snapshot():
                 if str(j.get("status") or "").lower() in ("failed", "stopped", "error"):
                     target_ids.append(str(j.get("id")))
         if not target_ids:
-            QMessageBox.information(self, "Không có video lỗi", "Không có dòng nào đang chọn hoặc bị lỗi (failed) để chạy lại.")
+            QMessageBox.information(self, "Không có mục cần chạy lại", "Hãy tích chọn mục muốn chạy lại (hoặc chưa có mục nào bị lỗi).")
             return
         for jid in target_ids:
             self.queue.update(jid, status="pending", error="")
         self._refresh_queue_table()
-        if auto_start and not (self.worker and self.worker.isRunning()):
-            self._run_queue()
+        if auto_start:
+            self._ensure_worker_running()
 
     def _get_job_links_text(self, job: dict[str, Any]) -> str:
         srcs = job.get("sources")
@@ -2034,65 +3940,125 @@ class ReviewVideoApp(QMainWindow):
             f"Khung hình: {ft.get('ratio', 'original')}  •  Lật gương: {'Bật' if snap.get('random_mirror') else 'Tắt'}",
             f"Đầu ra: {snap.get('output_mode', 'render_form')}",
         ]
+        if job.get("result_caption"):
+            lines.insert(0, f"🏷️ Caption TikTok đã tạo:\n{job.get('result_caption')}\n")
         if job.get("error"):
             lines.append(f"\nLỗi gần nhất:\n{job.get('error')}")
         box = QMessageBox(self)
         box.setWindowTitle("Cấu hình riêng của video")
         box.setText("\n".join(lines))
         box.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        btn_copy_cap = (
+            box.addButton("📋 Copy Caption TikTok", QMessageBox.ButtonRole.ActionRole)
+            if job.get("result_caption")
+            else None
+        )
         btn_copy = box.addButton("📋 Copy Link", QMessageBox.ButtonRole.ActionRole)
         btn_load = box.addButton("✏ Đưa lên ô nhập để chỉnh lại", QMessageBox.ButtonRole.ActionRole)
         box.addButton("Đóng", QMessageBox.ButtonRole.AcceptRole)
         box.exec()
-        if box.clickedButton() == btn_copy:
+        if btn_copy_cap and box.clickedButton() == btn_copy_cap:
+            QApplication.clipboard().setText(str(job.get("result_caption") or ""))
+            self.lbl_status.setText("✅ Đã copy Caption + Hashtag TikTok vào Clipboard!")
+        elif box.clickedButton() == btn_copy:
             QApplication.clipboard().setText(links_txt)
             self.lbl_status.setText("📋 Đã copy link vào Clipboard!")
         elif box.clickedButton() == btn_load:
             self.src_input.setPlainText(links_txt)
             self.lbl_status.setText("✏ Đã đưa link lên ô nhập để bạn chỉnh lại cấu hình!")
 
-    def _on_queue_double_clicked(self, row: int, _col: int):
-        it_src = self.q_table.item(row, 2)
-        if not it_src:
-            return
-        jid = it_src.data(Qt.ItemDataRole.UserRole)
-        if jid:
-            self._show_queue_job_config(str(jid))
+    @staticmethod
+    def _resolve_job_primary_source(job: dict[str, Any]) -> str:
+        """Always return Link #1 (the very first source URL or local file) for single or multi-link jobs."""
+        import re
 
-    def _on_queue_context_menu(self, pos):
+        srcs = job.get("sources")
+        cand = ""
+        if isinstance(srcs, list) and srcs:
+            cand = next((str(s).strip() for s in srcs if str(s or "").strip()), "")
+        if not cand:
+            raw_source = str(job.get("source") or "").strip()
+            cand = next((ln.strip() for ln in raw_source.splitlines() if ln.strip()), "")
+        if not cand:
+            return ""
+        m_url = re.search(r"https?://[^\s,;\"'<>]+", cand)
+        if m_url:
+            return m_url.group(0).strip()
+        cand = re.sub(r"^\[Gộp\s+\d+\s+video\]\s*", "", cand).strip()
+        return cand
+
+    def _open_job_original_source(self, jid: str) -> str:
+        """Open Link #1 (original YouTube/TikTok URL or local source file) on double-click."""
+        import webbrowser
+
+        job = next((j for j in self.queue.snapshot() if str(j.get("id")) == str(jid)), None)
+        if not job:
+            return ""
+        target = self._resolve_job_primary_source(job)
+        if not target:
+            return ""
+        srcs_cnt = len([s for s in (job.get("sources") or []) if str(s).strip()])
+        prefix_lbl = f"Link #1 (trong {srcs_cnt} link)" if srcs_cnt >= 2 else "link nguồn gốc"
+        if target.lower().startswith(("http://", "https://")):
+            ok = QDesktopServices.openUrl(QUrl(target))
+            if not ok:
+                webbrowser.open(target)
+            self.lbl_status.setText(f"🌐 Đã mở {prefix_lbl}: {target[:70]}")
+            return target
+        p = Path(target)
+        if p.exists():
+            os.startfile(str(p.resolve()))
+            self.lbl_status.setText(f"📂 Đã mở file nguồn gốc: {p.name}")
+            return str(p.resolve())
+        self.lbl_status.setText(f"⚠️ Không tìm thấy nguồn gốc: {target[:68]}")
+        return target
+
+    def _show_queue_row_menu(self, jid: str, global_pos):
         from PySide6.QtWidgets import QMenu
 
-        idx = self.q_table.indexAt(pos)
+        job = next((j for j in self.queue.snapshot() if str(j.get("id")) == str(jid)), None)
+        if not job:
+            return
+        ttl, cap, _tags = self._resolve_job_copy_data(job) if str(job.get("status") or "") == "done" else ("", "", [])
+        out_p = str(job.get("output_path") or "").strip()
+
         menu = QMenu(self)
-        jid = ""
-        job = None
-        if idx.isValid():
-            it_src = self.q_table.item(idx.row(), 2)
-            jid = str(it_src.data(Qt.ItemDataRole.UserRole) or "") if it_src else ""
-            if jid:
-                job = next((j for j in self.queue.snapshot() if str(j.get("id")) == jid), None)
-        act_cfg = menu.addAction("👁 Xem cấu hình & link video này") if jid else None
-        act_copy = menu.addAction("📋 Copy Link") if job else None
-        act_load = menu.addAction("✏ Đưa link lên ô nhập để chỉnh lại") if job else None
-        act_one = menu.addAction("🔄 Chạy lại video này") if jid else None
-        act_all_fail = menu.addAction("🔄 Chạy lại TẤT CẢ video bị lỗi (failed)")
-        act_del = menu.addAction("🗑 Xóa dòng này") if jid else None
-        chosen = menu.exec(self.q_table.viewport().mapToGlobal(pos))
+        act_open_src = menu.addAction("🌐 Mở link / video nguồn gốc")
+        act_ttl = menu.addAction("🎬 Copy riêng Title") if ttl else None
+        act_cap = menu.addAction("📋 Copy Title + #Hashtag") if cap else None
+        act_dir = menu.addAction("📂 Mở thư mục chứa video xuất") if out_p else None
+        act_cfg = menu.addAction("👁 Xem cấu hình & link gốc")
+        act_copy_lnk = menu.addAction("🔗 Copy Link gốc")
+        act_load = menu.addAction("✏ Đưa link lên ô nhập bên trái")
+        act_one = menu.addAction("🔄 Chạy lại mục này")
+        act_del = menu.addAction("🗑 Xóa mục này") if str(job.get("status") or "").lower() != "running" else None
+
+        chosen = menu.exec(global_pos)
         if chosen is None:
             return
-        if act_cfg and chosen == act_cfg and jid:
+        if chosen == act_open_src:
+            self._open_job_original_source(jid)
+        elif act_ttl and chosen == act_ttl:
+            self._copy_queue_job_text(jid, with_hashtags=False)
+        elif act_cap and chosen == act_cap:
+            self._copy_queue_job_text(jid, with_hashtags=True)
+        elif act_dir and chosen == act_dir and out_p:
+            p = Path(out_p)
+            target_dir = p if p.is_dir() else p.parent
+            if target_dir.is_dir():
+                os.startfile(str(target_dir))
+        elif chosen == act_cfg:
             self._show_queue_job_config(jid)
-        elif act_copy and chosen == act_copy and job:
+        elif chosen == act_copy_lnk:
             QApplication.clipboard().setText(self._get_job_links_text(job))
-            self.lbl_status.setText("📋 Đã copy link vào Clipboard!")
-        elif act_load and chosen == act_load and job:
+            self.lbl_status.setText("📋 Đã sao chép link gốc vào Clipboard!")
+        elif chosen == act_load:
             self.src_input.setPlainText(self._get_job_links_text(job))
-            self.lbl_status.setText("✏ Đã đưa link lên ô nhập để bạn chỉnh lại cấu hình!")
-        elif act_one and chosen == act_one and jid:
+            self.lbl_status.setText("✏ Đã đưa link lên ô nhập bên trái!")
+        elif chosen == act_one:
             self._retry_queue_jobs([jid], auto_start=True)
-        elif chosen == act_all_fail:
-            self._retry_queue_jobs(None, auto_start=True)
-        elif act_del and chosen == act_del and jid:
+        elif act_del and chosen == act_del:
+            self._checked_job_ids.discard(jid)
             self.queue.remove(jid)
             self._refresh_queue_table()
 
@@ -2101,40 +4067,60 @@ class ReviewVideoApp(QMainWindow):
             self.cfg["last_input_links"] = self.src_input.toPlainText().strip()
             save_config(self.cfg)
 
-    def _run_immediate(self):
+    def _ensure_worker_running(self):
         if self.worker and self.worker.isRunning():
-            QMessageBox.warning(self, "Đang chạy", "Hệ thống đang chạy video khác. Hãy thêm vào hàng đợi!")
             return
+        pending = [j for j in self.queue.snapshot() if str(j.get("status") or "") == "pending"]
+        if not pending:
+            return
+        self._manual_stopped = False
+        self._start_worker(jobs=[], queue_obj=self.queue)
+
+    def _run_immediate(self):
         self._persist_input_links()
-        lines = [ln.strip() for ln in self.src_input.toPlainText().splitlines() if ln.strip()]
-        if not lines:
-            QMessageBox.information(self, "Thiếu link", "Hãy dán link YouTube vào ô trên trước khi bấm Chạy.")
+        raw_txt = self.src_input.toPlainText().strip()
+        if raw_txt:
+            added = self._enqueue_current_input()
+            if not added:
+                return
+            if self.worker and self.worker.isRunning():
+                self.lbl_status.setText("➕ Đang render bài trước — đã tự xếp bài mới chạy nối tiếp ngay sau đó!")
+                self._append_log(
+                    f"➕ [Hàng Đợi Động] Đã thêm: {added.get('source', '')[:72]} → sẽ tự động render nối tiếp!",
+                    logging.INFO,
+                )
+                return
+            self._ensure_worker_running()
             return
-        snap = self._collect_snapshot()
-        if len(lines) >= 2:
-            jobs = [{
-                "id": "",
-                "source": f"[Gộp {len(lines)} video] {lines[0][:38]}",
-                "sources": lines,
-                "config_snapshot": snap,
-            }]
-        else:
-            jobs = [{"id": "", "source": lines[0], "config_snapshot": snap}]
-        self._start_worker(jobs, queue_obj=None)
+
+        # Empty input box: if queue has pending items, start draining them right away!
+        has_pending = any(str(j.get("status") or "") == "pending" for j in self.queue.snapshot())
+        if has_pending:
+            if self.worker and self.worker.isRunning():
+                self.lbl_status.setText("⚡ Hệ thống đang tự động xử lý danh sách chờ...")
+            else:
+                self._ensure_worker_running()
+            return
+        QMessageBox.information(self, "Thiếu link", "Hãy dán link vào ô bên trái trước khi bấm Chạy.")
 
     def _run_queue(self):
+        has_pending = any(str(j.get("status") or "") == "pending" for j in self.queue.snapshot())
+        if not has_pending:
+            QMessageBox.information(self, "Không có bài chờ", "Hiện không có mục nào ở trạng thái Chờ để chạy.")
+            return
         if self.worker and self.worker.isRunning():
-            QMessageBox.warning(self, "Đang chạy", "Hàng đợi đang chạy.")
+            self.lbl_status.setText("⚡ Máy đang chạy — mọi mục Chờ sẽ tự động được render lần lượt!")
             return
-        pending = [j for j in self.queue.snapshot() if j.get("status") == "pending"]
-        if not pending:
-            QMessageBox.information(self, "Hàng đợi trống", "Không có video nào đang chờ (pending).")
-            return
-        self._start_worker(pending, queue_obj=self.queue)
+        self._ensure_worker_running()
 
     def _start_worker(self, jobs: list[dict[str, Any]], queue_obj: JobQueue | None):
         self.log_view.clear()
         self.prog_bar.setValue(0)
+        self._set_stepper_stage(0, all_done=False)
+        if hasattr(self, "btn_run_now"):
+            self.btn_run_now.setText("▶  Thêm Chạy Tiếp")
+        if hasattr(self, "btn_stop"):
+            self.btn_stop.setEnabled(True)
         self.worker = PipelineWorker(jobs, queue_obj=queue_obj)
         self.worker.log_msg.connect(self._append_log)
         self.worker.progress.connect(self._on_progress)
@@ -2144,6 +4130,7 @@ class ReviewVideoApp(QMainWindow):
         self.worker.media_loaded.connect(self._on_worker_media_loaded)
         self.worker.request_frame_edit.connect(self._on_worker_request_frame_edit)
         self.worker.start()
+        self._refresh_queue_table()
 
     def _on_worker_request_frame_edit(self, video_path: str, cur_ft: dict[str, Any]):
         if video_path and os.path.isfile(video_path):
@@ -2168,6 +4155,7 @@ class ReviewVideoApp(QMainWindow):
                 self.worker.provide_frame_edit_result(None)
 
     def _stop_worker(self):
+        self._manual_stopped = True
         if self.worker and self.worker.isRunning():
             old_w = self.worker
             old_w.request_stop()
@@ -2197,6 +4185,12 @@ class ReviewVideoApp(QMainWindow):
             except Exception:
                 pass
             self._refresh_queue_table()
+            if hasattr(self, "btn_run_now"):
+                self.btn_run_now.setEnabled(True)
+                self.btn_run_now.setText("▶  Bắt Đầu Chạy")
+            if hasattr(self, "btn_stop"):
+                self.btn_stop.setEnabled(False)
+            self._set_stepper_stage(-1, all_done=False)
             self.lbl_status.setText("⏹ Đã dừng tiến trình — sẵn sàng chạy lại ngay!")
             self._append_log("⏹ Đã dừng xong — bạn có thể bấm Chạy lại ngay lập tức!", logging.WARNING)
 
@@ -2206,18 +4200,104 @@ class ReviewVideoApp(QMainWindow):
         self._refresh_queue_table()
 
     def _on_job_done(self, res: dict[str, Any]):
-        self._append_log(f"✅ HOÀN TẤT [{res.get('country_locale')} | {res.get('voice_id')}]: {res.get('output_mp4')}", logging.INFO)
+        mp4_out = res.get("output_mp4") or "(Đã bỏ qua xuất MP4 — Chế độ Chỉ CapCut PC)"
+        cap_tiktok = str(res.get("tiktok_caption") or res.get("title") or "").strip()
+        if cap_tiktok:
+            self._append_log(f"🏷️ CAPTION TIKTOK (COPY SẴN): {cap_tiktok}", logging.INFO)
+            QApplication.clipboard().setText(cap_tiktok)
+        self._append_log(f"✅ HOÀN TẤT [{res.get('country_locale')} | {res.get('voice_id')}]: {mp4_out}", logging.INFO)
         if res.get("capcut_draft_path"):
             self._append_log(f"📦 DỰ ÁN CAPCUT PC: {res['capcut_draft_path']}", logging.INFO)
+        self._set_stepper_stage(-1, all_done=True)
         self._refresh_queue_table()
         self._refresh_agy_quota()
+
+    def _populate_agy_model_combo(self, force_refresh: bool = False):
+        if not hasattr(self, "cmb_agy_model"):
+            return
+        saved_pref = str(self.cfg.get("agy_preferred_model") or "auto:hydrogen").strip()
+        opts = AntigravityProcessor.list_selectable_models(force_refresh=force_refresh)
+        self.cmb_agy_model.blockSignals(True)
+        self.cmb_agy_model.clear()
+        sel_idx = 0
+        for idx, (m_key, m_lbl) in enumerate(opts):
+            self.cmb_agy_model.addItem(m_lbl, m_key)
+            if m_key == saved_pref:
+                sel_idx = idx
+        if opts and all(k != saved_pref for k, _ in opts) and saved_pref:
+            self.cmb_agy_model.addItem(f"📌 Khóa cứng: {saved_pref}", saved_pref)
+            sel_idx = self.cmb_agy_model.count() - 1
+        self.cmb_agy_model.setCurrentIndex(sel_idx)
+        self.cmb_agy_model.blockSignals(False)
+        if force_refresh:
+            self.lbl_status.setText(f"✅ Đã nạp {len(opts)} tùy chọn Model từ Antigravity CLI!")
+        self._refresh_active_cfg_summary()
+
+    def _on_agy_model_changed(self):
+        if not hasattr(self, "cmb_agy_model"):
+            return
+        chosen_m = str(self.cmb_agy_model.currentData() or "auto:hydrogen").strip()
+        self.cfg = load_config()
+        self.cfg["agy_preferred_model"] = chosen_m
+        save_config(self.cfg)
+        self._refresh_active_cfg_summary()
+
+    def _copy_queue_job_text(self, jid: str, with_hashtags: bool = True):
+        job = next((j for j in self.queue.snapshot() if str(j.get("id")) == str(jid)), None)
+        if not job:
+            return
+        ttl, cap, _tags = self._resolve_job_copy_data(job)
+        txt = cap if with_hashtags else ttl
+        if not txt:
+            return
+        QApplication.clipboard().setText(txt)
+        if with_hashtags:
+            self._copied_captions_session.add(str(jid))
+            btn = getattr(self, "_q_copy_tag_btns", {}).get(str(jid))
+            if btn is not None:
+                btn.setText("✓ Title+#Tag")
+                btn.setObjectName("MiniCopiedBtn")
+                btn.style().unpolish(btn)
+                btn.style().polish(btn)
+                btn.update()
+            kind = "Title + #Hashtag"
+        else:
+            self._copied_titles_session.add(str(jid))
+            btn = getattr(self, "_q_copy_ttl_btns", {}).get(str(jid))
+            if btn is not None:
+                btn.setText("✓ Title")
+                btn.setObjectName("MiniCopiedBtn")
+                btn.style().unpolish(btn)
+                btn.style().polish(btn)
+                btn.update()
+            kind = "Title"
+        preview = txt[:68].rstrip() + ("…" if len(txt) > 68 else "")
+        self.lbl_status.setText(f"✅ Đã sao chép {kind}: {preview}")
+
+    def _copy_latest_tiktok_caption(self):
+        done_jobs = [j for j in reversed(self.queue.snapshot()) if str(j.get("status") or "") == "done"]
+        if not done_jobs:
+            self.lbl_status.setText("💡 Hiện chưa có mục nào render xong trong danh sách để sao chép.")
+            return
+        self._copy_queue_job_text(str(done_jobs[0].get("id")), with_hashtags=True)
 
     def _on_job_error(self, err: str):
         self._append_log(f"❌ {err}", logging.ERROR)
         self._refresh_queue_table()
 
     def _on_queue_finished(self, ok_cnt: int, err_cnt: int):
-        self.lbl_status.setText(f"Hoàn tất: {ok_cnt} thành công, {err_cnt} lỗi.")
+        # Zero-race guard: if new pending items were added right as the worker exited, auto-continue seamlessly!
+        if not getattr(self, "_manual_stopped", False):
+            if any(str(j.get("status") or "") == "pending" for j in self.queue.snapshot()):
+                self.worker = None
+                self._ensure_worker_running()
+                return
+        if hasattr(self, "btn_run_now"):
+            self.btn_run_now.setEnabled(True)
+            self.btn_run_now.setText("▶  Bắt Đầu Chạy")
+        if hasattr(self, "btn_stop"):
+            self.btn_stop.setEnabled(False)
+        self.lbl_status.setText(f"✅ Đã hoàn tất danh sách render: {ok_cnt} thành công, {err_cnt} lỗi.")
         self._refresh_queue_table()
         pending = getattr(self, "_pending_update", None)
         if pending:
@@ -2231,7 +4311,6 @@ class ReviewVideoApp(QMainWindow):
                 return
             except Exception:
                 pass
-        QMessageBox.information(self, "Hoàn tất", f"Đã chạy xong!\nThành công: {ok_cnt}\nLỗi: {err_cnt}")
 
     # ------------------------------------------------------------------ SETTINGS HANDLERS
     def _run_agy_auth(self, mode: str):
@@ -2265,9 +4344,10 @@ class ReviewVideoApp(QMainWindow):
             self.lbl_agy_status.setStyleSheet("color: #f87171; font-size: 12px; font-weight: 600;")
             self.lbl_sb_agy.setText("● agy CLI: Chưa đăng nhập")
 
-    def _refresh_agy_quota(self):
+    def _refresh_agy_quota(self, manual: bool = False):
         if getattr(self, "quota_worker", None) and self.quota_worker.isRunning():
             return
+        self._quota_manual_req = bool(manual)
         if hasattr(self, "btn_agy_quota"):
             self.btn_agy_quota.setEnabled(False)
             self.btn_agy_quota.setText("⏳ Đang đọc...")
@@ -2302,7 +4382,9 @@ class ReviewVideoApp(QMainWindow):
     def _on_agy_quota_ready(self, info: dict[str, Any]):
         if hasattr(self, "btn_agy_quota"):
             self.btn_agy_quota.setEnabled(True)
-            self.btn_agy_quota.setText("📊 Xem Quota %")
+            self.btn_agy_quota.setText("Xem Quota %")
+        is_manual = bool(getattr(self, "_quota_manual_req", False))
+        self._quota_manual_req = False
         if info.get("ok"):
             g5 = info.get("gemini_5h")
             gw = info.get("gemini_week")
@@ -2313,22 +4395,22 @@ class ReviewVideoApp(QMainWindow):
 
             p5 = f"{r5} {s5}".strip()
             pw = f"{rw} {sw}".strip()
-            compact = f"⚡ {p5} - {pw}"
+            compact = f"● Quota: {p5} · {pw}"
 
-            color = "#34d399" if (g5 is None or g5 >= 30) else ("#fbbf24" if g5 >= 10 else "#f87171")
+            color = "#34D399" if (g5 is None or g5 >= 30) else ("#FBBF24" if g5 >= 10 else "#F87171")
             self.lbl_sb_quota.setText(compact)
-            self.lbl_sb_quota.setStyleSheet(f"color: {color}; font-size: 11px; font-weight: 600; padding: 1px 6px 8px 6px;")
-            self.lbl_agy_quota.setText(compact)
+            self.lbl_sb_quota.setStyleSheet(f"color: {color}; font-size: 11px; font-weight: 600;")
+            self.lbl_agy_quota.setText(f"⚡ Quota Gemini còn lại:  5h ({p5})  •  Tuần ({pw})")
             self.lbl_agy_quota.setStyleSheet(
-                f"background:#0b0d12; border:1px solid #1f2433; border-radius:6px; padding:6px 10px; color:{color}; font-size:12px; font-weight:600;"
+                f"background:#0E121A; border:1px solid #1F2838; border-radius:6px; padding:6px 10px; color:{color}; font-size:12px; font-weight:600;"
             )
         else:
-            err = str(info.get("error") or "Chưa đăng nhập")[:90]
-            self.lbl_sb_quota.setText("⚡ Quota: —")
-            self.lbl_sb_quota.setStyleSheet("color: #94a3b8; font-size: 11px; padding: 1px 6px 8px 6px;")
-            self.lbl_agy_quota.setText(f"⚪ Chưa lấy được Quota ({err})")
-            self.lbl_sb_agy.setStyleSheet("color: #f87171; font-size: 11.5px; padding: 2px 6px 8px 6px;")
-            QMessageBox.warning(self, "Antigravity CLI", f"Chưa đăng nhập hoặc lỗi:\n{detail[:500]}")
+            err = str(info.get("error") or "Chưa đăng nhập")[:160]
+            self.lbl_sb_quota.setText("● Quota: —")
+            self.lbl_sb_quota.setStyleSheet("color: #94A3B8; font-size: 11px;")
+            self.lbl_agy_quota.setText(f"⚪ Chưa lấy được Quota ({err[:90]})")
+            if is_manual:
+                QMessageBox.warning(self, "Antigravity CLI", f"Chưa đăng nhập hoặc lỗi:\n{err}")
 
     def _run_firefox_cookie_grab(self, reset_profile: bool = True):
         if self.ff_worker and self.ff_worker.isRunning():
@@ -2500,6 +4582,8 @@ class ReviewVideoApp(QMainWindow):
         return str(self.cfg.get("ai_backend") or "agy").strip().lower()
 
     def _on_ai_backend_toggled(self, btn_id: int, save_now: bool = True):
+        if hasattr(self, "ai_grp") and self.ai_grp.button(btn_id) is not None:
+            self.ai_grp.button(btn_id).setChecked(True)
         is_codex = (btn_id == 1)
         is_claude = (btn_id == 2)
         self.agy_panel.setVisible(not is_codex and not is_claude)
@@ -2512,17 +4596,27 @@ class ReviewVideoApp(QMainWindow):
             save_config(self.cfg)
         if is_codex:
             self.lbl_sb_agy.setText("● AI: Codex CLI")
-            self.lbl_sb_agy.setStyleSheet("color: #38bdf8; font-size: 11.5px; padding: 2px 6px;")
-            self.lbl_sb_quota.setText("🧠 ChatGPT / Codex")
-            self.lbl_sb_quota.setStyleSheet("color: #93c5fd; font-size: 11px; font-weight: 600; padding: 1px 6px 8px 6px;")
+            self.lbl_sb_agy.setStyleSheet("color: #38BDF8; font-size: 11.5px; font-weight: 600;")
+            self.lbl_sb_quota.setText("● Quota: ChatGPT / Codex")
+            self.lbl_sb_quota.setStyleSheet("color: #93C5FD; font-size: 11px; font-weight: 600;")
         elif is_claude:
             self.lbl_sb_agy.setText("● AI: Claude Code")
-            self.lbl_sb_agy.setStyleSheet("color: #c084fc; font-size: 11.5px; padding: 2px 6px;")
-            self.lbl_sb_quota.setText("🟣 Claude Code CLI")
-            self.lbl_sb_quota.setStyleSheet("color: #d8b4fe; font-size: 11px; font-weight: 600; padding: 1px 6px 8px 6px;")
+            self.lbl_sb_agy.setStyleSheet("color: #C084FC; font-size: 11.5px; font-weight: 600;")
+            self.lbl_sb_quota.setText("● Quota: Claude Code CLI")
+            self.lbl_sb_quota.setStyleSheet("color: #D8B4FE; font-size: 11px; font-weight: 600;")
         else:
-            self.lbl_sb_agy.setText("● AI: AGY Hydrogen")
-            self.lbl_sb_agy.setStyleSheet("color: #34d399; font-size: 11.5px; padding: 2px 6px;")
+            sel_agy = (
+                str(self.cmb_agy_model.currentData() or "").strip()
+                if hasattr(self, "cmb_agy_model")
+                else str(self.cfg.get("agy_preferred_model") or "auto:hydrogen")
+            )
+            ai_lbl = AntigravityProcessor.describe_selected_model(sel_agy)
+            self.lbl_sb_agy.setText(f"● AI: {ai_lbl}")
+            self.lbl_sb_agy.setStyleSheet("color: #34D399; font-size: 11.5px; font-weight: 600;")
+            self.lbl_sb_quota.setText("● Quota: đang kiểm tra...")
+            self.lbl_sb_quota.setStyleSheet("color: #94A3B8; font-size: 11px;")
+            if save_now and AntigravityProcessor.executable():
+                self._refresh_agy_quota(manual=False)
         self._refresh_active_cfg_summary()
 
     def _test_claude_cli(self):
@@ -2758,25 +4852,64 @@ class ReviewVideoApp(QMainWindow):
             pass
         self._refresh_active_cfg_summary()
 
+    @staticmethod
+    def _mask_api_key(k: str) -> str:
+        s = str(k or "").strip()
+        if len(s) <= 12:
+            return "•" * len(s)
+        return f"{s[:6]}{'•' * 20}{s[-4:]}"
+
+    def _render_ar_keys_box(self):
+        if not hasattr(self, "edt_ar_keys"):
+            return
+        if getattr(self, "_ar_keys_revealed", False):
+            self.edt_ar_keys.setReadOnly(False)
+            self.edt_ar_keys.setPlainText("\n".join(getattr(self, "_ar_keys_raw", [])))
+        else:
+            self.edt_ar_keys.setReadOnly(True)
+            masked = [self._mask_api_key(k) for k in getattr(self, "_ar_keys_raw", []) if str(k).strip()]
+            self.edt_ar_keys.setPlainText("\n".join(masked))
+
+    def _on_toggle_ar_keys_visibility(self, show_raw: bool):
+        if not show_raw and getattr(self, "_ar_keys_revealed", False):
+            # Capture any edits before re-masking
+            edited = [ln.strip() for ln in self.edt_ar_keys.toPlainText().splitlines() if ln.strip() and "•" not in ln]
+            if edited or not self.edt_ar_keys.toPlainText().strip():
+                self._ar_keys_raw = edited
+        self._ar_keys_revealed = bool(show_raw)
+        if hasattr(self, "btn_toggle_ar_keys"):
+            self.btn_toggle_ar_keys.setText("Ẩn key" if show_raw else "Hiện / Sửa key")
+        self._render_ar_keys_box()
+
     def _save_agentrouter_settings(self):
-        keys = [ln.strip() for ln in self.edt_ar_keys.toPlainText().splitlines() if ln.strip()]
+        if getattr(self, "_ar_keys_revealed", False):
+            keys = [ln.strip() for ln in self.edt_ar_keys.toPlainText().splitlines() if ln.strip() and "•" not in ln]
+            self._ar_keys_raw = keys
+        else:
+            keys = list(getattr(self, "_ar_keys_raw", []))
         self.cfg = load_config()
         self.cfg["codex_provider"] = "agentrouter"
         self.cfg["agentrouter_base_url"] = self.edt_ar_url.text().strip() or "https://agentrouter.org/v1"
-        self.cfg["agentrouter_model"] = self.edt_ar_model.text().strip() or "gpt-6.2-sol"
+        self.cfg["agentrouter_model"] = self.edt_ar_model.text().strip() or "deepseek-v3.2"
         self.cfg["agentrouter_api_keys"] = keys
         self.cfg["agentrouter_api_key"] = keys[0] if keys else ""
         save_config(self.cfg)
+        if hasattr(self, "btn_toggle_ar_keys") and self.btn_toggle_ar_keys.isChecked():
+            self.btn_toggle_ar_keys.setChecked(False)
+        else:
+            self._render_ar_keys_box()
         self._refresh_active_cfg_summary()
         QMessageBox.information(
             self,
             "Đã lưu AgentRouter",
-            f"✅ Đã lưu {len(keys)} key AgentRouter ({self.cfg['agentrouter_model']}) — tự động xoay vòng khi hết/lỗi!",
+            f"✅ Đã lưu & ẩn an toàn {len(keys)} key AgentRouter ({self.cfg['agentrouter_model']}) — tự động xoay vòng khi hết/lỗi!",
         )
 
     def _save_settings(self):
         ck_exists = (DATA_DIR / "youtube_cookies.txt").is_file()
         self.cfg["ai_backend"] = self._current_ai_backend()
+        if hasattr(self, "cmb_agy_model"):
+            self.cfg["agy_preferred_model"] = str(self.cmb_agy_model.currentData() or "auto:hydrogen").strip()
         if hasattr(self, "edt_sync_owner"):
             self.cfg["cloud_owner_name"] = self.edt_sync_owner.text().strip()
         self.cfg["cookie_mode"] = "firefox" if ck_exists else "off"
@@ -2792,13 +4925,14 @@ def main() -> int:
     if os.name == "nt":
         try:
             import ctypes
-            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("ReviewVideoPro.Studio.v3")
+            _ensure_windows_shell_shortcuts()
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID)
         except Exception:
             pass
     app = QApplication(sys.argv)
-    icon_ico = PROJECT_ROOT / "assets" / "app_icon.ico"
-    if icon_ico.is_file():
-        app.setWindowIcon(QIcon(str(icon_ico)))
+    studio_icon = _load_studio_qicon()
+    if not studio_icon.isNull():
+        app.setWindowIcon(studio_icon)
     win = ReviewVideoApp()
     win.show()
     return app.exec()
