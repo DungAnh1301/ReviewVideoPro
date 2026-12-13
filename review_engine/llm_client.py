@@ -797,7 +797,8 @@ class LLMClient:
 
     @staticmethod
     def test_codex_connection(override_keys: list[str] | None = None) -> tuple[bool, str]:
-        """Verify Codex CLI binary + `~/.codex/config.toml` (and optional multi-key pool) connectivity."""
+        """Verify Codex CLI binary + isolated auto-detected model config (XingchiAPI) connectivity."""
+        import shutil as _shutil
         import tempfile
         import uuid
 
@@ -805,21 +806,24 @@ class LLMClient:
         if not exe:
             return False, "Chưa tìm thấy `codex` CLI trên máy (cài bằng `npm install -g @openai/codex`)."
         keys = [k.strip() for k in (override_keys or []) if str(k).strip()]
+        if not keys:
+            cfg = load_config()
+            keys = [str(k).strip() for k in (cfg.get("codex_api_keys") or []) if str(k).strip()]
+            if cfg.get("codex_api_key") and str(cfg["codex_api_key"]).strip() not in keys:
+                keys.insert(0, str(cfg["codex_api_key"]).strip())
         test_list: list[tuple[int, str | None]] = (
             [(i + 1, k) for i, k in enumerate(keys)] if keys else [(0, None)]
         )
         out_file = Path(tempfile.gettempdir()) / f"codex_test_{uuid.uuid4().hex[:8]}.txt"
         last_err = ""
         for k_num, k_val in test_list:
+            iso_home, proc_env = LLMClient._prepare_clean_codex_home(api_key=k_val, reasoning_effort="low")
             cmd = [
                 exe, "exec", "--skip-git-repo-check", "--ephemeral", "-s", "read-only",
                 "-c", "notify=[]", "-c", "mcp_servers={}",
                 "-o", str(out_file),
+                "-",
             ]
-            if k_val:
-                safe_k = k_val.replace("\\", "\\\\").replace('"', '\\"')
-                cmd += ["-c", f'model_providers.OpenAI.experimental_bearer_token="{safe_k}"']
-            cmd.append("-")
             try:
                 proc = subprocess.run(
                     cmd,
@@ -828,6 +832,7 @@ class LLMClient:
                     text=True,
                     encoding="utf-8",
                     errors="replace",
+                    env=proc_env,
                     timeout=45,
                     creationflags=0x08000000 if os.name == "nt" else 0,
                 )
@@ -837,12 +842,16 @@ class LLMClient:
                         out_file.unlink()
                     except OSError:
                         pass
-                    if keys:
-                        return True, f"Kết nối Codex CLI thành công bằng Key #{k_num}/{len(keys)} (...{k_val[-6:]})! Phản hồi: {txt[:100]}"
-                    return True, f"Kết nối Codex CLI thành công! Phản hồi: {txt[:120]}"
+                    det_m = LLMClient._codex_key_model_cache.get(k_val or "", "") if k_val else ""
+                    m_tag = f" | Model: {det_m}" if det_m else ""
+                    if keys and k_val:
+                        return True, f"Kết nối Codex CLI thành công bằng Key #{k_num}/{len(keys)} (...{k_val[-6:]}{m_tag})! Phản hồi: {txt[:100]}"
+                    return True, f"Kết nối Codex CLI thành công{m_tag}! Phản hồi: {txt[:120]}"
                 last_err = (proc.stderr or proc.stdout or "codex error").strip()[-300:]
             except Exception as exc:
                 last_err = re.sub(r"sk-[A-Za-z0-9_-]{8,}", "sk-***", str(exc))
+            finally:
+                _shutil.rmtree(iso_home, ignore_errors=True)
         return False, f"Tất cả key Codex CLI đều lỗi: {last_err}"
 
     @staticmethod
