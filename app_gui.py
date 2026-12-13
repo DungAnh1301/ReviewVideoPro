@@ -2453,8 +2453,8 @@ class ReviewVideoApp(QMainWindow):
         srv_row.setSpacing(8)
         srv_row.addWidget(_lbl("Server API:"))
         self.cmb_codex_provider = QComboBox()
-        self.cmb_codex_provider.addItem("XingchiAPI (gpt-6.1-sol)", "xingchi")
-        self.cmb_codex_provider.addItem("AgentRouter (agentrouter.org — DeepSeek)", "agentrouter")
+        self.cmb_codex_provider.addItem("XingchiAPI (gpt-6.3-astra — tự đồng bộ Sheet)", "xingchi")
+        self.cmb_codex_provider.addItem("AgentRouter (DeepSeek — tự đồng bộ Sheet)", "agentrouter")
         cur_prov = str(self.cfg.get("codex_provider") or "xingchi").strip().lower()
         self.cmb_codex_provider.setCurrentIndex(1 if cur_prov == "agentrouter" else 0)
         self.cmb_codex_provider.currentIndexChanged.connect(self._on_codex_provider_changed)
@@ -2508,12 +2508,12 @@ class ReviewVideoApp(QMainWindow):
         ar_btn_row.addWidget(btn_save_ar)
         ar_btn_row.addStretch()
         ar_v.addLayout(ar_btn_row)
-        self.ar_box.setVisible(cur_prov == "agentrouter")
+        self.ar_box.setVisible(False)
         cdx_v.addWidget(self.ar_box)
 
         cdx_row = QHBoxLayout()
         cdx_row.setSpacing(8)
-        self.btn_test_codex = QPushButton("Kiểm tra Codex CLI")
+        self.btn_test_codex = QPushButton("Kiểm tra kết nối AI")
         self.btn_test_codex.clicked.connect(self._test_codex_cli)
         self.btn_install_codex = QPushButton("Tự cài Codex CLI")
         self.btn_install_codex.clicked.connect(lambda: self._install_cli_auto("codex"))
@@ -4852,7 +4852,8 @@ class ReviewVideoApp(QMainWindow):
     def _on_codex_provider_changed(self):
         prov = str(self.cmb_codex_provider.currentData() or "xingchi")
         if hasattr(self, "ar_box"):
-            self.ar_box.setVisible(prov == "agentrouter")
+            # Key AgentRouter (DeepSeek) được đồng bộ tự động từ Google Sheet — ẩn khung nhập tay cho gọn sạch!
+            self.ar_box.setVisible(False)
         try:
             self.cfg = load_config()
             self.cfg["codex_provider"] = prov

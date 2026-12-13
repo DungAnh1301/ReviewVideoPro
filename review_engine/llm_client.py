@@ -806,10 +806,37 @@ class LLMClient:
 
     @staticmethod
     def test_codex_connection(override_keys: list[str] | None = None) -> tuple[bool, str]:
-        """Verify Codex CLI binary + isolated auto-detected model config (XingchiAPI) connectivity."""
+        """Verify active Codex provider: AgentRouter (DeepSeek) OR XingchiAPI (Codex CLI)."""
         import shutil as _shutil
         import tempfile
         import uuid
+
+        cfg = load_config()
+        if str(cfg.get("codex_provider") or "xingchi").strip().lower() == "agentrouter":
+            ar_keys = [str(k).strip() for k in (cfg.get("agentrouter_api_keys") or []) if str(k).strip()]
+            s_k = str(cfg.get("agentrouter_api_key") or "").strip()
+            if s_k and s_k not in ar_keys:
+                ar_keys.insert(0, s_k)
+            if not ar_keys:
+                return False, "Chưa có key AgentRouter (DeepSeek). Hãy bấm 'Đồng bộ Cloud ngay' để tải key từ Google Sheet!"
+            ar_model = str(cfg.get("agentrouter_model") or "deepseek-v4.1-flash").strip()
+            ar_base = str(cfg.get("agentrouter_base_url") or "https://agentrouter.org/v1").strip().rstrip("/")
+            c_tmp = LLMClient(backend="codex")
+            last_ar = ""
+            for i_k, ak in enumerate(ar_keys, start=1):
+                try:
+                    txt = c_tmp._call_agentrouter_responses(
+                        system_prompt="Return ONLY valid JSON.",
+                        user_prompt='{"ok": true}',
+                        api_key=ak,
+                        model_name=ar_model,
+                        base_url=ar_base,
+                        prefer_tier="low",
+                    )
+                    return True, f"Kết nối AgentRouter DeepSeek thành công bằng Key #{i_k}/{len(ar_keys)} (...{ak[-6:]} | Model: {ar_model})! Phản hồi: {txt[:100]}"
+                except Exception as exc:
+                    last_ar = re.sub(r"sk-[A-Za-z0-9_-]{8,}", "sk-***", str(exc))
+            return False, f"Tất cả {len(ar_keys)} key AgentRouter ({ar_model}) đều lỗi: {last_ar}"
 
         exe = LLMClient.find_codex_executable()
         if not exe:
