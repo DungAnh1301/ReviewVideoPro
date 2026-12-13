@@ -29,6 +29,13 @@ from review_engine.contracts import (
     strip_meta_leakage_sentences,
     validate_hook_lock,
 )
+from review_engine.creative_styles import (
+    build_pass2_creative_directive,
+    build_pass3a_creative_directive,
+    build_pass3b_trim_directive,
+    compute_story_driven_word_budget,
+    resolve_creative_mode,
+)
 from review_engine.llm_client import LLMClient
 
 logger = logging.getLogger("AdaptiveStoryteller")
@@ -223,7 +230,21 @@ class AdaptiveStorytellerAI:
 
         comprehension = work_comp
         wps = WORDS_PER_SEC.get(language.lower(), 3.2)
-        target_words = int(round(eff_target * wps))
+        creative_mode = resolve_creative_mode(comprehension, narrative_mode)
+        raw_target_words = int(round(eff_target * wps))
+        # Honor GUI target duration 100% (never shrink user's chosen % duration!)
+        target_words, max_rec_beats = compute_story_driven_word_budget(
+            comprehension=comprehension,
+            creative_mode=creative_mode,
+            gui_target_words=raw_target_words,
+            wps=wps,
+        )
+        logger.info(
+            "🎭 [Auto Creative Mode] %s | giữ nguyên mục tiêu GUI: ~%d từ (~%.0fs)",
+            creative_mode,
+            target_words,
+            eff_target,
+        )
         o_mode = (original_audio_mode or "smart_inserts").strip().lower()
         if o_mode == "hybrid_50_50":
             eff_allow_inserts = True
@@ -237,7 +258,7 @@ class AdaptiveStorytellerAI:
 
         # --- PASS 2: EDITORIAL STRATEGIST (HIGH/MAX TIER — short & creative, guaranteed distinct per run) ---
         p2_tier = "max" if max_quality_ai else "high"
-        logger.info("🧠 [Pass 2 - %s | Bản #%d] Bộ óc Biên tập viên đang sáng tạo góc nhìn MỚI (mode=%s, pacing=%s)...", p2_tier.upper(), run_index, narrative_mode, pacing_preset)
+        logger.info("🧠 [Pass 2 - %s | Bản #%d] Bộ óc Biên tập viên đang sáng tạo góc nhìn MỚI (mode=%s, creative=%s, pacing=%s)...", p2_tier.upper(), run_index, narrative_mode, creative_mode, pacing_preset)
         editorial_plan = self._pass2_editorial_strategist(
             job_dir=str(job_path),
             comprehension=comprehension,
@@ -250,6 +271,7 @@ class AdaptiveStorytellerAI:
             variant_history=history,
             run_index=run_index,
             max_quality_ai=max_quality_ai,
+            creative_mode=creative_mode,
         )
         atomic_write_json(plan_file, editorial_plan)
 
@@ -286,6 +308,8 @@ class AdaptiveStorytellerAI:
                 run_index=run_index,
                 max_quality_ai=(max_quality_ai if p3_try == 1 else False),
                 hook_retry_warning=hook_retry_warning,
+                creative_mode=creative_mode,
+                max_recommended_beats=max_rec_beats,
             )
             beats_out = draft_script.get("beats") if isinstance(draft_script, dict) and isinstance(draft_script.get("beats"), list) else []
             if len(beats_out) < 3:
@@ -360,6 +384,7 @@ class AdaptiveStorytellerAI:
                 language=language,
                 compact_patch=is_codex_backend,
                 frozen_plan=frozen_visual_plan,
+                creative_mode=creative_mode,
             )
 
         final_script = self._sanitize_script(
@@ -451,6 +476,7 @@ class AdaptiveStorytellerAI:
         run_index: int = 1,
         max_quality_ai: bool = False,
         hook_retry_warning: str = "",
+        creative_mode: str = "story_witty_comedy",
     ) -> dict[str, Any]:
         profile = comprehension.get("content_profile") or {}
         raw_groups = comprehension.get("shot_groups") or []
@@ -607,15 +633,21 @@ class AdaptiveStorytellerAI:
         all_best_hooks = list(profile.get("best_hook_shot_ids") or [])
         fresh_hooks = [sid for sid in all_best_hooks if sid not in prev_used_hooks] or all_best_hooks
 
+        creative_p2_block = build_pass2_creative_directive(
+            creative_mode=creative_mode,
+            language=language,
+            variant_history=variant_history,
+        )
         sys_p = (
             "Bạn là Tổng biên tập YouTube/TikTok triệu view — áp dụng TƯ DUY KỂ CHUYỆN TỰ NHIÊN (KHÔNG ép cứng khuôn giây hay 1 motip duy nhất).\n"
             "TƯ DUY CỐT LÕI:\n"
             "1. KHÓA CHẶT ĐOẠN ĐẦU (CHỐNG BỊ NEXT NGAY): Thay vì chỉ đưa 1 cảnh Hook rồi tụt xuống kể lê thê đoạn mở đầu/chuẩn bị dài dòng của video gốc, "
-            "hãy ĐẨY LIÊN TIẾP 2–3 KHOẢNH KHẮC ĐẮT GIÁ / KỊCH TÍNH NHẤT lên ngay phần mở đầu (nhá hàng pha sốc → mâu thuẫn/câu hỏi cuốn hút), "
-            "báo hiệu nhẹ nếu mượn cảnh đoạn sau, rồi chỉ lướt qua bối cảnh trong ĐÚNG 1 đoạn siêu gọn (bỏ sạch cảnh đi bộ ra sân, chào hỏi, khám sơ bộ, chuẩn bị rườm rà) để vào thẳng diễn biến chính!\n"
+            "hãy chọn 1 khoảnh khắc TEASE (2.5–4s ngay trước cao trào, không spoil kết quả) để mở đầu cuốn hút, "
+            "rồi chỉ lướt qua bối cảnh trong ĐÚNG 1 đoạn siêu gọn (bỏ sạch cảnh đi bộ ra sân, chào hỏi, chuẩn bị rườm rà) để vào thẳng diễn biến chính!\n"
             "2. BIẾN HIGHLIGHT THÀNH CÂU CHUYỆN NHÂN–QUẢ: Lập sẵn 5 mốc truyện (Mở đầu cao trào → Nguyên nhân siêu gọn → Trở ngại → Bước ngoặt → Kết quả/Cú lật giải đáp câu hỏi đầu video).\n"
             f"3. {tone_rule} "
             "CẤM giọng đọc báo máy móc, thuật ngữ hàn lâm (hypertonicity, postural compensation, cervicothoracic, myofascial, axial traction) và từ sáo rỗng AI (unstoppable titan, obliterating, relentless, agonizing, deafening, demolition force, testament, delve, masterpiece).\n"
+            f"{creative_p2_block}"
             "KHÔNG lặp lại ý tưởng hay cảnh mở đầu của phiên bản cũ. Chỉ trả về JSON hợp lệ."
         )
         min_sec = max(25.0, target_duration_sec * 0.80)
@@ -658,6 +690,11 @@ Gợi ý góc nhìn người dùng: {user_angle_hint or "(Tự sáng tạo góc 
 TRẢ VỀ JSON:
 {{
   "video_title_ideas": ["Tiêu đề cuốn hút 1", "Tiêu đề cuốn hút 2"],
+  "candidate_premises": ["3 tiền đề/ý tưởng kể chuyện hài hước khác hẳn nhau khớp hình ảnh"],
+  "chosen_premise": "Tiền đề hài hước xuất sắc nhất được chọn (khớp nhiều cảnh thật nhất + cú chốt cuối duyên nhất)",
+  "premise_tag": "2-4 từ khóa ngắn đặt tên tiền đề này để lần sau không lặp lại",
+  "running_gag": "1 chi tiết hài xuyên suốt (callback) lặp lại duyên dáng từ đầu đến cuối",
+  "character_nicknames": "Biệt danh đời thường vui nhộn cho nhân vật chính (nếu hợp)",
   "chosen_angle": "Góc nhìn độc đáo riêng cho phiên bản #{run_index} này",
   "compilation_spine": "Nếu là nhiều link: 1 sợi dây liên kết / trục so sánh xuyên suốt cả bộ clip (nếu 1 link thì để rỗng)",
   "hook_candidates": [
@@ -707,6 +744,8 @@ TRẢ VỀ JSON:
         run_index: int = 1,
         max_quality_ai: bool = False,
         hook_retry_warning: str = "",
+        creative_mode: str = "story_witty_comedy",
+        max_recommended_beats: int = 24,
     ) -> dict[str, Any]:
         raw_groups = comprehension.get("shot_groups") or []
         high_groups = [
@@ -831,6 +870,16 @@ TRẢ VỀ JSON:
             "commentary_review": "   - THỂ LOẠI BÌNH LUẬN / REVIEW: Truyền đạt sắc bén luận điểm, góc nhìn và dẫn chứng nổi bật từ `dialogue_snippets` như một creator thật đang trò chuyện với khán giả.",
         }.get(story_arch, "")
 
+        creative_p3a_block = build_pass3a_creative_directive(
+            creative_mode=creative_mode,
+            language=language,
+            editorial_plan=editorial_plan,
+        )
+        truth_rule_line = (
+            "   - **CÔNG THỨC 80/20 VIRAL STORYTIME (KỂ CHUYỆN HÀI LÀ CHÍNH — KHÔNG BỊ TRÓI VÀO TỪNG ĐỘNG TÁC TAY):** Video này ít/không có thoại gốc nên bạn ĐƯỢC PHÉP tự do kể một câu chuyện đời thường cực hài (chuyện gia đình, vợ chồng, tiền bạc, bạn bè, lời nói dối leo thang, đối thoại tưởng tượng, cú twist cuối) chạy xuyên suốt 80% thời lượng trên nền hình ảnh mượt mà — chỉ cần **nháy mắt móc về hình ảnh (Visual Wink) ở 3–5 khoảnh khắc đắt giá nhất** (lúc râu rơi, lúc đắp mặt nạ, lúc lộ diện cuối) để tạo cú cười bùng nổ! Cấm tả hình kiểu camera an ninh.\n"
+            if creative_mode == "asmr_full_comedy"
+            else "   - TUYỆT ĐỐI giữ đúng sự kiện cốt truyện thật từ `dialogue_snippets`/`visual_summary` (KHÔNG bịa sai tình tiết phim), NHƯNG lồng suy nghĩ nội tâm hài hước, so sánh đời thường duyên dáng & cà khịa đúng nhịp! **CẤM GIỌNG LUẬT SƯ / BIÊN BẢN TÒA ÁN** (*'doesn't establish'*, *'no confirmation here'*, *'remains unsettled'*).\n"
+        )
         sys_p = (
             "Bạn là Biên kịch YouTube/TikTok triệu view & Đạo diễn dựng hình Shot-First (viết tự nhiên 100% như NGƯỜI THẬT nói chuyện, KHÔNG mùi AI).\n"
             "1. PHẦN MỞ ĐẦU & MẠCH KỂ LIỀN MỘT HƠI THỞ (THINK CONTINUOUS, OUTPUT LOCKED BEATS):\n"
@@ -840,8 +889,10 @@ TRẢ VỀ JSON:
             "   - Dẫn dắt trọn vẹn theo đường cong `story_milestones` & câu hỏi tò mò xuyên suốt: mỗi Beat phải có 1 lý do tồn tại (hé lộ mảnh ghép mới, đẩy câu chuyện đi tiếp — KHÔNG đối xử mọi chi tiết ngang hàng nhau).\n"
             "2. HỢP NHẤT THOẠI THẬT (`dialogue_snippets`) + HÌNH ẢNH (`visual_summary`):\n"
             "   - Khi nhóm cảnh có `dialogue_snippets` (lời thoại thật trong phụ đề gốc): LẤY NỘI DUNG LỜI NÓI / LUẬN ĐIỂM / MÂU THUẪN THẬT từ `dialogue_snippets` & `story_bible` làm xương sống câu kể, chỉ chọn 1 chi tiết hình ảnh đắt giá nhất làm điểm nhấn!\n"
-            "   - TUYỆT ĐỐI không bịa sự kiện, nguyên nhân hay tên người nói ngoài `dialogue_snippets`/`visual_summary`. **NHƯNG CẤM TUYỆT ĐỐI GIỌNG LUẬT SƯ / BIÊN BẢN TÒA ÁN** (*'doesn't establish'*, *'no confirmation here'*, *'isn't clear enough to establish'*, *'crucial physical sequence unexplained'*, *'remains unsettled'*, *'still no agreement'*). **KHẨU QUYẾT:** Chi tiết phụ không chắc → **BỎ LUÔN**, KHÔNG đọc to lời thanh minh! Nếu clip cắt ngang sang trạng thái mới, kể 1 câu ngắn đời thường (VD: *'Next thing you see, he's already on the pavement.'* / *'Thoắt cái sau đó, anh ta đã nằm dưới đất.'*) rồi kể tiếp!\n"
-            "   - **CẮT SẠCH VÒNG LẶP ĐOẠN GIỮA & GIỮ LỬA TỚI GIÂY CUỐI:** Mỗi Beat PHẢI có 1 `new_value` thật sự (tình tiết mới, câu nói đắt mới, cú bẻ lái hoặc biểu cảm mới) — TUYỆT ĐỐI KHÔNG lặp đi lặp lại cùng 1 trạng thái (*'still arguing'*, *'still no agreement'*) qua nhiều Beat làm nửa sau video bị chán! Nửa sau video phải **tươi mới, sáng tạo, sắc bén và giống người thật kể chuyện cho bạn nghe** y như 30 giây đầu!\n"
+            f"{truth_rule_line}"
+            f"{creative_p3a_block}"
+            "   - **CẮT SẠCH VÒNG LẶP ĐOẠN GIỮA & CẤM BĂM ĐI BĂM LẠI 1 CẢNH:** Mỗi khoảnh khắc/nhóm cảnh hay chỉ được kể **ĐÚNG 1 LẦN TRỌN VẸN** (trừ Beat 1 Hook nhá trước) — TUYỆT ĐỐI CẤM chia 1 cảnh thành 2–3 Beat liên tiếp cứ quẩn quanh tả đi tả lại cùng 1 hành động/trạng thái (*'still arguing'*, *'still trying'*) làm người xem chán ngắt! Xong ý của cảnh đó là **NHẢY THẲNG sang diễn biến/cảnh mới** với `new_value` thật sự (tình tiết mới, câu nói đắt mới, cú bẻ lái hoặc kết quả mới)!\n"
+            "   - **GIỌNG KỂ CÓ HỒN & TÔN TRỌNG CẢNH HAY:** Khi cảnh gốc đang cực cuốn/kịch tính, viết lời dẫn **sắc, có cảm xúc thật, đánh thẳng vào chi tiết đắt giá nhất** (góc nhìn tinh quái, câu hỏi xoáy, cảm thán tự nhiên) để nâng tầm hình ảnh — TUYỆT ĐỐI KHÔNG đọc kể lể nhạt nhẽo như tóm tắt bài văn hay đọc bản tin đều đều!\n"
             "   - Mọi Beat chọn dải `shot_ids` có thật từ `shot_groups` (được phép chọn 1–6 `shot_ids` liên tiếp cho một phân đoạn đằm cần xem kỹ!) và **BẮT BUỘC cân xứng độ dài lời đọc của Beat với `clean_duration_sec` thật sự của các `shot_ids` đó** (không viết đoạn bình luận dài 10–12 giây gán vào 1 cảnh ngắn 3–4 giây!).\n"
             "   - 🎬 **TỰ DO ĐẠO DIỄN ĐỘ DÀI PHÂN ĐOẠN (KHÔNG ÁP KHUNG GIÂY CỨNG, CẤM BĂM VỤN LOẠN MẮT):** Bạn là Tổng Đạo Diễn — không có quy định cứng nào ép mọi Beat phải dài bằng nhau! Phân đoạn nào hay, có thao tác/diễn biến cuốn cần để khán giả kịp nhìn rõ thì giữ đằm liền mạch (viết Beat sâu sắc 25–45+ từ đi mượt trên cả chuỗi `shot_ids` liên tiếp của phân đoạn đó); nhịp chuyển/phản ứng nhanh thì viết câu ngắn sắc lẹm (10–18 từ); đoạn nhạt ở giữa thì nhảy bỏ dứt khoát để tạo ra một video mới lôi cuốn!\n"
             "   - **BẢO VỆ CẢNH KẾT & KẾT THÚC CÓ ĐIỂM RƠI:** Dành riêng cụm cảnh kết quả/thành phẩm cuối cùng cho Beat cuối (không lấy xài sớm ở giữa bài!) và chốt lại bằng đáp án/nhận xét đọng lại khớp vừa vặn thời lượng thật của cảnh kết đó.\n"
@@ -868,11 +919,11 @@ TRẢ VỀ JSON:
                 "- ✂️ CHỐNG LẶP CẢNH: KHÔNG BAO GIỜ dùng lại `shot_id` đã chọn ở Beat khác!"
             )
 
-        # Flexible AI-directed beat budget: total word budget guides overall video length, while individual Beat lengths vary freely by scene richness!
-        min_beats = max(4, min(28, int(round(min_w / 42.0))))
-        max_beats = max(min_beats + 4, min(42, int(round(max_w / 16.0))))
-        ideal_beats = max(min_beats, min(max_beats, int(round(target_words / 24.0))))
-        wpb_lo = 10
+        # Flexible AI-directed beat budget: favor fewer, richer, unbroken scene beats instead of choppy micro-beats!
+        min_beats = max(6, min(20, int(round(min_w / 42.0))))
+        max_beats = max(min_beats + 3, min(int(max_recommended_beats or 28), int(round(max_w / 20.0))))
+        ideal_beats = max(min_beats, min(max_beats, int(round(target_words / 28.0))))
+        wpb_lo = 12
         wpb_hi = 48
 
         beat_budget_line = (
@@ -901,6 +952,10 @@ TRẢ VỀ JSON:
 
         compact_plan = {
             "chosen_angle": editorial_plan.get("chosen_angle") or editorial_plan.get("angle") or "",
+            "chosen_premise": editorial_plan.get("chosen_premise") or "",
+            "premise_tag": editorial_plan.get("premise_tag") or "",
+            "running_gag": editorial_plan.get("running_gag") or "",
+            "character_nicknames": editorial_plan.get("character_nicknames") or "",
             "compilation_spine": editorial_plan.get("compilation_spine") or "",
             "best_hook_line": editorial_plan.get("best_hook_line") or "",
             "voice_persona": editorial_plan.get("voice_persona") or "",
@@ -919,11 +974,19 @@ TRẢ VỀ JSON:
 
         hook_enforce_block = ""
         if hook_candidates and narrative_mode in ("chronological", "non_linear"):
-            hook_enforce_block = (
-                f"\n🔥 HOOK_SHOT_IDS_BẮT_BUỘC (1–2 cảnh cao trào hay nhất): {json.dumps(hook_candidates, ensure_ascii=False)}\n"
-                "- ⭐ QUY TẮC MỞ ĐẦU BẮT BUỘC (FLASH-FORWARD HOOK): **BEAT 1 (và BEAT 2 nếu phần mở đầu có 2 cảnh)** BẮT BUỘC phải chọn `shot_ids` nằm trong `HOOK_SHOT_IDS_BẮT_BUỘC` ở trên và viết lời dẫn giật tít trực tiếp về khoảnh khắc cao trào đó! "
-                "❌ CẤM TUYỆT ĐỐI mở đầu Beat 1 bằng cảnh chào hỏi/nói chuyện đầu video (`S001..S010`). Từ Beat 2 hoặc Beat 3 trở đi mới quay lại diễn biến chính và kể xuôi thời gian!\n"
-            )
+            if creative_mode == "asmr_full_comedy":
+                hook_enforce_block = (
+                    f"\n🔥 HOOK_SHOT_IDS_BẮT_BUỘC (cảnh nhá hàng mở đầu): {json.dumps(hook_candidates, ensure_ascii=False)}\n"
+                    "- ⭐ QUY TẮC MỞ ĐẦU STORYTIME: **BEAT 1** BẮT BUỘC chọn `shot_ids` từ `HOOK_SHOT_IDS_BẮT_BUỘC` ở trên, "
+                    "VÀ mở đầu ngay bằng **CÂU CHUYỆN HÀI / TÌNH HUỐNG ÉO LE BẤT NGỜ NHẤT** từ `best_hook_line` / `chosen_premise` (KHÔNG tả hình kiểu 'cây tông đơ chạm vào râu'!). "
+                    "Từ Beat 2 trở đi kể liền mạch câu chuyện hài 5 hồi xuôi theo dòng hình ảnh mượt mà bên dưới!\n"
+                )
+            else:
+                hook_enforce_block = (
+                    f"\n🔥 HOOK_SHOT_IDS_BẮT_BUỘC (1–2 cảnh cao trào hay nhất): {json.dumps(hook_candidates, ensure_ascii=False)}\n"
+                    "- ⭐ QUY TẮC MỞ ĐẦU BẮT BUỘC (FLASH-FORWARD HOOK): **BEAT 1 (và BEAT 2 nếu phần mở đầu có 2 cảnh)** BẮT BUỘC phải chọn `shot_ids` nằm trong `HOOK_SHOT_IDS_BẮT_BUỘC` ở trên và viết lời dẫn giật tít trực tiếp về khoảnh khắc cao trào đó! "
+                    "❌ CẤM TUYỆT ĐỐI mở đầu Beat 1 bằng cảnh chào hỏi/nói chuyện đầu video (`S001..S010`). Từ Beat 2 hoặc Beat 3 trở đi mới quay lại diễn biến chính và kể xuôi thời gian!\n"
+                )
         if hook_retry_warning:
             hook_enforce_block += f"\n🚨 CẢNH BÁO SỬA LỖI NGAY: {hook_retry_warning}\n"
 
@@ -965,9 +1028,9 @@ TRẢ VỀ ĐÚNG JSON SAU (BẮT BUỘC có mảng `beats` ít nhất {min_beat
       "beat_id": 1,
       "role": "hook | setup | escalation | climax | payoff (CHỈ đặt 'hook' cho 1–2 Beat mở đầu mượn cảnh cao trào!)",
       "section": "Tên phần",
-      "narration": "1-2 câu văn nói tự nhiên như người thật ({wpb_lo}-{wpb_hi} từ), nối mượt với beat trước/sau, KHÔNG chứa [SFX], markdown hay câu meta.",
+      "narration": "Lời kể tự nhiên, hài hước, cuốn tai như người thật ({wpb_lo}-{wpb_hi} từ), nối mượt với beat trước/sau (KHÔNG tả hình kiểu camera an ninh, KHÔNG chứa [SFX], markdown hay câu meta).",
       "shot_ids": ["<chọn từ HOOK_SHOT_IDS_BẮT_BUỘC cho Beat 1>"],
-      "visual_focus": "Hình ảnh chính đang được kể trong Beat này",
+      "visual_focus": "Cảnh nền phát trong Beat này (hoặc điểm Visual Wink nếu móc về hình)",
       "mood": "suspense | funny | emotional | action | informative | dramatic | calm",
       "original_insert": {{"enabled": false, "start": 0.0, "end": 0.0, "reason": ""}}
     }}
@@ -987,6 +1050,7 @@ TRẢ VỀ ĐÚNG JSON SAU (BẮT BUỘC có mảng `beats` ít nhất {min_beat
         language: str,
         compact_patch: bool = False,
         frozen_plan: FrozenVisualPlan | None = None,
+        creative_mode: str = "story_witty_comedy",
     ) -> dict[str, Any]:
         if frozen_plan is None:
             logger.warning("🛡️ [Contract Guard] Bỏ qua Pass 3B vì thiếu FrozenVisualPlan (không cho phép đường bypass hợp đồng).")
@@ -1040,31 +1104,46 @@ TRẢ VỀ ĐÚNG JSON SAU (BẮT BUỘC có mảng `beats` ít nhất {min_beat
                 }
                 for g in groups
             ]
+            trim_directive = build_pass3b_trim_directive(creative_mode=creative_mode, language=language)
             sys_p = (
-                "Bạn là Biên tập viên Giải trí Trưởng (CHỈ ĐƯỢC SỬA `narration`, TUYỆT ĐỐI CẤM ĐỔI `shot_ids`!).\n"
+                "Bạn là Biên tập viên Giải trí Trưởng (CHỈ ĐƯỢC SỬA `narration` và đề xuất `drop_beat_ids` cho Beat lặp/thừa, TUYỆT ĐỐI CẤM ĐỔI `shot_ids`!).\n"
                 "1. ĐỌC THÀNH TIẾNG toàn bộ bài nói liên tục (`BÀI NÓI LIỀN MẠCH`) như một creator giải trí có duyên đang thu âm:\n"
                 "   - **XÓA SẠCH 2 THÁI CỰC HỎNG:** (a) câu đọc khô khan/nhàm chán/giọng báo chí-luật sư (*the practitioner*, *doesn't establish*, *no confirmation here*), VÀ (b) câu gồng hài sượng/khuôn mẫu AI (gạch ngang dài `—`, *'Not just X, it's Y'*, *'One second..., next second...'*, *'Sure, bro'*, *'Priorities, I guess'*, *'Plot twist:'*, *'Here's the thing'*).\n"
                 "   - Chuốt lại cho **vui, cuốn, tự nhiên, có nhịp giải trí thật sự** (chỗ nào đắt thì thả câu bình luận duyên dáng, chỗ nào dẫn thì gọn gàng để giữ nhịp — không gồng rặn joke mọi câu).\n"
-                "2. KIỂM CHỨNG KÉP trên CẢ `dlg` (thoại gốc) LẪN `vis` (hình ảnh): thông tin có thật trong `dlg` là HỢP LỆ — KHÔNG xóa oan! Không bịa sự kiện trái `dlg`/`vis`.\n"
-                "3. CẤM TUYỆT ĐỐI viết câu lộ quy trình AI vào lời đọc (`supplied visuals`, `supplied description`, `subtitles we have`, `hình ảnh được cung cấp`, `phụ đề hiện có`).\n"
-                "Trả về JSON: {\"patches\": [{\"beat_id\": 3, \"narration\": \"câu mới cuốn hút, vui tự nhiên như biên tập viên thật\", \"reason\": \"lý do ngắn\"}]}. KHÔNG trả trường `shot_ids`! Nếu tất cả đã cuốn & tự nhiên, trả {\"patches\": []}."
+                f"{trim_directive}"
+                "2. CẤM TUYỆT ĐỐI viết câu lộ quy trình AI vào lời đọc (`supplied visuals`, `supplied description`, `subtitles we have`, `hình ảnh được cung cấp`, `phụ đề hiện có`).\n"
+                "Trả về JSON: {\"drop_beat_ids\": [], \"patches\": [{\"beat_id\": 3, \"narration\": \"câu mới cuốn hút, vui tự nhiên như biên tập viên thật\", \"reason\": \"lý do ngắn\"}]}. KHÔNG trả trường `shot_ids`! Nếu tất cả đã cuốn & tự nhiên, trả {\"drop_beat_ids\": [], \"patches\": []}."
             )
             usr_p = (
-                f"NGÔN NGỮ: {language} | CHẾ ĐỘ: {narrative_mode} | TỪ HIỆN TẠI: {cur_words} / MỤC TIÊU: ~{target_words}\n"
+                f"NGÔN NGỮ: {language} | CHẾ ĐỘ: {narrative_mode} | CREATIVE: {creative_mode} | TỪ HIỆN TẠI: {cur_words} / MỤC TIÊU: ~{target_words}\n"
                 f"STORY BIBLE: {json.dumps(bible_mini, ensure_ascii=False)}{lawyer_alert_block}\n"
-                f"BÀI NÓI LIỀN MẠCH (ĐỌC THỬ ĐỘ MƯỢT TAI — ĐẶC BIỆT SOI NỬA SAU XEM CÓ BỊ CHÁN, LẶP Ý HAY GIỌNG LUẬT SƯ KHÔNG):\n{full_read_aloud}\n\n"
+                f"BÀI NÓI LIỀN MẠCH (ĐỌC THỬ ĐỘ MƯỢT TAI — ĐẶC BIỆT SOI XEM CÓ CHUỖI BEAT LẶP THAO TÁC HAY NHẠT KHÔNG):\n{full_read_aloud}\n\n"
                 f"KHO CẢNH + THOẠI ĐỐI CHỨNG: {json.dumps(compact_groups, ensure_ascii=False)}\n"
                 f"BẢN NHÁP: {json.dumps(compact_beats, ensure_ascii=False)}"
             )
             try:
                 patched = self.llm.ask_json(sys_p, usr_p, job_dir=job_dir, prefer_tier="medium")
                 patches = (patched.get("patches") if isinstance(patched, dict) else None) or []
-                if isinstance(patches, list) and patches:
+                drops = (patched.get("drop_beat_ids") if isinstance(patched, dict) else None) or []
+                if (isinstance(patches, list) and patches) or (isinstance(drops, list) and drops):
                     if frozen_plan is not None:
-                        updated, applied, rej = apply_narration_patches(draft_script, frozen_plan, patches)
+                        # Strictly protect >= 80% of user's chosen % duration (e.g. 50% setting -> at least 40%!)
+                        min_w_floor = max(145, int(round(target_words * 0.80)))
+                        updated, applied, rej = apply_narration_patches(
+                            draft_script,
+                            frozen_plan,
+                            patches if isinstance(patches, list) else [],
+                            drop_beat_ids=drops if isinstance(drops, list) else None,
+                            min_total_words=min_w_floor,
+                        )
                         if rej:
                             logger.warning("🛡️ [Contract Guard] Đã chặn %d patch vi phạm quyền sửa ở Pass 3B: %s", len(rej), rej[:5])
-                        logger.info("✨ [Pass 3B Max Quality] Đã chuốt & nâng cấp an toàn %d/%d Beat (0 thay đổi shot_ids)!", applied, len(beats))
+                        logger.info(
+                            "✨ [Pass 3B Max Quality] Đã nâng cấp an toàn (%d thay đổi, còn %d/%d Beat, 0 thay đổi shot_ids)!",
+                            applied,
+                            len(updated.get("beats") or []),
+                            len(beats),
+                        )
                         return updated
             except Exception as exc:
                 logger.warning("Pass 3B Max Quality patch lỗi (%s), giữ bản nháp 3A.", exc)
@@ -1079,11 +1158,18 @@ TRẢ VỀ ĐÚNG JSON SAU (BẮT BUỘC có mảng `beats` ít nhất {min_beat
                 f"và giữ đúng thứ tự review tuần tự **{order_chain}** (TUYỆT ĐỐI KHÔNG đảo thứ tự link!)."
             )
 
+        p3b_truth_axis = (
+            "2. TRỤC 2 — BẢO VỆ CỐT TRUYỆN HÀI 80/20 (ASMR/KHÔNG SUB): Đây là kịch bản kể chuyện hài sáng tạo (80% chuyện đời thường hài hước + 20% Visual Wink). "
+            "TUYỆT ĐỐI GIỮ NGUYÊN cốt truyện chế, biệt danh, đối thoại tưởng tượng và running gag — CẤM xóa chuyện hài để biến ngược lại thành bài tả hình khô khan! "
+            "Nếu Beat nào ở giữa nghe nhạt hoặc thiên về tả thao tác tay/lược, HÃY VIẾT LẠI thành tình huống hài/đối thoại bựa hơn!\n"
+            if creative_mode == "asmr_full_comedy"
+            else "2. TRỤC 2 — KIỂM CHỨNG KÉP (CẢ THOẠI `dlg` LẪN HÌNH `vis`): Giữ đúng 100% sự kiện cốt truyện thật từ `dlg`/`story_bible` (KHÔNG xóa oan chi tiết thật), ĐỒNG THỜI giữ trọn giọng bình luận hài hước, lồng nội tâm & cà khịa duyên dáng!\n"
+        )
         sys_p = (
             "Bạn là Biên tập viên Giọng Nói YouTube & Kiểm chứng Kép (CHỈ ĐƯỢC SỬA `narration`, TUYỆT ĐỐI GIỮ NGUYÊN SỐ LƯỢNG BEAT, `beat_id` VÀ `shot_ids`!).\n"
             "Kiểm tra bản nháp theo 2 trục và SỬA TRIỆT ĐỂ:\n"
             "1. TRỤC 1 — ĐỌC THÀNH TIẾNG, GIỮ ĐỘ GIẢI TRÍ & KHỬ MÙI AI: Đọc `BÀI NÓI LIỀN MẠCH` từ đầu đến cuối như một creator giải trí có duyên đang thu mic. Vừa tránh giọng kể khô khan nhàm chán/CCTV ('gestures with his arms', 'holds paper', 'remains visible'), vừa xóa sạch câu gồng hài sượng và dấu vân tay AI (gạch ngang dài `—`, 'Not just X, it's Y', 'One second..., next second...', 'Sure, bro', 'Plot twist:', 'Here's the thing', 'takes a sharp turn', 'một bước ngoặt bất ngờ', 'qua đó cho thấy', 'không ai ngờ rằng'). Giữ giọng vui, cuốn, tự nhiên như người thật kể chuyện — biết lúc lấy đà gọn gàng, lúc tình huống chín mới thả câu bình luận duyên dáng.\n"
-            "2. TRỤC 2 — KIỂM CHỨNG KÉP (CẢ THOẠI `dlg` LẪN HÌNH `vis`): Đối chiếu từng Beat với `dlg` (lời thoại thật trong phụ đề gốc), `vis` (hình ảnh), và `story` trong kho cảnh. Mọi chi tiết có căn cứ trong `dlg` hoặc `story_bible` đều HỢP LỆ — KHÔNG xóa oan! Chỉ sửa nếu câu dẫn bịa sự kiện/động cơ không có trong cả `dlg` lẫn `vis`.\n"
+            f"{p3b_truth_axis}"
             "3. CẤM TUYỆT ĐỐI LỘ META QUY TRÌNH: KHÔNG BAO GIỜ viết các cụm như 'supplied visuals', 'supplied description', 'subtitles we have', 'provided transcript', 'hình ảnh được cung cấp', 'phụ đề hiện có' vào lời đọc cho khán giả.\n"
             "4. GIỮ NGUYÊN CẤU TRÚC KHÓA HÌNH (`FrozenVisualPlan`): KHÔNG thêm/bớt/tách/gộp Beat, KHÔNG đổi `beat_id`, KHÔNG đổi `shot_ids`."
             f"{multi_critic_note}\n"

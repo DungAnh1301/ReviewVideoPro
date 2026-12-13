@@ -487,6 +487,8 @@ def apply_narration_patches(
     frozen_plan: FrozenVisualPlan,
     raw_patches: list[dict[str, Any]],
     atomic: bool = True,
+    drop_beat_ids: list[int] | None = None,
+    min_total_words: int = 120,
 ) -> tuple[dict[str, Any], int, list[str]]:
     """Validate & apply Pass 3B narration-only patches transactionally on a copy of draft_script.
 
@@ -622,6 +624,41 @@ def apply_narration_patches(
             by_id[bid]["shot_ids"] = list(fb.shot_ids)
             by_id[bid]["visual_focus"] = fb.visual_focus
 
+    # Controlled Pass 3B Beat Trimming (Backend Validator):
+    # - NEVER drop Beat 1 (Hook) or the final Beat (Payoff/Reveal).
+    # - Cap drops at <= 30% of beats.
+    # - Refuse any drop that would push remaining spoken words below `min_total_words` (protects >=65s TikTok floor).
+    # - Re-index surviving beats cleanly 1..N.
+    dropped_count = 0
+    if isinstance(drop_beat_ids, list) and drop_beat_ids and len(beats_out) >= 6:
+        ordered_bids = [
+            parse_strict_positive_int(b.get("beat_id")) or idx
+            for idx, b in enumerate(beats_out, start=1)
+            if isinstance(b, dict)
+        ]
+        first_bid = ordered_bids[0] if ordered_bids else 1
+        last_bid = ordered_bids[-1] if ordered_bids else len(ordered_bids)
+        max_drops = max(1, int(len(ordered_bids) * 0.30))
+        valid_drops: set[int] = set()
+        for raw_d in drop_beat_ids:
+            dbid = parse_strict_positive_int(raw_d)
+            if dbid is None or dbid not in by_id or dbid in (first_bid, last_bid):
+                continue
+            if len(valid_drops) >= max_drops:
+                break
+            valid_drops.add(dbid)
+        if valid_drops:
+            surviving = [
+                b for idx, b in enumerate(beats_out, start=1)
+                if isinstance(b, dict) and (parse_strict_positive_int(b.get("beat_id")) or idx) not in valid_drops
+            ]
+            rem_words = sum(len(str(b.get("narration") or "").split()) for b in surviving)
+            if len(surviving) >= 5 and rem_words >= max(90, int(min_total_words or 120)):
+                for new_idx, b in enumerate(surviving, start=1):
+                    b["beat_id"] = new_idx
+                out["beats"] = surviving
+                dropped_count = len(valid_drops)
+
     out["plan_id"] = frozen_plan.plan_id
-    out["plan_revision"] = frozen_plan.revision + (1 if applied > 0 else 0)
-    return out, applied, errors
+    out["plan_revision"] = frozen_plan.revision + (1 if (applied > 0 or dropped_count > 0) else 0)
+    return out, applied + dropped_count, errors

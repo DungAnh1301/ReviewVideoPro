@@ -71,8 +71,8 @@ def ensure_codex_config_toml(first_api_key: str = "") -> bool:
     existing = cfg_path.read_text(encoding="utf-8", errors="replace") if cfg_path.is_file() else ""
     header = (
         'model_provider = "OpenAI"\n'
-        'model = "gpt-6.1-sol"\n'
-        'review_model = "gpt-6.1-sol"\n'
+        'model = "gpt-6.3-astra"\n'
+        'review_model = "gpt-6.3-astra"\n'
         'web_search = "live"\n'
         "disable_response_storage = true\n"
         'network_access = "enabled"\n'

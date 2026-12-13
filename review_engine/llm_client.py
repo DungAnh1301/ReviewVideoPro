@@ -529,6 +529,236 @@ class LLMClient:
             time.sleep(attempt * 3)
         raise RuntimeError(f"AgentRouter ({model_name}) thất bại sau 3 lần thử: {last_err}")
 
+    def _call_xingchi_responses_http(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        api_key: str,
+        model_name: str,
+        base_url: str = "https://api.xingchiapi.com/v1",
+        sheets_dir: str = "",
+        prefer_tier: str = "low",
+    ) -> str:
+        """Call XingchiAPI `/v1/responses` directly over HTTPS SSE (bypasses blocked `codex exec` headless 403)."""
+        import base64
+        from io import BytesIO
+        import requests
+        from core import cancel_manager
+
+        content_parts: list[dict[str, Any]] = []
+        timeline_txt = ""
+        if sheets_dir and os.path.isdir(sheets_dir):
+            sdir = Path(sheets_dir).resolve()
+            raw_sheets = sorted(sdir.glob("shot_sheet_*.jpg"))[:10]
+            keep_full_hd = bool(load_config().get("max_quality_ai", False))
+            for sf in raw_sheets:
+                try:
+                    raw_bytes = sf.read_bytes()
+                    if (not keep_full_hd) and len(raw_sheets) >= 2:
+                        try:
+                            from PIL import Image
+                            with Image.open(sf) as im:
+                                if im.width > 1280:
+                                    nh = max(2, int(round(im.height * (1280.0 / im.width))))
+                                    buf = BytesIO()
+                                    im.resize((1280, nh), Image.Resampling.LANCZOS).save(buf, "JPEG", quality=82)
+                                    raw_bytes = buf.getvalue()
+                        except Exception:
+                            pass
+                    b64 = base64.b64encode(raw_bytes).decode("ascii")
+                    content_parts.append({
+                        "type": "input_image",
+                        "image_url": f"data:image/jpeg;base64,{b64}",
+                    })
+                except Exception:
+                    pass
+            tl = sdir / "shot_timeline.txt"
+            if tl.is_file():
+                timeline_txt = tl.read_text(encoding="utf-8", errors="ignore")[:24000]
+
+        user_text = user_prompt.strip()
+        if timeline_txt:
+            user_text = f"SHOT TIMELINE & DIALOGUE:\n{timeline_txt}\n\n{user_text}"
+        if content_parts:
+            content_parts.append({"type": "input_text", "text": user_text})
+            input_payload: Any = [{"role": "user", "content": content_parts}]
+        else:
+            input_payload = [{"role": "user", "content": user_text}]
+
+        tier_l = (prefer_tier or "low").lower()
+        # Cap XingchiAPI reasoning effort at "medium" (effort="high" on gpt-6.3-astra can stall 4+ min and hit read timeout)
+        effort = "medium" if tier_l in ("max", "high") else "low"
+        payload: dict[str, Any] = {
+            "model": model_name,
+            "instructions": system_prompt.strip() or "Return ONLY valid JSON.",
+            "input": input_payload,
+            "reasoning": {"effort": effort},
+            "store": False,
+            "stream": True,
+        }
+        headers = {
+            "Authorization": f"Bearer {api_key.strip()}",
+            "Content-Type": "application/json",
+            "User-Agent": "codex_cli_rs/0.174.0",
+        }
+        url = f"{base_url.rstrip('/')}/responses"
+        n_imgs = max(0, len(content_parts) - 1) if content_parts else 0
+        mode_lbl = f"VISION ({n_imgs} lưới)" if n_imgs > 0 else "TEXT"
+        logger.info("🚀 [XINGCHIAPI %s] Gửi trực tiếp tới %s (effort=%s)...", mode_lbl, model_name, effort)
+
+        last_err = ""
+        for attempt in range(1, 3):
+            cancel_manager.check_cancelled()
+            try:
+                with requests.post(url, headers=headers, json=payload, timeout=(20, 240), stream=True) as r:
+                    if r.status_code != 200:
+                        err_body = (r.text or "")[:320]
+                        last_err = f"HTTP {r.status_code}: {err_body}"
+                        if r.status_code in (400, 401, 402, 403, 404):
+                            raise RuntimeError(f"XingchiAPI ({model_name}) từ chối: {last_err}")
+                        raise RuntimeError(last_err)
+
+                    chunks: list[str] = []
+                    fallback_full: str = ""
+                    for raw_line in r.iter_lines(decode_unicode=True):
+                        cancel_manager.check_cancelled()
+                        if not raw_line:
+                            continue
+                        ln = raw_line.strip()
+                        if not ln.startswith("data:"):
+                            continue
+                        d_str = ln[5:].strip()
+                        if not d_str or d_str == "[DONE]":
+                            continue
+                        try:
+                            ev = json.loads(d_str)
+                        except Exception:
+                            continue
+                        ev_type = str(ev.get("type") or "")
+                        if ev_type == "response.output_text.delta" and ev.get("delta"):
+                            chunks.append(str(ev["delta"]))
+                        elif ev_type == "response.output_text.done" and ev.get("text") and not chunks:
+                            fallback_full = str(ev["text"])
+                        elif ev_type == "response.completed" and not chunks and not fallback_full:
+                            resp_obj = ev.get("response") or {}
+                            for item in (resp_obj.get("output") or []):
+                                for c in (item.get("content") or []):
+                                    if isinstance(c, dict) and c.get("text"):
+                                        chunks.append(str(c["text"]))
+                        elif ev_type in ("error", "response.failed"):
+                            raise RuntimeError(f"XingchiAPI stream lỗi: {str(ev)[:260]}")
+
+                    txt = ("".join(chunks) or fallback_full).strip()
+                    if txt:
+                        logger.info("✅ [XINGCHIAPI %s] Hoàn tất (%d ký tự).", model_name, len(txt))
+                        return txt
+                    last_err = "XingchiAPI trả phản hồi rỗng."
+            except RuntimeError:
+                raise
+            except Exception as exc:
+                last_err = str(exc)
+            if attempt < 2:
+                logger.warning("⚠️ [XINGCHIAPI] Lần %d/2 lỗi (%s) — thử lại sau 3s...", attempt, last_err[:140])
+                time.sleep(3)
+        raise RuntimeError(f"XingchiAPI ({model_name}) thất bại: {last_err}")
+
+    def _call_xingchi_direct_with_rotation(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        live_cfg: dict[str, Any],
+        sheets_dir: str = "",
+        prefer_tier: str = "low",
+    ) -> str:
+        """Rotate XingchiAPI keys round-robin and call `/v1/responses` directly over HTTPS."""
+        raw_keys = live_cfg.get("codex_api_keys") or []
+        if isinstance(raw_keys, str):
+            codex_keys = [ln.strip() for ln in raw_keys.splitlines() if ln.strip()]
+        else:
+            codex_keys = [str(k).strip() for k in raw_keys if str(k).strip()]
+        single_ck = str(live_cfg.get("codex_api_key") or "").strip()
+        if single_ck and single_ck not in codex_keys:
+            codex_keys.insert(0, single_ck)
+        if not codex_keys:
+            try:
+                cfg_toml = Path.home() / ".codex" / "config.toml"
+                if cfg_toml.is_file():
+                    for ln in cfg_toml.read_text(encoding="utf-8", errors="ignore").splitlines():
+                        if "experimental_bearer_token" in ln and "=" in ln:
+                            tok = ln.split("=", 1)[1].strip().strip('"').strip("'")
+                            if tok:
+                                codex_keys.append(tok)
+                                break
+            except Exception:
+                pass
+        if not codex_keys:
+            raise RuntimeError("Chưa có API Key XingchiAPI! Hãy bấm 'Đồng bộ Cloud ngay' trong Cài đặt hệ thống.")
+
+        base_url = str(live_cfg.get("codex_base_url") or "https://api.xingchiapi.com/v1").strip().rstrip("/")
+        import threading as _th
+        if LLMClient._codex_key_lock is None:
+            LLMClient._codex_key_lock = _th.Lock()
+        with LLMClient._codex_key_lock:
+            start_i = LLMClient._codex_key_idx % len(codex_keys)
+            LLMClient._codex_key_idx = (start_i + 1) % len(codex_keys)
+        key_schedule = [
+            ((start_i + off) % len(codex_keys), codex_keys[(start_i + off) % len(codex_keys)])
+            for off in range(len(codex_keys))
+        ]
+
+        last_err: Exception | None = None
+        for try_num, (k_idx, key_val) in enumerate(key_schedule, start=1):
+            model_name = LLMClient._detect_codex_model_for_key(
+                key_val, base_url, fallback="gpt-6.3-astra", force_refresh=False
+            )
+            try:
+                if len(codex_keys) > 1:
+                    logger.info("🔑 [XINGCHIAPI] Đang dùng Key #%d/%d (...%s | %s)", k_idx + 1, len(codex_keys), key_val[-6:], model_name)
+                return self._call_xingchi_responses_http(
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    api_key=key_val,
+                    model_name=model_name,
+                    base_url=base_url,
+                    sheets_dir=sheets_dir,
+                    prefer_tier=prefer_tier,
+                )
+            except Exception as exc:
+                last_err = exc
+                err_l = str(exc).lower()
+                if "not supported" in err_l or ("404" in err_l and "model" in err_l):
+                    LLMClient._codex_key_model_cache.pop(key_val, None)
+                    fresh_m = LLMClient._detect_codex_model_for_key(
+                        key_val, base_url, fallback="gpt-6.3-astra", force_refresh=True
+                    )
+                    if fresh_m and fresh_m != model_name:
+                        logger.warning("🔄 [XINGCHIAPI] Model %s đã bị gỡ → Tự đổi sang %s và thử lại!", model_name, fresh_m)
+                        try:
+                            return self._call_xingchi_responses_http(
+                                system_prompt=system_prompt,
+                                user_prompt=user_prompt,
+                                api_key=key_val,
+                                model_name=fresh_m,
+                                base_url=base_url,
+                                sheets_dir=sheets_dir,
+                                prefer_tier=prefer_tier,
+                            )
+                        except Exception as exc2:
+                            last_err = exc2
+                            err_l = str(exc2).lower()
+                if len(codex_keys) > 1 and any(w in err_l for w in ("401", "402", "insufficient", "quota", "balance", "unauthorized", "invalid_api_key")):
+                    import threading
+                    from core import cloud_sync
+                    threading.Thread(target=cloud_sync.report_dead_api_key, args=(key_val,), daemon=True).start()
+                if try_num < len(key_schedule):
+                    nxt_idx = key_schedule[try_num][0]
+                    LLMClient._codex_key_idx = nxt_idx
+                    logger.warning("⚠️ [XINGCHIAPI] Key #%d lỗi (%s) → Chuyển sang Key #%d/%d!", k_idx + 1, str(last_err)[:160], nxt_idx + 1, len(codex_keys))
+                    time.sleep(1.5)
+                    continue
+                raise
+        raise last_err or RuntimeError("XingchiAPI thất bại.")
+
     def _call_codex_cli(
         self,
         system_prompt: str,
@@ -573,7 +803,14 @@ class LLMClient:
                         logger.warning("⚠️ [AGENTROUTER] Key #%d/%d lỗi (%s) → chuyển sang key tiếp theo...", ki, len(ar_keys), last_ar_err[:120])
                 raise RuntimeError(f"Tất cả {len(ar_keys)} key AgentRouter đều thất bại: {last_ar_err}")
 
-        exe = self.find_codex_executable()
+        # Route XingchiAPI directly over HTTPS `/v1/responses` (bypasses 403 Forbidden on headless `codex exec`!)
+        return self._call_xingchi_direct_with_rotation(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            live_cfg=live_cfg,
+            sheets_dir=sheets_dir,
+            prefer_tier=prefer_tier,
+        )
         if not exe:
             raise RuntimeError(
                 "Chưa cài Codex CLI trên máy. Chạy `npm install -g @openai/codex` rồi thử lại."
@@ -838,61 +1075,47 @@ class LLMClient:
                     last_ar = re.sub(r"sk-[A-Za-z0-9_-]{8,}", "sk-***", str(exc))
             return False, f"Tất cả {len(ar_keys)} key AgentRouter ({ar_model}) đều lỗi: {last_ar}"
 
-        exe = LLMClient.find_codex_executable()
-        if not exe:
-            return False, "Chưa tìm thấy `codex` CLI trên máy (cài bằng `npm install -g @openai/codex`)."
+        # XingchiAPI direct HTTPS test (no `codex exec` subprocess — avoids 403 headless block!)
         keys = [k.strip() for k in (override_keys or []) if str(k).strip()]
         if not keys:
-            cfg = load_config()
             keys = [str(k).strip() for k in (cfg.get("codex_api_keys") or []) if str(k).strip()]
             if cfg.get("codex_api_key") and str(cfg["codex_api_key"]).strip() not in keys:
                 keys.insert(0, str(cfg["codex_api_key"]).strip())
-        test_list: list[tuple[int, str | None]] = (
-            [(i + 1, k) for i, k in enumerate(keys)] if keys else [(0, None)]
-        )
-        out_file = Path(tempfile.gettempdir()) / f"codex_test_{uuid.uuid4().hex[:8]}.txt"
-        last_err = ""
-        for k_num, k_val in test_list:
-            iso_home, proc_env = LLMClient._prepare_clean_codex_home(
-                api_key=k_val,
-                reasoning_effort="low",
-                force_refresh_model=True,
-            )
-            cmd = [
-                exe, "exec", "--skip-git-repo-check", "--ephemeral", "-s", "read-only",
-                "-c", "notify=[]", "-c", "mcp_servers={}",
-                "-o", str(out_file),
-                "-",
-            ]
+        if not keys:
             try:
-                proc = subprocess.run(
-                    cmd,
-                    input='Return ONLY valid JSON: {"ok": true}',
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    env=proc_env,
-                    timeout=45,
-                    creationflags=0x08000000 if os.name == "nt" else 0,
+                cfg_toml = Path.home() / ".codex" / "config.toml"
+                if cfg_toml.is_file():
+                    for ln in cfg_toml.read_text(encoding="utf-8", errors="ignore").splitlines():
+                        if "experimental_bearer_token" in ln and "=" in ln:
+                            tok = ln.split("=", 1)[1].strip().strip('"').strip("'")
+                            if tok:
+                                keys.append(tok)
+                                break
+            except Exception:
+                pass
+        if not keys:
+            return False, "Chưa có API Key XingchiAPI. Hãy bấm 'Đồng bộ Cloud ngay'!"
+
+        base_url = str(cfg.get("codex_base_url") or "https://api.xingchiapi.com/v1").strip().rstrip("/")
+        c_tmp = LLMClient(backend="codex")
+        last_err = ""
+        for k_num, k_val in enumerate(keys, start=1):
+            try:
+                det_m = LLMClient._detect_codex_model_for_key(
+                    k_val, base_url, fallback="gpt-6.3-astra", force_refresh=True
                 )
-                if proc.returncode == 0:
-                    txt = out_file.read_text(encoding="utf-8", errors="replace").strip() if out_file.is_file() else ""
-                    try:
-                        out_file.unlink()
-                    except OSError:
-                        pass
-                    det_m = LLMClient._codex_key_model_cache.get(k_val or "", "") if k_val else ""
-                    m_tag = f" | Model: {det_m}" if det_m else ""
-                    if keys and k_val:
-                        return True, f"Kết nối Codex CLI thành công bằng Key #{k_num}/{len(keys)} (...{k_val[-6:]}{m_tag})! Phản hồi: {txt[:100]}"
-                    return True, f"Kết nối Codex CLI thành công{m_tag}! Phản hồi: {txt[:120]}"
-                last_err = (proc.stderr or proc.stdout or "codex error").strip()[-300:]
+                txt = c_tmp._call_xingchi_responses_http(
+                    system_prompt="Return ONLY valid JSON.",
+                    user_prompt='Return ONLY: {"ok": true}',
+                    api_key=k_val,
+                    model_name=det_m,
+                    base_url=base_url,
+                    prefer_tier="low",
+                )
+                return True, f"Kết nối XingchiAPI trực tiếp thành công bằng Key #{k_num}/{len(keys)} (...{k_val[-6:]} | Model: {det_m})! Phản hồi: {txt[:100]}"
             except Exception as exc:
                 last_err = re.sub(r"sk-[A-Za-z0-9_-]{8,}", "sk-***", str(exc))
-            finally:
-                _shutil.rmtree(iso_home, ignore_errors=True)
-        return False, f"Tất cả key Codex CLI đều lỗi: {last_err}"
+        return False, f"Tất cả key XingchiAPI đều lỗi: {last_err}"
 
     @staticmethod
     def find_claude_executable() -> str:

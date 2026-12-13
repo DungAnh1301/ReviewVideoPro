@@ -573,19 +573,44 @@ class BeatLockedEditor:
                 if (require_forward_body and not is_flash_forward_hook)
                 else None
             )
-            # Anti-60s-Uncut-Slab Guard: if consecutive beats on the same source have already played >= 16.5s
-            # unbroken without any jump, enforce a clean >= 2.4s skip when ample forward footage remains!
+            # Smart ~20s Scene-Cut Guard: when consecutive beats on the same source reach >= 18.0s unbroken,
+            # NEVER slice blindly mid-action (+3.0s). Instead snap cleanly to the nearest genuine `hard_cut`
+            # (or next shot_group boundary) when ample forward footage remains!
             dom_cur = domains.get(target_src_path_p02)
             rem_tail_est = sum(float(bx.get("audio_duration_sec") or 0.0) for bx in beats[beat_idx - 1:])
+            cur_core_s = float(first_sh.get("clean_start", first_sh.get("start") or 0.0))
             if (
                 min_floor_sec is not None
-                and unbroken_run_by_src.get(src_key_p02, 0.0) >= 16.5
+                and unbroken_run_by_src.get(src_key_p02, 0.0) >= 18.0
                 and dom_cur is not None
                 and (dom_cur.usable_max_end - min_floor_sec) >= rem_tail_est * 1.18 + 4.5
             ):
-                min_floor_sec = round(min_floor_sec + 3.0, 3)
-
-            cur_core_s = float(first_sh.get("clean_start", first_sh.get("start") or 0.0))
+                if cur_core_s >= min_floor_sec + 1.5:
+                    # Beat's own AI-selected shot already jumps cleanly to a new moment — honor it without extra skip
+                    pass
+                else:
+                    # Find nearest genuine hard_cut ahead (1.5s..14.0s skip) so the jump lands on a real scene cut
+                    hard_cut_cands = sorted(
+                        float(sh_c.get("clean_start", sh_c.get("start") or 0.0))
+                        for sh_c in same_src_shots
+                        if str(sh_c.get("boundary_type") or "").strip().lower() == "hard_cut"
+                        and (min_floor_sec + 1.5) <= float(sh_c.get("clean_start", sh_c.get("start") or 0.0)) <= (min_floor_sec + 14.0)
+                        and (dom_cur.usable_max_end - float(sh_c.get("clean_start", sh_c.get("start") or 0.0))) >= rem_tail_est * 1.05
+                    )
+                    if hard_cut_cands:
+                        min_floor_sec = round(hard_cut_cands[0], 3)
+                    else:
+                        # Fallback: snap to start of next distinct shot_group (natural content transition)
+                        cur_gid = shot_to_group.get(str(first_sh.get("shot_id") or ""))
+                        next_grp_cands = sorted(
+                            float(sh_c.get("clean_start", sh_c.get("start") or 0.0))
+                            for sh_c in same_src_shots
+                            if shot_to_group.get(str(sh_c.get("shot_id") or "")) not in (None, cur_gid)
+                            and float(sh_c.get("clean_start", sh_c.get("start") or 0.0)) >= (min_floor_sec + 1.5)
+                            and (dom_cur.usable_max_end - float(sh_c.get("clean_start", sh_c.get("start") or 0.0))) >= rem_tail_est * 1.05
+                        )
+                        if next_grp_cands:
+                            min_floor_sec = round(next_grp_cands[0], 3)
             reserved_later: set[str] = set()
             reserved_iv_by_src: dict[tuple[str, str], list[tuple[float, float]]] = {}
             next_ceil_candidates: list[float] = []
@@ -629,6 +654,9 @@ class BeatLockedEditor:
                     used_by_src.setdefault(src_key_p02, []).append((_u_s, _u_e))
             if not is_flash_forward_hook:
                 for _h_src, _h_sid, _h_s, _h_e in hook_intervals:
+                    # Never let a short Hook tease steal the centerpiece climax/payoff shot from the main body!
+                    if beat_role in ("climax", "payoff") and (_h_e - _h_s) <= 6.5:
+                        continue
                     if _h_src == target_src_path_p02 and _h_sid not in pref_ids:
                         used_by_src.setdefault(src_key_p02, []).append((_h_s, _h_e))
 
@@ -652,6 +680,8 @@ class BeatLockedEditor:
                     pref_ids = [pref_ids[0]]
                 else:
                     preserve_hook_order = True
+            # Prefer 1 smooth unbroken clip per Beat on single-link Review AI (avoid chopping 1 scene into 2 jumpy slices)
+            prefer_max_segs = 1 if (not is_multi_src and not preserve_hook_order and need_dur <= 18.0) else 2
             solve_res = solve_beat_clips(
                 assigned_shot_ids=pref_ids,
                 same_group_shots=same_grp_p02,
@@ -661,7 +691,7 @@ class BeatLockedEditor:
                 policy=SolvePolicy(
                     min_video_speed=0.78,
                     max_video_speed=1.20,
-                    max_segments_per_beat=2,
+                    max_segments_per_beat=prefer_max_segs,
                     min_segment_sec=min_seg_sec,
                     preserve_assigned_order=preserve_hook_order,
                 ),
@@ -672,7 +702,7 @@ class BeatLockedEditor:
                 max_forward_ceiling_sec=eff_ceil,
             )
 
-            if (not solve_res.feasible) and eff_ceil is not None:
+            if not solve_res.feasible:
                 solve_res = solve_beat_clips(
                     assigned_shot_ids=pref_ids,
                     same_group_shots=same_grp_p02,
