@@ -552,7 +552,7 @@ class LLMClient:
             if single_k and single_k not in ar_keys:
                 ar_keys.insert(0, single_k)
             if ar_keys:
-                ar_model = str(live_cfg.get("agentrouter_model") or "deepseek-v3.2").strip()
+                ar_model = str(live_cfg.get("agentrouter_model") or "deepseek-v4.1-flash").strip()
                 ar_base = str(live_cfg.get("agentrouter_base_url") or "https://agentrouter.org/v1").strip()
                 last_ar_err = ""
                 for ki, ak in enumerate(ar_keys, start=1):

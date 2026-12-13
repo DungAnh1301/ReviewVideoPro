@@ -2473,7 +2473,7 @@ class ReviewVideoApp(QMainWindow):
         self.edt_ar_url = QLineEdit(str(self.cfg.get("agentrouter_base_url") or "https://agentrouter.org/v1"))
         ar_top.addWidget(self.edt_ar_url, 2)
         ar_top.addWidget(_lbl("Model:"))
-        self.edt_ar_model = QLineEdit(str(self.cfg.get("agentrouter_model") or "deepseek-v3.2"))
+        self.edt_ar_model = QLineEdit(str(self.cfg.get("agentrouter_model") or "deepseek-v4.1-flash"))
         self.edt_ar_model.setFixedWidth(140)
         ar_top.addWidget(self.edt_ar_model)
         ar_v.addLayout(ar_top)
@@ -4751,13 +4751,21 @@ class ReviewVideoApp(QMainWindow):
         if res.get("ok"):
             if mode == "pull":
                 keys = res.get("api_keys") or []
+                ar_keys = res.get("agentrouter_keys") or res.get("claude_keys") or []
                 ck_cnt = int(res.get("cookies_count") or 0)
                 owner_applied = str(res.get("cookie_owner_applied") or "")
-                txt = f"🟢 Cloud OK: {len(keys)} key Codex (gpt-6.1-sol), {ck_cnt} Cookie sống" + (
+                if ar_keys and hasattr(self, "edt_ar_keys"):
+                    self._ar_keys_raw = list(ar_keys)
+                    self._render_ar_keys_box()
+                if hasattr(self, "edt_ar_model") and str(self.cfg.get("agentrouter_model") or "").strip():
+                    self.edt_ar_model.setText(str(self.cfg.get("agentrouter_model")).strip())
+                txt = f"🟢 Cloud OK: {len(keys)} key XingchiAPI, {len(ar_keys)} key AgentRouter (DeepSeek), {ck_cnt} Cookie sống" + (
                     f" (đã nạp cookie của {owner_applied})" if owner_applied else ""
                 )
                 if hasattr(self, "lbl_codex_status"):
-                    self.lbl_codex_status.setText(f"🟢 Cloud Keys: {len(keys)} key gpt-6.1-sol sẵn sàng (tự xoay vòng khi hết token)")
+                    self.lbl_codex_status.setText(
+                        f"🟢 Cloud Keys: {len(keys)} key XingchiAPI | {len(ar_keys)} key AgentRouter (DeepSeek) sẵn sàng"
+                    )
                     self.lbl_codex_status.setStyleSheet("color: #34d399; font-size: 12px; font-weight: 600;")
                 self._refresh_cookie_status_label()
             else:
@@ -4892,7 +4900,7 @@ class ReviewVideoApp(QMainWindow):
         self.cfg = load_config()
         self.cfg["codex_provider"] = "agentrouter"
         self.cfg["agentrouter_base_url"] = self.edt_ar_url.text().strip() or "https://agentrouter.org/v1"
-        self.cfg["agentrouter_model"] = self.edt_ar_model.text().strip() or "deepseek-v3.2"
+        self.cfg["agentrouter_model"] = self.edt_ar_model.text().strip() or "deepseek-v4.1-flash"
         self.cfg["agentrouter_api_keys"] = keys
         self.cfg["agentrouter_api_key"] = keys[0] if keys else ""
         save_config(self.cfg)

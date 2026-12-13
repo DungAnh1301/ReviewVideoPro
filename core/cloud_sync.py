@@ -122,7 +122,12 @@ def pull_cloud_state(
         return {"ok": False, "error": str((data or {}).get("error") or "Phản hồi Google Sheet không hợp lệ.")}
 
     api_keys = [str(k).strip() for k in (data.get("api_keys") or []) if str(k).strip()]
-    claude_keys = [str(k).strip() for k in (data.get("claude_keys") or []) if str(k).strip()]
+    # Cột Claude Key cũ trên Google Sheet nay được dùng làm kho key AgentRouter (DeepSeek)!
+    ar_keys = [
+        str(k).strip()
+        for k in (data.get("agentrouter_keys") or data.get("claude_keys") or [])
+        if str(k).strip()
+    ]
     cookies = [c for c in (data.get("cookies") or []) if isinstance(c, dict) and c.get("cookie_gz_b64")]
 
     # Re-load latest config right before saving so a slow HTTP sync NEVER overwrites user clicks (e.g., switching ai_backend)!
@@ -132,8 +137,11 @@ def pull_cloud_state(
         cfg["codex_api_keys"] = api_keys
         changed = True
         ensure_codex_config_toml(api_keys[0])
-    if claude_keys:
-        cfg["claude_api_keys"] = claude_keys
+    if ar_keys:
+        cfg["agentrouter_api_keys"] = ar_keys
+        cfg["agentrouter_api_key"] = ar_keys[0]
+        if not str(cfg.get("agentrouter_model") or "").strip() or str(cfg.get("agentrouter_model")).strip() in ("deepseek-v3.2", "gpt-6.1-sol", "gpt-6.2-sol"):
+            cfg["agentrouter_model"] = "deepseek-v4.1-flash"
         changed = True
 
     cookie_owner_applied = ""
@@ -159,16 +167,17 @@ def pull_cloud_state(
         save_config(cfg)
 
     logger.info(
-        "☁️ [CloudSync] Đồng bộ thành công: %d key Codex, %d key Claude, %d cookie sống%s.",
+        "☁️ [CloudSync] Đồng bộ thành công: %d key Codex, %d key AgentRouter (DeepSeek), %d cookie sống%s.",
         len(api_keys),
-        len(claude_keys),
+        len(ar_keys),
         len(cookies),
         f" (đã nạp cookie của {cookie_owner_applied})" if cookie_owner_applied else "",
     )
     return {
         "ok": True,
         "api_keys": api_keys,
-        "claude_keys": claude_keys,
+        "agentrouter_keys": ar_keys,
+        "claude_keys": ar_keys,
         "cookies_count": len(cookies),
         "cookie_owner_applied": cookie_owner_applied,
         "server_time": data.get("server_time", ""),
