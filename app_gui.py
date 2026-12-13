@@ -2481,22 +2481,23 @@ class ReviewVideoApp(QMainWindow):
         ar_key_hdr = QHBoxLayout()
         ar_key_hdr.addWidget(_lbl("API Keys AgentRouter (mỗi dòng 1 key — tự xoay vòng khi hết/lỗi):", "SubtleHint"))
         ar_key_hdr.addStretch()
-        self.btn_toggle_ar_keys = QPushButton("Hiện / Sửa key")
+        self.btn_toggle_ar_keys = QPushButton("Ẩn key")
         self.btn_toggle_ar_keys.setObjectName("QuickPct")
         self.btn_toggle_ar_keys.setCheckable(True)
+        self.btn_toggle_ar_keys.setChecked(True)
         self.btn_toggle_ar_keys.toggled.connect(self._on_toggle_ar_keys_visibility)
         ar_key_hdr.addWidget(self.btn_toggle_ar_keys)
         ar_v.addLayout(ar_key_hdr)
 
         self.edt_ar_keys = QPlainTextEdit()
         self.edt_ar_keys.setFixedHeight(68)
-        self.edt_ar_keys.setPlaceholderText("Bấm 'Hiện / Sửa key' để dán hoặc chỉnh sửa danh sách key sk-...")
+        self.edt_ar_keys.setPlaceholderText("Dán danh sách key AgentRouter (mỗi dòng 1 key sk-...) rồi bấm Lưu API AgentRouter")
         existing_ar = [str(k).strip() for k in (self.cfg.get("agentrouter_api_keys") or []) if str(k).strip()]
         s_ar = str(self.cfg.get("agentrouter_api_key") or "").strip()
         if s_ar and s_ar not in existing_ar:
             existing_ar.insert(0, s_ar)
         self._ar_keys_raw: list[str] = existing_ar
-        self._ar_keys_revealed: bool = False
+        self._ar_keys_revealed: bool = True
         self._render_ar_keys_box()
         ar_v.addWidget(self.edt_ar_keys)
 
@@ -4882,8 +4883,9 @@ class ReviewVideoApp(QMainWindow):
         self._render_ar_keys_box()
 
     def _save_agentrouter_settings(self):
-        if getattr(self, "_ar_keys_revealed", False):
-            keys = [ln.strip() for ln in self.edt_ar_keys.toPlainText().splitlines() if ln.strip() and "•" not in ln]
+        raw_lines = [ln.strip() for ln in self.edt_ar_keys.toPlainText().splitlines() if ln.strip()]
+        if getattr(self, "_ar_keys_revealed", True) or any("•" not in ln for ln in raw_lines):
+            keys = [ln for ln in raw_lines if "•" not in ln]
             self._ar_keys_raw = keys
         else:
             keys = list(getattr(self, "_ar_keys_raw", []))
@@ -4894,15 +4896,12 @@ class ReviewVideoApp(QMainWindow):
         self.cfg["agentrouter_api_keys"] = keys
         self.cfg["agentrouter_api_key"] = keys[0] if keys else ""
         save_config(self.cfg)
-        if hasattr(self, "btn_toggle_ar_keys") and self.btn_toggle_ar_keys.isChecked():
-            self.btn_toggle_ar_keys.setChecked(False)
-        else:
-            self._render_ar_keys_box()
+        self._render_ar_keys_box()
         self._refresh_active_cfg_summary()
         QMessageBox.information(
             self,
             "Đã lưu AgentRouter",
-            f"✅ Đã lưu & ẩn an toàn {len(keys)} key AgentRouter ({self.cfg['agentrouter_model']}) — tự động xoay vòng khi hết/lỗi!",
+            f"✅ Đã lưu {len(keys)} key AgentRouter ({self.cfg['agentrouter_model']}) — tự động xoay vòng khi hết/lỗi!",
         )
 
     def _save_settings(self):
