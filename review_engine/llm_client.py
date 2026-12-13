@@ -300,7 +300,11 @@ class LLMClient:
         return detected
 
     @staticmethod
-    def _prepare_clean_codex_home(api_key: str | None = None, reasoning_effort: str = "low") -> tuple[Path, dict[str, str]]:
+    def _prepare_clean_codex_home(
+        api_key: str | None = None,
+        reasoning_effort: str = "low",
+        force_refresh_model: bool = False,
+    ) -> tuple[Path, dict[str, str]]:
         """Create a lightweight isolated CODEX_HOME with NO desktop MCP/plugins (prevents node_repl pipe deadlocks & saves ~14k tokens/call!)."""
         import shutil
         import tempfile
@@ -338,7 +342,12 @@ class LLMClient:
                 pass
 
         if eff_key:
-            model_name = LLMClient._detect_codex_model_for_key(eff_key, base_url, fallback="gpt-6.3-astra")
+            model_name = LLMClient._detect_codex_model_for_key(
+                eff_key,
+                base_url,
+                fallback="gpt-6.3-astra",
+                force_refresh=force_refresh_model,
+            )
             safe_k = eff_key.replace("\\", "\\\\").replace('"', '\\"')
             cfg_body = (
                 'model_provider = "OpenAI"\n'
@@ -817,7 +826,11 @@ class LLMClient:
         out_file = Path(tempfile.gettempdir()) / f"codex_test_{uuid.uuid4().hex[:8]}.txt"
         last_err = ""
         for k_num, k_val in test_list:
-            iso_home, proc_env = LLMClient._prepare_clean_codex_home(api_key=k_val, reasoning_effort="low")
+            iso_home, proc_env = LLMClient._prepare_clean_codex_home(
+                api_key=k_val,
+                reasoning_effort="low",
+                force_refresh_model=True,
+            )
             cmd = [
                 exe, "exec", "--skip-git-repo-check", "--ephemeral", "-s", "read-only",
                 "-c", "notify=[]", "-c", "mcp_servers={}",
