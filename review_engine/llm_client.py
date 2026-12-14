@@ -624,7 +624,9 @@ class LLMClient:
         logger.info("🚀 [XINGCHIAPI %s] Gửi trực tiếp tới %s (effort=%s)...", mode_lbl, model_name, effort)
 
         last_err = ""
-        for attempt in range(1, 5):
+        retry_waits = (5, 12, 20, 30)
+        max_attempts = len(retry_waits) + 1
+        for attempt in range(1, max_attempts + 1):
             cancel_manager.check_cancelled()
             # Adaptive payload shrink on retry if a large Vision batch hit upstream_error / premature close
             if attempt >= 2 and raw_sheets:
@@ -690,11 +692,11 @@ class LLMClient:
                 raise
             except Exception as exc:
                 last_err = str(exc)
-            if attempt < 4:
-                wait_s = attempt * 3
-                logger.warning("⚠️ [XINGCHIAPI] Lần %d/4 gặp lỗi tạm thời (%s) — tự gọi lại sau %ds...", attempt, last_err[:180], wait_s)
+            if attempt < max_attempts:
+                wait_s = retry_waits[attempt - 1]
+                logger.warning("⚠️ [XINGCHIAPI] Lần %d/%d gặp lỗi tạm thời (%s) — tự gọi lại sau %ds...", attempt, max_attempts, last_err[:180], wait_s)
                 time.sleep(wait_s)
-        raise RuntimeError(f"XingchiAPI ({model_name}) thất bại sau 4 lần thử: {last_err}")
+        raise RuntimeError(f"XingchiAPI ({model_name}) thất bại sau {max_attempts} lần thử: {last_err}")
 
     def _call_xingchi_direct_with_rotation(
         self,
@@ -790,6 +792,29 @@ class LLMClient:
                     logger.warning("⚠️ [XINGCHIAPI] Key #%d lỗi (%s) → Chuyển sang Key #%d/%d!", k_idx + 1, str(last_err)[:160], nxt_idx + 1, len(codex_keys))
                     time.sleep(1.5)
                     continue
+                # Auto-fallback to AgentRouter DeepSeek on TEXT passes when XingchiAPI is down with 503/upstream_error!
+                if (not sheets_dir) and any(w in err_l for w in ("503", "502", "504", "temporarily unavailable", "upstream")):
+                    ar_keys = [str(k).strip() for k in (live_cfg.get("agentrouter_api_keys") or []) if str(k).strip()]
+                    s_ak = str(live_cfg.get("agentrouter_api_key") or "").strip()
+                    if s_ak and s_ak not in ar_keys:
+                        ar_keys.insert(0, s_ak)
+                    if ar_keys:
+                        ar_model = str(live_cfg.get("agentrouter_model") or "deepseek-v4.1-flash").strip()
+                        ar_base = str(live_cfg.get("agentrouter_base_url") or "https://agentrouter.org/v1").strip()
+                        logger.warning("🛟 [AUTO-FALLBACK] XingchiAPI đang quá tải 503 → Tự động chuyển dự phòng sang AgentRouter (%s)!", ar_model)
+                        for ak in ar_keys:
+                            try:
+                                return self._call_agentrouter_responses(
+                                    system_prompt=system_prompt,
+                                    user_prompt=user_prompt,
+                                    api_key=ak,
+                                    model_name=ar_model,
+                                    base_url=ar_base,
+                                    sheets_dir="",
+                                    prefer_tier=prefer_tier,
+                                )
+                            except Exception as ar_exc:
+                                logger.warning("⚠️ [AUTO-FALLBACK AgentRouter] Lỗi (%s)...", str(ar_exc)[:120])
                 raise
         raise last_err or RuntimeError("XingchiAPI thất bại.")
 
