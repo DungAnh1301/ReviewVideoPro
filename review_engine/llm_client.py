@@ -545,86 +545,110 @@ class LLMClient:
         import requests
         from core import cancel_manager
 
-        content_parts: list[dict[str, Any]] = []
         timeline_txt = ""
+        raw_sheets: list[Path] = []
         if sheets_dir and os.path.isdir(sheets_dir):
             sdir = Path(sheets_dir).resolve()
-            raw_sheets = sorted(sdir.glob("shot_sheet_*.jpg"))[:10]
-            keep_full_hd = bool(load_config().get("max_quality_ai", False))
-            for sf in raw_sheets:
+            all_sheets = sorted(sdir.glob("shot_sheet_*.jpg"))
+            # XingchiAPI relay reliably handles <=6 Vision images per request (>=8 images triggers upstream_error!).
+            # If video has >6 sheets, uniformly sample 6 sheets spanning 0%..100% of the video (while shot_timeline.txt retains 100% of shots).
+            if len(all_sheets) > 6:
+                idxs = sorted({int(round(i * (len(all_sheets) - 1) / 5.0)) for i in range(6)})
+                raw_sheets = [all_sheets[i] for i in idxs]
+            else:
+                raw_sheets = all_sheets
+            tl = sdir / "shot_timeline.txt"
+            if tl.is_file():
+                timeline_txt = tl.read_text(encoding="utf-8", errors="ignore")[:24000]
+
+        def _build_xingchi_payload(max_imgs: int, max_w: int, jpg_q: int) -> tuple[dict[str, Any], int]:
+            c_parts: list[dict[str, Any]] = []
+            picked = raw_sheets
+            if len(picked) > max_imgs > 0:
+                idxs_p = sorted({int(round(i * (len(picked) - 1) / max(1, max_imgs - 1))) for i in range(max_imgs)})
+                picked = [picked[i] for i in idxs_p]
+            for sf in picked:
                 try:
                     raw_bytes = sf.read_bytes()
-                    if (not keep_full_hd) and len(raw_sheets) >= 2:
+                    if max_w > 0:
                         try:
                             from PIL import Image
                             with Image.open(sf) as im:
-                                if im.width > 1280:
-                                    nh = max(2, int(round(im.height * (1280.0 / im.width))))
+                                if im.width > max_w:
+                                    nh = max(2, int(round(im.height * (float(max_w) / im.width))))
                                     buf = BytesIO()
-                                    im.resize((1280, nh), Image.Resampling.LANCZOS).save(buf, "JPEG", quality=82)
+                                    im.resize((max_w, nh), Image.Resampling.LANCZOS).save(buf, "JPEG", quality=jpg_q)
                                     raw_bytes = buf.getvalue()
                         except Exception:
                             pass
                     b64 = base64.b64encode(raw_bytes).decode("ascii")
-                    content_parts.append({
+                    c_parts.append({
                         "type": "input_image",
                         "image_url": f"data:image/jpeg;base64,{b64}",
                     })
                 except Exception:
                     pass
-            tl = sdir / "shot_timeline.txt"
-            if tl.is_file():
-                timeline_txt = tl.read_text(encoding="utf-8", errors="ignore")[:24000]
+            user_text = user_prompt.strip()
+            if timeline_txt:
+                user_text = f"SHOT TIMELINE & DIALOGUE:\n{timeline_txt}\n\n{user_text}"
+            if c_parts:
+                c_parts.append({"type": "input_text", "text": user_text})
+                in_pay: Any = [{"role": "user", "content": c_parts}]
+            else:
+                in_pay = [{"role": "user", "content": user_text}]
 
-        user_text = user_prompt.strip()
-        if timeline_txt:
-            user_text = f"SHOT TIMELINE & DIALOGUE:\n{timeline_txt}\n\n{user_text}"
-        if content_parts:
-            content_parts.append({"type": "input_text", "text": user_text})
-            input_payload: Any = [{"role": "user", "content": content_parts}]
-        else:
-            input_payload = [{"role": "user", "content": user_text}]
+            tier_l = (prefer_tier or "low").lower()
+            effort = "medium" if tier_l in ("max", "high") else "low"
+            pay: dict[str, Any] = {
+                "model": model_name,
+                "instructions": system_prompt.strip() or "Return ONLY valid JSON.",
+                "input": in_pay,
+                "reasoning": {"effort": effort},
+                "store": False,
+                "stream": True,
+            }
+            return pay, max(0, len(c_parts) - 1) if c_parts else 0
 
-        tier_l = (prefer_tier or "low").lower()
-        # Cap XingchiAPI reasoning effort at "medium" (effort="high" on gpt-6.3-astra can stall 4+ min and hit read timeout)
-        effort = "medium" if tier_l in ("max", "high") else "low"
-        payload: dict[str, Any] = {
-            "model": model_name,
-            "instructions": system_prompt.strip() or "Return ONLY valid JSON.",
-            "input": input_payload,
-            "reasoning": {"effort": effort},
-            "store": False,
-            "stream": True,
-        }
+        keep_full_hd = bool(load_config().get("max_quality_ai", False))
+        init_max_w = 960 if len(raw_sheets) >= 4 else (1280 if (len(raw_sheets) >= 2 and not keep_full_hd) else 0)
+        init_q = 76 if len(raw_sheets) >= 4 else 82
+        payload, n_imgs = _build_xingchi_payload(max_imgs=6, max_w=init_max_w, jpg_q=init_q)
+        effort = payload["reasoning"]["effort"]
         headers = {
             "Authorization": f"Bearer {api_key.strip()}",
             "Content-Type": "application/json",
             "User-Agent": "codex_cli_rs/0.174.0",
         }
         url = f"{base_url.rstrip('/')}/responses"
-        n_imgs = max(0, len(content_parts) - 1) if content_parts else 0
         mode_lbl = f"VISION ({n_imgs} lưới)" if n_imgs > 0 else "TEXT"
         logger.info("🚀 [XINGCHIAPI %s] Gửi trực tiếp tới %s (effort=%s)...", mode_lbl, model_name, effort)
 
         last_err = ""
-        for attempt in range(1, 3):
+        for attempt in range(1, 5):
             cancel_manager.check_cancelled()
+            # Adaptive payload shrink on retry if a large Vision batch hit upstream_error / premature close
+            if attempt >= 2 and raw_sheets:
+                retry_imgs = 4 if attempt == 2 else 3
+                retry_w = 800 if attempt == 2 else 640
+                payload, n_imgs = _build_xingchi_payload(max_imgs=retry_imgs, max_w=retry_w, jpg_q=70)
+                logger.info("📉 [XINGCHIAPI VISION Retry %d] Tự hạ nhẹ còn %d lưới (%dpx) để vượt nghẽn proxy...", attempt, n_imgs, retry_w)
             try:
                 with requests.post(url, headers=headers, json=payload, timeout=(20, 240), stream=True) as r:
+                    r.encoding = "utf-8"
                     if r.status_code != 200:
                         err_body = (r.text or "")[:320]
                         last_err = f"HTTP {r.status_code}: {err_body}"
                         if r.status_code in (400, 401, 402, 403, 404):
                             raise RuntimeError(f"XingchiAPI ({model_name}) từ chối: {last_err}")
-                        raise RuntimeError(last_err)
+                        raise ConnectionError(last_err)
 
                     chunks: list[str] = []
                     fallback_full: str = ""
-                    for raw_line in r.iter_lines(decode_unicode=True):
+                    for raw_line in r.iter_lines(decode_unicode=False):
                         cancel_manager.check_cancelled()
                         if not raw_line:
                             continue
-                        ln = raw_line.strip()
+                        ln = raw_line.decode("utf-8", errors="replace").strip()
                         if not ln.startswith("data:"):
                             continue
                         d_str = ln[5:].strip()
@@ -633,6 +657,8 @@ class LLMClient:
                         try:
                             ev = json.loads(d_str)
                         except Exception:
+                            continue
+                        if ev.get("sub2api_placeholder"):
                             continue
                         ev_type = str(ev.get("type") or "")
                         if ev_type == "response.output_text.delta" and ev.get("delta"):
@@ -646,7 +672,14 @@ class LLMClient:
                                     if isinstance(c, dict) and c.get("text"):
                                         chunks.append(str(c["text"]))
                         elif ev_type in ("error", "response.failed"):
-                            raise RuntimeError(f"XingchiAPI stream lỗi: {str(ev)[:260]}")
+                            err_obj = ev.get("error") or (ev.get("response") or {}).get("error") or {}
+                            e_code = str(err_obj.get("code") or "")
+                            e_msg = str(err_obj.get("message") or str(ev)[:240])
+                            full_e = f"XingchiAPI stream lỗi ({e_code or ev_type}): {e_msg[:260]}"
+                            low_e = (e_code + " " + e_msg).lower()
+                            if any(w in low_e for w in ("upstream", "overloaded", "server_error", "rate_limit", "timeout", "502", "503", "504", "try again")):
+                                raise ConnectionError(full_e)
+                            raise RuntimeError(full_e)
 
                     txt = ("".join(chunks) or fallback_full).strip()
                     if txt:
@@ -657,10 +690,11 @@ class LLMClient:
                 raise
             except Exception as exc:
                 last_err = str(exc)
-            if attempt < 2:
-                logger.warning("⚠️ [XINGCHIAPI] Lần %d/2 lỗi (%s) — thử lại sau 3s...", attempt, last_err[:140])
-                time.sleep(3)
-        raise RuntimeError(f"XingchiAPI ({model_name}) thất bại: {last_err}")
+            if attempt < 4:
+                wait_s = attempt * 3
+                logger.warning("⚠️ [XINGCHIAPI] Lần %d/4 gặp lỗi tạm thời (%s) — tự gọi lại sau %ds...", attempt, last_err[:180], wait_s)
+                time.sleep(wait_s)
+        raise RuntimeError(f"XingchiAPI ({model_name}) thất bại sau 4 lần thử: {last_err}")
 
     def _call_xingchi_direct_with_rotation(
         self,

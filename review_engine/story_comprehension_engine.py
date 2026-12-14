@@ -860,7 +860,7 @@ YÊU CẦU BẮT BUỘC:
     def _pack_batches(
         uncached_indices: list[int],
         sheet_counts: dict[int, int],
-        max_sheets: int = 8,
+        max_sheets: int = 5,
         max_videos: int = 8,
     ) -> list[list[int]]:
         """Pack uncached videos into the fewest possible batches up to `max_sheets` / `max_videos`."""
@@ -885,7 +885,7 @@ YÊU CẦU BẮT BUỘC:
         batch_work_dir: str | Path,
         language: str = "en",
         mode_override: str = "auto",
-        max_sheets_per_batch: int = 8,
+        max_sheets_per_batch: int = 5,
         max_videos_per_batch: int = 8,
         force: bool = False,
     ) -> list[dict[str, Any]]:
