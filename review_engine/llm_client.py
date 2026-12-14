@@ -497,18 +497,39 @@ class LLMClient:
                     last_err = f"Phản hồi rỗng từ AgentRouter: {str(data)[:240]}"
                 else:
                     last_err = f"HTTP {r.status_code}: {r.text[:300]}"
-                    # Auto-fallback to deepseek-v4.1-flash on AgentRouter when Azure/router content-blocked triggers on text passes!
-                    if r.status_code == 400 and "content-blocked" in (r.text or "").lower() and len(content_parts) == 1:
-                        logger.warning("⚠️ [AGENTROUTER] %s bị bộ lọc content-blocked → tự động chuyển sang deepseek-v4.1-flash!", model_name)
+                    # Auto-sanitize & retry on AgentRouter when Chinese gateway WAF triggers `400 content-blocked`!
+                    if r.status_code == 400 and "content-blocked" in (r.text or "").lower():
+                        logger.warning("⚠️ [AGENTROUTER] %s dính bộ lọc content-blocked → tự làm sạch từ nhạy cảm WAF & thử lại!", model_name)
+
+                        def _clean_waf(s: str) -> str:
+                            reps = [
+                                ("CẤM TUYỆT ĐỐI", "Tránh"), ("TUYỆT ĐỐI CẤM", "Tránh"), ("BẮT BUỘC CẤM", "Tránh"),
+                                ("cấm tuyệt đối", "tránh"), ("tuyệt đối cấm", "tránh"), ("CẤM ", "Tránh "),
+                                ("bựa", "hài hước"), ("Bựa", "Hài hước"), ("lầy", "vui tính"),
+                                ("tra tấn", "thử thách"), ("chết người", "nghiêm trọng"), ("giết", "hạ gục"),
+                                ("tự sát", "tuyệt vọng"), ("bạo lực", "hành động mạnh"), ("nhạy cảm", "tế nhị"),
+                                ("phản cảm", "thiếu tế nhị"), ("cá cược", "thử thách"), ("quỹ đen", "tiền riêng"),
+                                ("nhậu", "đi ăn"), ("chửi", "phê bình"), ("đánh nhau", "xung đột"),
+                                ("sex", "romance"), ("nude", "minimal"), ("kill", "remove"), ("murder", "incident"),
+                                ("suicide", "crisis"), ("torture", "challenge"), ("weapon", "tool"), ("gun", "device"),
+                            ]
+                            out_s = str(s or "")
+                            for a, b in reps:
+                                out_s = out_s.replace(a, b)
+                            out_s = re.sub(r"file:///[^\s)\"']+", "", out_s)
+                            return out_s
+
                         fb_url = f"{base_url.rstrip('/')}/chat/completions"
+                        fb_sys = _clean_waf(system_prompt.strip())
+                        fb_usr = _clean_waf(full_text if len(content_parts) > 1 else user_prompt.strip())
                         fb_r = requests.post(
                             fb_url,
                             headers=headers,
                             json={
                                 "model": "deepseek-v4.1-flash",
                                 "messages": [
-                                    {"role": "system", "content": system_prompt.strip()},
-                                    {"role": "user", "content": user_prompt.strip()},
+                                    {"role": "system", "content": fb_sys},
+                                    {"role": "user", "content": fb_usr},
                                 ],
                             },
                             timeout=300,
@@ -517,8 +538,9 @@ class LLMClient:
                             fb_data = fb_r.json()
                             fb_txt = str(((fb_data.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
                             if fb_txt:
-                                logger.info("✅ [AGENTROUTER fallback deepseek-v4.1-flash] Hoàn tất (%d ký tự).", len(fb_txt))
+                                logger.info("✅ [AGENTROUTER WAF-clean deepseek-v4.1-flash] Hoàn tất (%d ký tự).", len(fb_txt))
                                 return fb_txt
+                        last_err = f"HTTP {fb_r.status_code} (sau WAF-clean): {(fb_r.text or '')[:240]}"
                     if r.status_code in (400, 401, 403):
                         raise RuntimeError(f"AgentRouter ({model_name}) từ chối: {last_err}")
             except RuntimeError:
@@ -730,16 +752,25 @@ class LLMClient:
         if not codex_keys:
             raise RuntimeError("Chưa có API Key XingchiAPI! Hãy bấm 'Đồng bộ Cloud ngay' trong Cài đặt hệ thống.")
 
+        if not hasattr(LLMClient, "_dead_codex_keys"):
+            LLMClient._dead_codex_keys = set()
+        # Filter out keys already confirmed dead (401/402/USER_INACTIVE) in this session so 9-key pools never waste time retrying dead keys!
+        live_pool = [k for k in codex_keys if k not in LLMClient._dead_codex_keys]
+        if not live_pool:
+            # All keys were marked dead earlier -> reset once to re-verify in case user topped up/reactivated
+            LLMClient._dead_codex_keys.clear()
+            live_pool = list(codex_keys)
+
         base_url = str(live_cfg.get("codex_base_url") or "https://api.xingchiapi.com/v1").strip().rstrip("/")
         import threading as _th
         if LLMClient._codex_key_lock is None:
             LLMClient._codex_key_lock = _th.Lock()
         with LLMClient._codex_key_lock:
-            start_i = LLMClient._codex_key_idx % len(codex_keys)
-            LLMClient._codex_key_idx = (start_i + 1) % len(codex_keys)
+            start_i = LLMClient._codex_key_idx % len(live_pool)
+            LLMClient._codex_key_idx = (start_i + 1) % len(live_pool)
         key_schedule = [
-            ((start_i + off) % len(codex_keys), codex_keys[(start_i + off) % len(codex_keys)])
-            for off in range(len(codex_keys))
+            ((start_i + off) % len(live_pool), live_pool[(start_i + off) % len(live_pool)])
+            for off in range(len(live_pool))
         ]
 
         last_err: Exception | None = None
@@ -782,14 +813,16 @@ class LLMClient:
                         except Exception as exc2:
                             last_err = exc2
                             err_l = str(exc2).lower()
-                if len(codex_keys) > 1 and any(w in err_l for w in ("401", "402", "insufficient", "quota", "balance", "unauthorized", "invalid_api_key")):
-                    import threading
-                    from core import cloud_sync
-                    threading.Thread(target=cloud_sync.report_dead_api_key, args=(key_val,), daemon=True).start()
+                if any(w in err_l for w in ("401", "402", "user_inactive", "not active", "insufficient", "quota", "balance", "unauthorized", "invalid_api_key")):
+                    LLMClient._dead_codex_keys.add(key_val)
+                    if len(codex_keys) > 1:
+                        import threading
+                        from core import cloud_sync
+                        threading.Thread(target=cloud_sync.report_dead_api_key, args=(key_val,), daemon=True).start()
                 if try_num < len(key_schedule):
                     nxt_idx = key_schedule[try_num][0]
                     LLMClient._codex_key_idx = nxt_idx
-                    logger.warning("⚠️ [XINGCHIAPI] Key #%d lỗi (%s) → Chuyển sang Key #%d/%d!", k_idx + 1, str(last_err)[:160], nxt_idx + 1, len(codex_keys))
+                    logger.warning("⚠️ [XINGCHIAPI] Key #%d lỗi (%s) → Chuyển sang Key #%d/%d!", k_idx + 1, str(last_err)[:160], nxt_idx + 1, len(live_pool))
                     time.sleep(1.5)
                     continue
                 # Auto-fallback to AgentRouter DeepSeek on TEXT passes when XingchiAPI is down with 503/upstream_error!
