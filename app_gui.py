@@ -1334,6 +1334,8 @@ class PipelineWorker(QThread):
                         skip_master_mp4=bool(snap.get("skip_master_mp4", False)),
                         final_speed=float(snap.get("final_speed", 1.0)),
                         final_volume_pct=float(snap.get("final_volume_pct", 100.0)),
+                        keep_original_audio=bool(snap.get("keep_original_audio", False)),
+                        original_audio_volume_pct=float(snap.get("original_audio_volume_pct", 15.0)),
                         frame_transform=snap.get("frame_transform") if pause_for_frame else None,
                         random_mirror=bool(snap.get("random_mirror", False)),
                         max_quality_ai=bool(live_cfg.get("max_quality_ai", snap.get("max_quality_ai", False))),
@@ -2261,6 +2263,40 @@ class ReviewVideoApp(QMainWindow):
             self._vol_preset_btns.append((vval, vb))
         vol_r.addStretch()
         left_post.addLayout(vol_r)
+
+        self.chk_keep_orig_audio = QCheckBox()
+        self.chk_keep_orig_audio.setChecked(bool(self.cfg.get("default_keep_original_audio", False)))
+        left_post.addWidget(
+            _make_wrapped_checkbox(
+                self.chk_keep_orig_audio,
+                "Giữ âm thanh gốc video (nền nhỏ dưới giọng AI)",
+                "Bật để giữ tiếng gốc của video nguồn (thường chỉnh 10%–20% để nghe tiếng động thật mà không đè giọng đọc).",
+            )
+        )
+        self.orig_audio_row_widget = QWidget()
+        orig_vol_r = QHBoxLayout(self.orig_audio_row_widget)
+        orig_vol_r.setContentsMargins(24, 0, 0, 0)
+        orig_vol_r.setSpacing(5)
+        self.spn_orig_vol = QSpinBox()
+        self.spn_orig_vol.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+        self.spn_orig_vol.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.spn_orig_vol.setRange(0, 100)
+        self.spn_orig_vol.setSingleStep(5)
+        self.spn_orig_vol.setSuffix("%")
+        self.spn_orig_vol.setValue(int(self.cfg.get("default_original_audio_volume_pct", 15)))
+        self.spn_orig_vol.setMinimumWidth(78)
+        self.spn_orig_vol.setToolTip("Âm lượng tiếng gốc (100% = gốc nguyên bản, khuyên dùng 10%–20% làm nền)")
+        self.spn_orig_vol.valueChanged.connect(self._refresh_active_cfg_summary)
+        orig_vol_r.addWidget(self.spn_orig_vol)
+        for ov_lbl, ov_val in (("10%", 10), ("15%", 15), ("20%", 20), ("30%", 30), ("100%", 100)):
+            ovb = QPushButton(ov_lbl)
+            ovb.setObjectName("QuickPct")
+            ovb.clicked.connect(lambda _=False, v=ov_val: self.spn_orig_vol.setValue(v))
+            orig_vol_r.addWidget(ovb)
+        orig_vol_r.addStretch()
+        self.orig_audio_row_widget.setVisible(self.chk_keep_orig_audio.isChecked())
+        self.chk_keep_orig_audio.toggled.connect(lambda checked: (self.orig_audio_row_widget.setVisible(bool(checked)), self._refresh_active_cfg_summary()))
+        left_post.addWidget(self.orig_audio_row_widget)
         left_post.addStretch()
 
         right_post = QVBoxLayout()
@@ -3354,6 +3390,8 @@ class ReviewVideoApp(QMainWindow):
         self.cfg["default_skip_master_mp4"] = self.chk_skip_mp4.isChecked() if hasattr(self, "chk_skip_mp4") else False
         self.cfg["default_final_speed"] = round(float(self.spn_speed.value()), 2)
         self.cfg["default_final_volume_pct"] = int(self.spn_vol.value())
+        self.cfg["default_keep_original_audio"] = self.chk_keep_orig_audio.isChecked() if hasattr(self, "chk_keep_orig_audio") else False
+        self.cfg["default_original_audio_volume_pct"] = int(self.spn_orig_vol.value()) if hasattr(self, "spn_orig_vol") else 15
         self.cfg["default_frame_transform"] = self.frame_transform
         self.cfg["default_pause_for_frame_edit"] = self.chk_pause_frame.isChecked()
         self.cfg["default_random_mirror"] = self.chk_random_mirror.isChecked() if hasattr(self, "chk_random_mirror") else False
@@ -3486,6 +3524,8 @@ class ReviewVideoApp(QMainWindow):
             "split_parts": int(self.spn_parts.value()) if hasattr(self, "spn_parts") else 0,
             "final_speed": round(float(self.spn_speed.value()), 2),
             "final_volume_pct": int(self.spn_vol.value()),
+            "keep_original_audio": self.chk_keep_orig_audio.isChecked() if hasattr(self, "chk_keep_orig_audio") else False,
+            "original_audio_volume_pct": int(self.spn_orig_vol.value()) if hasattr(self, "spn_orig_vol") else 15,
             "frame_transform": dict(self.frame_transform),
             "pause_for_frame_edit": self.chk_pause_frame.isChecked(),
             "random_mirror": self.chk_random_mirror.isChecked() if hasattr(self, "chk_random_mirror") else False,

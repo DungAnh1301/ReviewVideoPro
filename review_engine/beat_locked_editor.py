@@ -1366,24 +1366,43 @@ class BeatLockedEditor:
             return ["-c:v", "h264_amf", "-quality", "balanced", "-pix_fmt", "yuv420p"]
         return ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p"]
 
-    def _render_single_shot(self, source_video: str, shot: dict[str, Any], out_mp4: Path) -> None:
+    def _render_single_shot(
+        self,
+        source_video: str,
+        shot: dict[str, Any],
+        out_mp4: Path,
+        keep_original_audio: bool = False,
+    ) -> None:
         eff_src = str(shot.get("source_video") or "") or source_video
         src_s = float(shot["src_start"])
         src_e = float(shot["src_end"])
         src_dur = max(0.2, src_e - src_s)
+        spd = float(shot.get("speed", 1.0))
         vf = self._build_canvas_filter(
             zoom=float(shot.get("zoom", 1.04)),
             mirror=bool(shot.get("mirror", False)),
-            speed=float(shot.get("speed", 1.0)),
+            speed=spd,
             out_dur=float(shot["out_duration"]),
         )
         uses_complex = ";" in vf
+        audio_args: list[str]
+        if keep_original_audio:
+            # FFmpeg forbids `-af` together with `-filter_complex`, so only apply `atempo` on simple `-vf` chains
+            a_flt = f"atempo={max(0.5, min(2.0, spd)):.4f}" if (not uses_complex and abs(spd - 1.0) > 0.005) else ""
+            audio_args = (["-af", a_flt] if a_flt else []) + ["-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "128k"]
+        else:
+            audio_args = ["-an"]
+
         cmd = ["ffmpeg", "-y", "-ss", f"{src_s:.3f}", "-t", f"{src_dur:.3f}", "-i", eff_src]
         if uses_complex:
             cmd += ["-filter_complex", f"[0:v]{vf}[vout]", "-map", "[vout]"]
+            if keep_original_audio:
+                cmd += ["-map", "0:a?"]
         else:
             cmd += ["-vf", vf]
-        cmd += ["-an"] + self._encoder_args() + [str(out_mp4)]
+            if keep_original_audio:
+                cmd += ["-map", "0:v:0", "-map", "0:a?"]
+        cmd += audio_args + self._encoder_args() + [str(out_mp4)]
         try:
             _run_ffmpeg(cmd, label="render_shot")
         except Exception:
@@ -1391,9 +1410,13 @@ class BeatLockedEditor:
             cmd_cpu = ["ffmpeg", "-y", "-ss", f"{src_s:.3f}", "-t", f"{src_dur:.3f}", "-i", eff_src]
             if uses_complex:
                 cmd_cpu += ["-filter_complex", f"[0:v]{vf}[vout]", "-map", "[vout]"]
+                if keep_original_audio:
+                    cmd_cpu += ["-map", "0:a?"]
             else:
                 cmd_cpu += ["-vf", vf]
-            cmd_cpu += ["-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", str(out_mp4)]
+                if keep_original_audio:
+                    cmd_cpu += ["-map", "0:v:0", "-map", "0:a?"]
+            cmd_cpu += audio_args + ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", str(out_mp4)]
             _run_ffmpeg(cmd_cpu, label="render_shot_cpu")
 
     def _render_original_insert(self, source_video: str, start: float, end: float, out_mp4: Path, mirror: bool = False) -> None:
@@ -1426,6 +1449,8 @@ class BeatLockedEditor:
         ambient_volume_db: float = -18.0,
         final_speed: float = 1.0,
         final_volume_pct: float = 100.0,
+        keep_original_audio: bool = False,
+        original_audio_volume_pct: float = 15.0,
         frame_transform: dict[str, Any] | None = None,
         skip_master_mp4: bool = False,
     ) -> dict[str, Any]:
@@ -1509,7 +1534,7 @@ class BeatLockedEditor:
             shot_files: list[Path] = []
             for s_idx, sh in enumerate(shots, start=1):
                 sp = seg_dir / f"b{b_idx:03d}_s{s_idx:02d}.mp4"
-                self._render_single_shot(source_video, sh, sp)
+                self._render_single_shot(source_video, sh, sp, keep_original_audio=bool(keep_original_audio))
                 shot_files.append(sp)
 
             beat_vid = seg_dir / f"beat_{b_idx:03d}_vid.mp4"
@@ -1526,9 +1551,40 @@ class BeatLockedEditor:
                     label=f"concat_beat_{b_idx}",
                 )
 
-            # Mux Beat visual with Beat's exact voice audio (+ optional ambient original audio bed)
+            # Mux Beat visual with Beat's exact voice audio (+ optional original audio bed)
             beat_mux = seg_dir / f"beat_{b_idx:03d}_mux.mp4"
-            if ambient_bed and shots:
+            orig_vol_linear = round(max(0.0, min(1.0, float(original_audio_volume_pct or 0.0) / 100.0)), 3)
+            if keep_original_audio and orig_vol_linear > 0.005:
+                try:
+                    _run_ffmpeg(
+                        [
+                            "ffmpeg", "-y",
+                            "-i", str(beat_vid),
+                            "-i", str(beat["audio_path"]),
+                            "-filter_complex",
+                            f"[1:a]volume=1.0[v];[0:a]volume={orig_vol_linear:.3f}[orig];[v][orig]amix=inputs=2:duration=first:dropout_transition=1[aout]",
+                            "-map", "0:v:0", "-map", "[aout]",
+                            "-c:v", "copy", "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k",
+                            "-shortest",
+                            str(beat_mux),
+                        ],
+                        label=f"mux_beat_orig_{b_idx}",
+                    )
+                except Exception:
+                    # Source clip had no audio stream -> cleanly fall back to voice-only mux
+                    _run_ffmpeg(
+                        [
+                            "ffmpeg", "-y",
+                            "-i", str(beat_vid),
+                            "-i", str(beat["audio_path"]),
+                            "-map", "0:v:0", "-map", "1:a:0",
+                            "-c:v", "copy", "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k",
+                            "-shortest",
+                            str(beat_mux),
+                        ],
+                        label=f"mux_beat_fallback_{b_idx}",
+                    )
+            elif ambient_bed and shots:
                 # Extract original audio slice of first shot as gentle ambient bed
                 amb_s = float(shots[0]["src_start"])
                 amb_dur = float(beat["audio_duration_sec"])
@@ -1572,7 +1628,8 @@ class BeatLockedEditor:
                 "beat_index": b_idx,
                 "video_path": str(beat_vid),
                 "audio_path": str(beat["audio_path"]),
-                "has_embedded_audio": False,
+                "has_embedded_audio": bool(keep_original_audio and orig_vol_linear > 0.005),
+                "embedded_audio_volume": orig_vol_linear if (keep_original_audio and orig_vol_linear > 0.005) else 0.0,
                 "duration_sec": round(mux_dur, 3),
             })
 
