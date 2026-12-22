@@ -23,17 +23,27 @@ from core.config_manager import load_config
 
 try:
     from .ai_preflight import (
+        CUSTOM_PREFIX,
         RouteSession,
+        custom_endpoint_candidates,
+        _extract_text_from_agentrouter_response as _extract_api_text,
+        get_custom_provider,
         plan_routes,
         provider_label,
+        redact_secret,
         resolve_primary_provider,
         route_config_signature,
     )
 except ImportError:  # pragma: no cover - khi import kiểu top-level
     from ai_preflight import (
+        CUSTOM_PREFIX,
         RouteSession,
+        custom_endpoint_candidates,
+        _extract_text_from_agentrouter_response as _extract_api_text,
+        get_custom_provider,
         plan_routes,
         provider_label,
+        redact_secret,
         resolve_primary_provider,
         route_config_signature,
     )
@@ -116,10 +126,14 @@ class LLMClient:
     def _sync_backend_from_route(self, session: RouteSession) -> None:
         """Keep `self.backend` in sync with the provider actually serving TEXT (for prompt heuristics)."""
         tp = session.text_provider
-        if tp in ("agentrouter", "xingchi"):
+        if str(tp).startswith(CUSTOM_PREFIX):
+            self.backend = tp
+        elif tp in ("agentrouter", "xingchi"):
             self.backend = "codex"
         elif tp == "agy":
             self.backend = "agy"
+        elif str(session.primary).startswith(CUSTOM_PREFIX):
+            self.backend = session.primary
         elif session.primary in ("agentrouter", "xingchi"):
             self.backend = "codex"
         else:
@@ -131,7 +145,9 @@ class LLMClient:
             self._route_session = session
         if session is not None and session.primary:
             prim = str(session.primary).strip().lower()
-            if prim in ("agy", "agentrouter", "xingchi"):
+            if prim.startswith(CUSTOM_PREFIX):
+                self.backend = prim
+            elif prim in ("agy", "agentrouter", "xingchi"):
                 self._sync_backend_from_route(session)
             elif backend and str(backend).strip().lower() in ("agy", "codex", "claude", "gemini", "openai"):
                 self.backend = str(backend).strip().lower()
@@ -221,7 +237,10 @@ class LLMClient:
     def _maybe_hot_switch_route(self, live_cfg: dict[str, Any]) -> None:
         """Nếu user đổi AI/key/model/strict giữa chừng → preflight lại & thay RouteSession."""
         session = self._route_session
-        if session is None or session.primary not in ("agy", "agentrouter", "xingchi"):
+        if session is None:
+            return
+        prim = str(session.primary or "").strip().lower()
+        if prim not in ("agy", "agentrouter", "xingchi") and not prim.startswith(CUSTOM_PREFIX):
             return
         try:
             live_sig = route_config_signature(live_cfg)
@@ -403,6 +422,21 @@ class LLMClient:
                 prefer_tier=prefer_tier,
                 allow_outage_fallback=False,
             )
+        if str(provider).startswith(CUSTOM_PREFIX):
+            cp = get_custom_provider(provider, live_cfg)
+            if cp is None:
+                raise RuntimeError(f"API tùy chỉnh '{provider}' không tồn tại hoặc đã bị xóa.")
+            return self._call_custom_openai_compatible(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                base_url=str(cp.get("base_url") or ""),
+                api_key=str(cp.get("api_key") or ""),
+                model_name=str(cp.get("model") or ""),
+                provider_name=str(cp.get("name") or ""),
+                sheets_dir=sheets_dir,
+                prefer_tier=prefer_tier,
+                max_attempts=1,
+            )
         raise RuntimeError(f"Provider không hỗ trợ: {provider}")
 
     def ask_text(
@@ -418,7 +452,8 @@ class LLMClient:
         if getattr(self, "_allow_hot_switch", False):
             self._maybe_hot_switch_route(live_cfg)
         session = self._route_session
-        if session is not None and session.primary in ("agy", "agentrouter", "xingchi"):
+        session_prim = str(session.primary or "").strip().lower() if session is not None else ""
+        if session is not None and (session_prim in ("agy", "agentrouter", "xingchi") or session_prim.startswith(CUSTOM_PREFIX)):
             return self._ask_text_via_route(
                 session, live_cfg, system_prompt, user_prompt,
                 job_dir=job_dir, video_proxy_path=video_proxy_path,
@@ -430,9 +465,27 @@ class LLMClient:
         # ------------------------------------------------------------------
         if getattr(self, "_allow_hot_switch", False):
             live_be = str(live_cfg.get("ai_backend") or "").strip().lower()
-            if live_be in ("agy", "codex", "claude", "gemini", "openai") and live_be != self.backend:
+            if (
+                live_be in ("agy", "codex", "claude", "gemini", "openai")
+                or live_be.startswith(CUSTOM_PREFIX)
+            ) and live_be != self.backend:
                 logger.info("🔄 [HOT-SWITCH AI] Phát hiện bạn vừa đổi AI trên giao diện: %s → %s (áp dụng ngay lập tức!)", self.backend, live_be)
                 self.backend = live_be
+        if str(self.backend).startswith(CUSTOM_PREFIX):
+            cp = get_custom_provider(self.backend, live_cfg)
+            if cp is None:
+                raise ValueError(f"API tùy chỉnh không tồn tại hoặc đã bị xóa: {self.backend}")
+            return self._call_custom_openai_compatible(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                base_url=str(cp.get("base_url") or ""),
+                api_key=str(cp.get("api_key") or ""),
+                model_name=str(cp.get("model") or ""),
+                provider_name=str(cp.get("name") or ""),
+                sheets_dir=sheets_dir,
+                prefer_tier=prefer_tier,
+                max_attempts=2,
+            )
         if self.backend == "agy":
             try:
                 return self._call_agy_direct(
@@ -746,6 +799,198 @@ class LLMClient:
             if "Path" in env:
                 env["Path"] = new_path
         return iso_dir, env
+
+    def _call_custom_openai_compatible(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        base_url: str,
+        api_key: str,
+        model_name: str,
+        provider_name: str = "",
+        sheets_dir: str = "",
+        prefer_tier: str = "low",
+        max_attempts: int = 1,
+    ) -> str:
+        """Call a user-added OpenAI-compatible API (chat/completions or responses), with Vision."""
+        import base64
+        from io import BytesIO
+        import requests
+
+        try:
+            from core import cancel_manager
+        except Exception:
+            cancel_manager = None
+
+        disp = (provider_name or model_name or "API tùy chỉnh").strip()
+        base_url = str(base_url or "").strip()
+        api_key = str(api_key or "").strip()
+        model_name = str(model_name or "").strip()
+        if not base_url or not model_name:
+            raise RuntimeError(f"{disp}: thiếu URL hoặc Model.")
+
+        raw_sheets: list[Path] = []
+        timeline_txt = ""
+        if sheets_dir and os.path.isdir(sheets_dir):
+            sdir = Path(sheets_dir).resolve()
+            all_sheets = sorted(sdir.glob("shot_sheet_*.jpg"))
+            if len(all_sheets) > 8:
+                idxs = sorted({int(round(i * (len(all_sheets) - 1) / 7.0)) for i in range(8)})
+                raw_sheets = [all_sheets[i] for i in idxs]
+            else:
+                raw_sheets = all_sheets
+            tl = sdir / "shot_timeline.txt"
+            if tl.is_file():
+                timeline_txt = tl.read_text(encoding="utf-8", errors="ignore")[:24000]
+
+        keep_full_hd = bool(load_config().get("max_quality_ai", False))
+
+        def _img_data_uri(sf: Path, max_w: int, jpg_q: int) -> str:
+            raw_bytes = sf.read_bytes()
+            if max_w > 0 and not keep_full_hd:
+                try:
+                    from PIL import Image
+                    with Image.open(sf) as im:
+                        if im.width > max_w:
+                            nh = max(2, int(round(im.height * (float(max_w) / im.width))))
+                            buf = BytesIO()
+                            im.resize((max_w, nh), Image.Resampling.LANCZOS).save(buf, "JPEG", quality=jpg_q)
+                            raw_bytes = buf.getvalue()
+                except Exception:
+                    pass
+            return "data:image/jpeg;base64," + base64.b64encode(raw_bytes).decode("ascii")
+
+        def _build_payload(api_style: str) -> dict[str, Any]:
+            full_user = user_prompt.strip()
+            if timeline_txt:
+                full_user = f"SHOT TIMELINE & DIALOGUE:\n{timeline_txt}\n\n{full_user}"
+            img_uris: list[str] = []
+            if raw_sheets:
+                max_w = 960 if len(raw_sheets) >= 4 else 1280
+                jpg_q = 78 if len(raw_sheets) >= 4 else 84
+                for sf in raw_sheets:
+                    try:
+                        img_uris.append(_img_data_uri(sf, max_w, jpg_q))
+                    except Exception:
+                        pass
+            sys_txt = system_prompt.strip() or "Return ONLY valid JSON."
+            if api_style == "chat":
+                messages: list[dict[str, Any]] = [{"role": "system", "content": sys_txt}]
+                if img_uris:
+                    content = [{"type": "image_url", "image_url": {"url": u}} for u in img_uris]
+                    content.append({"type": "text", "text": full_user})
+                    messages.append({"role": "user", "content": content})
+                else:
+                    messages.append({"role": "user", "content": full_user})
+                return {"model": model_name, "messages": messages}
+            if img_uris:
+                in_content: list[dict[str, Any]] = [
+                    {"type": "input_image", "image_url": u} for u in img_uris
+                ]
+                in_content.append({"type": "input_text", "text": full_user})
+            else:
+                in_content = [{"type": "input_text", "text": full_user}]
+            return {
+                "model": model_name,
+                "instructions": sys_txt,
+                "input": [{"role": "user", "content": in_content}],
+            }
+
+        def _parse_success(r: Any) -> str:
+            try:
+                data = r.json()
+                txt = _extract_api_text(data)
+                if txt:
+                    return txt
+            except Exception:
+                pass
+            raw_txt = (r.text or "").strip()
+            if raw_txt.startswith("data:"):
+                chunks: list[str] = []
+                for ln in raw_txt.splitlines():
+                    ln = ln.strip()
+                    if not ln.startswith("data:"):
+                        continue
+                    ds = ln[5:].strip()
+                    if not ds or ds == "[DONE]":
+                        continue
+                    try:
+                        ev = json.loads(ds)
+                    except Exception:
+                        continue
+                    for ch in (ev.get("choices") or []):
+                        delta = (ch or {}).get("delta") or {}
+                        if delta.get("content"):
+                            chunks.append(str(delta["content"]))
+                    if ev.get("delta"):
+                        chunks.append(str(ev["delta"]))
+                if chunks:
+                    return "".join(chunks).strip()
+                return ""
+            if raw_txt and not raw_txt.startswith("{") and not raw_txt.startswith("["):
+                return raw_txt
+            return ""
+
+        headers = {"Content-Type": "application/json", "User-Agent": "ReviewVideoPro/1.0"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        candidates = custom_endpoint_candidates(base_url)
+        if not candidates:
+            raise RuntimeError(f"{disp}: URL API không hợp lệ.")
+        req_timeout: Any = (15, 180) if raw_sheets else (15, 300)
+        mode_lbl = f"VISION ({len(raw_sheets)} lưới)" if raw_sheets else "TEXT"
+        logger.info("🔌 [%s %s] Gửi tới %s (%s)...", disp, mode_lbl, model_name, base_url)
+
+        total = max(1, int(max_attempts or 1))
+        last_err = ""
+        for attempt in range(1, total + 1):
+            retryable = False
+            for ep_url, ep_style in candidates:
+                if cancel_manager is not None:
+                    try:
+                        cancel_manager.check_cancelled()
+                    except Exception as ce:
+                        if self._is_cancelled_error(ce):
+                            raise
+                payload = _build_payload(ep_style)
+                try:
+                    r = requests.post(ep_url, headers=headers, json=payload, timeout=req_timeout)
+                except Exception as exc:
+                    if self._is_cancelled_error(exc):
+                        raise
+                    last_err = redact_secret(exc, api_key)[:400]
+                    retryable = True
+                    break
+                if r.status_code == 200:
+                    txt = _parse_success(r)
+                    if txt:
+                        logger.info("✅ [%s %s] Hoàn tất (%d ký tự).", disp, mode_lbl, len(txt))
+                        return txt
+                    last_err = f"Phản hồi rỗng từ {disp}."
+                    break
+                body = redact_secret((r.text or "")[:360], api_key)
+                low = body.lower()
+                if r.status_code in (404, 405) and not any(
+                    w in low for w in ("model", "deployment", "unauthorized", "api key", "api_key")
+                ):
+                    last_err = f"HTTP {r.status_code} (sai endpoint {ep_url}): {body[:220]}"
+                    continue
+                last_err = f"HTTP {r.status_code}: {body[:320]}"
+                if r.status_code in (400, 401, 402, 403, 404, 405, 422, 429):
+                    raise RuntimeError(f"{disp} ({model_name}) từ chối: {last_err}")
+                retryable = r.status_code >= 500
+                break
+            if attempt >= total or not retryable:
+                break
+            low_e = last_err.lower()
+            if any(w in low_e for w in ("401", "402", "403", "429", "quota", "unauthorized", "invalid api")):
+                break
+            logger.warning(
+                "⚠️ [%s] Lỗi tạm thời (%s) — thử lại lần %d/%d...",
+                disp, last_err[:140], attempt + 1, total,
+            )
+            time.sleep(min(8, attempt * 2))
+        raise RuntimeError(f"{disp} ({model_name}) thất bại: {last_err or 'không rõ lỗi'}")
 
     def _call_agentrouter_responses(
         self,

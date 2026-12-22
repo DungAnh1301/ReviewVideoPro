@@ -41,6 +41,8 @@ CAPABILITIES: dict[str, tuple[str, ...]] = {
 # Thu tu uu tien fallback mac dinh (provider duoc chon luon duoc day len dau).
 # TEXT: AGY -> AgentRouter -> XingchiAPI; VISION dùng cùng thứ tự ưu tiên.
 FALLBACK_ORDER: tuple[str, ...] = ("agy", "agentrouter", "xingchi")
+BUILTIN_PROVIDERS: tuple[str, ...] = PROVIDERS
+CUSTOM_PREFIX = "custom:"
 
 DEFAULT_PROBE_TIMEOUT = 40.0
 CACHE_TTL_SEC = 300.0
@@ -52,14 +54,121 @@ def _redact(text: Any) -> str:
     return _KEY_RE.sub("sk-***", str(text or ""))
 
 
+def redact_secret(text: Any, secret: str = "") -> str:
+    s = _redact(text)
+    sec = str(secret or "").strip()
+    if sec and len(sec) >= 4:
+        s = s.replace(sec, "***")
+    return s
+
+
 def _one_line(text: Any, limit: int = 0) -> str:
     s = re.sub(r"\s*\r?\n\s*", " | ", str(text or "").strip())
     s = re.sub(r"[ \t]+", " ", s)
     return s[:limit] if (limit and len(s) > limit) else s
 
 
-def provider_label(provider: str) -> str:
-    return PROVIDER_LABELS.get(provider, provider or "—")
+def _custom_provider_id(item: dict[str, Any], index: int = 0) -> str:
+    raw_id = str(item.get("id") or "").strip().lower()
+    if raw_id:
+        return raw_id if raw_id.startswith(CUSTOM_PREFIX) else f"{CUSTOM_PREFIX}{raw_id}"
+    seed = f"{item.get('base_url', '')}|{item.get('model', '')}|{index}"
+    return f"{CUSTOM_PREFIX}{hashlib.sha1(seed.encode('utf-8', 'ignore')).hexdigest()[:8]}"
+
+
+def custom_provider_list(cfg: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    """Normalized list of user-defined OpenAI-compatible providers from config."""
+    cfg = cfg if cfg is not None else _load_cfg()
+    raw = cfg.get("custom_providers") or []
+    if isinstance(raw, dict):
+        raw = [raw]
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for i, item in enumerate(raw):
+        if not isinstance(item, dict):
+            continue
+        base_url = str(item.get("base_url") or item.get("url") or "").strip().rstrip("/")
+        api_key = str(item.get("api_key") or "").strip()
+        model = str(item.get("model") or "").strip()
+        if not base_url and not model and not api_key:
+            continue
+        pid = _custom_provider_id(item, i)
+        if pid in seen:
+            continue
+        seen.add(pid)
+        name = str(item.get("name") or "").strip()
+        if not name:
+            host = re.sub(r"^https?://", "", base_url).split("/")[0]
+            name = f"{host or 'API'} · {model or '?'}"
+        out.append({
+            "id": pid,
+            "name": name,
+            "base_url": base_url,
+            "api_key": api_key,
+            "model": model,
+        })
+    return out
+
+
+def get_custom_provider(provider: str, cfg: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    p = str(provider or "").strip()
+    if not p:
+        return None
+    if not p.startswith(CUSTOM_PREFIX):
+        p = f"{CUSTOM_PREFIX}{p}"
+    for item in custom_provider_list(cfg):
+        if item["id"] == p:
+            return item
+    return None
+
+
+def provider_ids(cfg: dict[str, Any] | None = None) -> tuple[str, ...]:
+    return tuple(BUILTIN_PROVIDERS) + tuple(c["id"] for c in custom_provider_list(cfg))
+
+
+def provider_capabilities(provider: str, cfg: dict[str, Any] | None = None) -> tuple[str, ...]:
+    p = str(provider or "").strip()
+    if p in CAPABILITIES:
+        return CAPABILITIES[p]
+    if p.startswith(CUSTOM_PREFIX):
+        return ("text", "vision")
+    return ()
+
+
+def custom_endpoint_candidates(base_url: str) -> list[tuple[str, str]]:
+    """Return (url, api_style) candidates for an OpenAI-compatible endpoint."""
+    b = str(base_url or "").strip().rstrip("/")
+    if not b:
+        return []
+    if not re.match(r"^https?://", b, re.I):
+        b = "https://" + b
+    low = b.lower()
+    if low.endswith("/chat/completions"):
+        return [(b, "chat")]
+    if low.endswith("/responses"):
+        return [(b, "responses")]
+    if low.endswith("/v1"):
+        return [(b + "/chat/completions", "chat"), (b + "/responses", "responses")]
+    return [
+        (b + "/v1/chat/completions", "chat"),
+        (b + "/chat/completions", "chat"),
+        (b + "/v1/responses", "responses"),
+        (b + "/responses", "responses"),
+    ]
+
+
+def provider_label(provider: str, cfg: dict[str, Any] | None = None) -> str:
+    p = str(provider or "").strip()
+    if p in PROVIDER_LABELS:
+        return PROVIDER_LABELS[p]
+    if p.startswith(CUSTOM_PREFIX):
+        cp = get_custom_provider(p, cfg)
+        if cp is not None:
+            return str(cp.get("name") or "API tùy chỉnh")
+        return "API tùy chỉnh"
+    return p or "—"
 
 
 @dataclass
@@ -181,6 +290,21 @@ def _provider_signature(provider: str, cfg: dict[str, Any]) -> str:
                 _hash_keys(keys),
             ]
         )
+    elif str(provider).startswith(CUSTOM_PREFIX):
+        cp = get_custom_provider(provider, cfg)
+        if cp is not None:
+            raw = "|".join(
+                [
+                    "custom",
+                    str(cp.get("id") or provider),
+                    str(cp.get("name") or ""),
+                    str(cp.get("base_url") or ""),
+                    str(cp.get("model") or ""),
+                    _hash_keys([str(cp.get("api_key") or "")] if cp.get("api_key") else []),
+                ]
+            )
+        else:
+            raw = f"{provider}|"
     else:
         raw = f"{provider}|"
     return hashlib.sha1(raw.encode("utf-8", errors="ignore")).hexdigest()[:20]
@@ -201,6 +325,11 @@ def resolve_primary_provider(cfg: dict[str, Any] | None = None) -> str:
     if be == "codex":
         cp = str(cfg.get("codex_provider") or "xingchi").strip().lower()
         return "agentrouter" if cp == "agentrouter" else "xingchi"
+    if be.startswith(CUSTOM_PREFIX):
+        return be
+    if be == "custom":
+        customs = custom_provider_list(cfg)
+        return customs[0]["id"] if customs else "agy"
     return be or "agy"
 
 
@@ -225,16 +354,21 @@ def route_config_signature(cfg: dict[str, Any] | None = None) -> str:
         str(cfg.get("codex_provider") or "xingchi").strip().lower(),
         "strict" if is_strict_mode(cfg) else "auto",
     ]
-    for p in PROVIDERS:
+    for p in provider_ids(cfg):
         parts.append(_provider_signature(p, cfg))
     return hashlib.sha1("|".join(parts).encode("utf-8", errors="ignore")).hexdigest()[:24]
 
 
-def fallback_order_for(primary: str) -> list[str]:
-    order = [primary] if primary in PROVIDERS else []
-    for p in FALLBACK_ORDER:
-        if p not in order:
-            order.append(p)
+def fallback_order_for(primary: str, cfg: dict[str, Any] | None = None) -> list[str]:
+    ids = provider_ids(cfg)
+    p = str(primary or "").strip().lower()
+    order: list[str] = [p] if p in ids else []
+    for x in FALLBACK_ORDER:
+        if x in ids and x not in order:
+            order.append(x)
+    for x in ids:
+        if x not in order:
+            order.append(x)
     return order
 
 
@@ -421,10 +555,26 @@ def _extract_text_from_agentrouter_response(data: Any) -> str:
     if not isinstance(data, dict):
         return ""
     if isinstance(data.get("choices"), list) and data["choices"]:
-        msg = (data["choices"][0] or {}).get("message") or {}
-        txt = str(msg.get("content") or "").strip()
-        if txt:
-            return txt
+        ch = data["choices"][0] or {}
+        msg = ch.get("message") or {}
+        content = msg.get("content")
+        if isinstance(content, str) and content.strip():
+            return content.strip()
+        if isinstance(content, list):
+            parts: list[str] = []
+            for part in content:
+                if isinstance(part, dict):
+                    if part.get("text") is not None:
+                        parts.append(str(part.get("text")))
+                    elif isinstance(part.get("content"), str):
+                        parts.append(part["content"])
+                elif isinstance(part, str):
+                    parts.append(part)
+            txt = "".join(parts).strip()
+            if txt:
+                return txt
+        if isinstance(ch.get("text"), str) and ch["text"].strip():
+            return ch["text"].strip()
     if isinstance(data.get("output_text"), str) and data["output_text"].strip():
         return data["output_text"].strip()
     chunks: list[str] = []
@@ -435,6 +585,175 @@ def _extract_text_from_agentrouter_response(data: Any) -> str:
             if isinstance(c, dict) and c.get("type") in ("output_text", "text") and c.get("text"):
                 chunks.append(str(c["text"]))
     return "\n".join(chunks).strip()
+
+
+def _looks_like_vision_unsupported(status_code: int, body_low: str) -> bool:
+    if status_code not in (400, 415, 422, 500):
+        return False
+    if any(w in body_low for w in ("model not found", "model_not_found", "unknown model", "invalid model", "does not exist")):
+        return False
+    return any(
+        w in body_low
+        for w in (
+            "image", "vision", "multimodal", "content type", "content-type",
+            "image_url", "input_image", "invalid", "unsupported", "format", "type",
+        )
+    )
+
+
+def _build_custom_probe_payload(
+    api_style: str, mode: str, model: str, prompt: str, img_uri: str
+) -> dict[str, Any]:
+    if api_style == "chat":
+        if mode == "vision":
+            content: Any = [
+                {"type": "text", "text": prompt},
+                {"type": "image_url", "image_url": {"url": img_uri}},
+            ]
+        else:
+            content = prompt
+        return {
+            "model": model,
+            "messages": [{"role": "user", "content": content}],
+        }
+    if mode == "vision":
+        in_content: list[dict[str, Any]] = [
+            {"type": "input_text", "text": prompt},
+            {"type": "input_image", "image_url": img_uri},
+        ]
+    else:
+        in_content = [{"type": "input_text", "text": prompt}]
+    return {
+        "model": model,
+        "input": [{"role": "user", "content": in_content}],
+    }
+
+
+def _probe_custom(provider: str, cfg: dict[str, Any], timeout: float) -> ProbeResult:
+    t0 = time.perf_counter()
+    cp = get_custom_provider(provider, cfg)
+    if cp is None:
+        return ProbeResult(
+            provider, False, "skip", detail="API tùy chỉnh không tồn tại hoặc đã bị xóa.",
+            error_code="not_found", capabilities=("text", "vision"),
+        )
+    model = str(cp.get("model") or "").strip()
+    base_url = str(cp.get("base_url") or "").strip()
+    api_key = str(cp.get("api_key") or "").strip()
+    if not base_url or not model:
+        return ProbeResult(
+            provider, False, "skip", model=model, error_code="no_config",
+            detail="Thiếu URL hoặc Model của API tùy chỉnh.",
+            capabilities=("text", "vision"),
+        )
+    try:
+        import requests
+    except Exception as exc:
+        return ProbeResult(
+            provider, False, "fail", model=model, error_code="import_error",
+            detail=f"Thiếu requests: {_redact(exc)}", capabilities=("text", "vision"),
+        )
+    prompt = 'Reply with ONLY valid JSON, no explanation: {"ok": true}'
+    probe_img_uri = (
+        "data:image/png;base64,"
+        "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAI0lEQVR4nGM8ISfHQApgIkk1w6gG4gATkergYFQDMYDkUAIATx8BJM/4Cn4AAAAASUVORK5CYII="
+    )
+    headers = {"Content-Type": "application/json", "User-Agent": "ReviewVideoPro/1.0"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    read_t = max(4.0, min(30.0, float(timeout) - 2.0))
+    candidates = custom_endpoint_candidates(base_url)
+    if not candidates:
+        return ProbeResult(
+            provider, False, "fail", model=model, error_code="bad_url",
+            detail="URL API tùy chỉnh không hợp lệ.", capabilities=("text", "vision"),
+        )
+    last_err = ""
+    last_code = "custom_error"
+    for mode in ("vision", "text"):
+        endpoint_not_found = False
+        for ep_url, ep_style in candidates:
+            payload = _build_custom_probe_payload(ep_style, mode, model, prompt, probe_img_uri)
+            try:
+                r = requests.post(
+                    ep_url, headers=headers, json=payload,
+                    timeout=(min(4.0, read_t), read_t),
+                )
+            except Exception as exc:
+                msg = redact_secret(exc, api_key)[:320]
+                latency_ms = int((time.perf_counter() - t0) * 1000)
+                code = "timeout" if "time" in msg.lower() else "network_error"
+                return ProbeResult(
+                    provider, False, "fail", latency_ms=latency_ms, model=model,
+                    detail=_one_line(msg, 600), error_code=code,
+                    capabilities=("text", "vision"),
+                )
+            if r.status_code == 200:
+                try:
+                    data = r.json()
+                except Exception:
+                    data = {}
+                txt = _extract_text_from_agentrouter_response(data)
+                if not txt:
+                    last_err = "API tùy chỉnh trả phản hồi rỗng."
+                    last_code = "empty_response"
+                    break
+                latency_ms = int((time.perf_counter() - t0) * 1000)
+                caps = ("text", "vision") if mode == "vision" else ("text",)
+                status = "ok" if mode == "vision" else "warn"
+                detail = (
+                    f"OK ({model})"
+                    if mode == "vision"
+                    else f"OK ({model}) · chỉ TEXT (model không nhận ảnh)"
+                )
+                return ProbeResult(
+                    provider, True, status, latency_ms=latency_ms, model=model,
+                    detail=detail, capabilities=caps,
+                )
+            body = redact_secret((r.text or "")[:320], api_key)
+            low = body.lower()
+            if r.status_code in (404, 405) and not any(
+                w in low for w in ("model", "deployment", "unauthorized", "api key", "api_key")
+            ):
+                last_err = f"HTTP {r.status_code} (sai endpoint {ep_url}): {body[:200]}"
+                last_code = "endpoint_not_found"
+                endpoint_not_found = True
+                continue
+            if mode == "vision" and _looks_like_vision_unsupported(r.status_code, low):
+                last_err = f"HTTP {r.status_code} (model không hỗ trợ ảnh): {body[:200]}"
+                last_code = "vision_unsupported"
+                break
+            if r.status_code in (401, 402, 403):
+                last_err = f"HTTP {r.status_code} (API key lỗi/hết hạn): {body[:200]}"
+                last_code = "auth_error"
+            elif r.status_code == 429:
+                last_err = f"HTTP {r.status_code} (rate limit): {body[:200]}"
+                last_code = "rate_limit"
+            elif r.status_code >= 500:
+                last_err = f"HTTP {r.status_code} (server lỗi): {body[:200]}"
+                last_code = "server_error"
+            elif r.status_code == 404 or ("model" in low and any(
+                w in low for w in ("not found", "not supported", "does not exist", "invalid")
+            )):
+                last_err = f"HTTP {r.status_code} (model không khả dụng): {body[:200]}"
+                last_code = "model_error"
+            else:
+                last_err = f"HTTP {r.status_code}: {body[:220]}"
+                last_code = "http_error"
+            break
+        if mode == "vision" and last_code == "vision_unsupported":
+            continue
+        if last_code == "vision_unsupported":
+            break
+        if mode == "vision" and endpoint_not_found:
+            break
+        break
+    latency_ms = int((time.perf_counter() - t0) * 1000)
+    return ProbeResult(
+        provider, False, "fail", latency_ms=latency_ms, model=model,
+        detail=_one_line(last_err or "API tùy chỉnh probe thất bại.", 600),
+        error_code=last_code, capabilities=("text", "vision"),
+    )
 
 
 def _probe_agentrouter(cfg: dict[str, Any], timeout: float) -> ProbeResult:
@@ -766,6 +1085,8 @@ def _probe_provider_raw(provider: str, cfg: dict[str, Any], timeout: float, incl
         return _probe_agentrouter(cfg, timeout)
     if provider == "xingchi":
         return _probe_xingchi(cfg, timeout)
+    if str(provider).startswith(CUSTOM_PREFIX):
+        return _probe_custom(provider, cfg, timeout)
     return ProbeResult(provider, False, "skip", detail="Provider không hỗ trợ preflight.", error_code="unsupported")
 
 
@@ -788,7 +1109,7 @@ def probe_provider(
     res.checked_at = time.time()
     res.from_cache = False
     if res.capabilities == ():
-        res.capabilities = CAPABILITIES.get(provider, ())
+        res.capabilities = provider_capabilities(provider, cfg)
     with _CACHE_LOCK:
         _CACHE[ck] = replace(res, from_cache=False)
     return res
@@ -801,11 +1122,12 @@ def probe_all(
     include_quota: bool = True,
 ) -> dict[str, ProbeResult]:
     cfg = cfg if cfg is not None else _load_cfg()
+    ids = provider_ids(cfg)
     out: dict[str, ProbeResult] = {}
-    with ThreadPoolExecutor(max_workers=len(PROVIDERS)) as pool:
+    with ThreadPoolExecutor(max_workers=max(1, min(len(ids), 12))) as pool:
         futs = {
             p: pool.submit(probe_provider, p, cfg, timeout, force, include_quota)
-            for p in PROVIDERS
+            for p in ids
         }
         for p, fut in futs.items():
             try:
@@ -814,7 +1136,7 @@ def probe_all(
                 code = "timeout" if "time" in str(exc).lower() else "probe_error"
                 out[p] = ProbeResult(
                     p, False, "fail", detail=f"Probe lỗi: {_redact(exc)[-200:]}",
-                    error_code=code, capabilities=CAPABILITIES.get(p, ()),
+                    error_code=code, capabilities=provider_capabilities(p, cfg),
                 )
     return out
 
@@ -836,7 +1158,7 @@ def cached_results(cfg: dict[str, Any] | None = None) -> dict[str, ProbeResult]:
     out: dict[str, ProbeResult] = {}
     try:
         cfg = cfg if cfg is not None else _load_cfg()
-        for p in PROVIDERS:
+        for p in provider_ids(cfg):
             r = cached_result(p, cfg)
             if r is not None:
                 out[p] = r
@@ -860,6 +1182,9 @@ class RouteSession:
     error: str = ""
     created_at: float = field(default_factory=time.time)
     config_sig: str = ""
+    capabilities: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    all_providers: tuple[str, ...] = ()
+    labels: dict[str, str] = field(default_factory=dict)
     _lock: threading.RLock = field(default_factory=threading.RLock, repr=False, compare=False)
 
     @property
@@ -882,6 +1207,16 @@ class RouteSession:
         with self._lock:
             self.waf_hit = True
 
+    def _label(self, provider: str) -> str:
+        if provider in self.labels:
+            return self.labels[provider]
+        return provider_label(provider)
+
+    def _caps(self, provider: str) -> tuple[str, ...]:
+        if provider in self.capabilities:
+            return self.capabilities[provider]
+        return provider_capabilities(provider)
+
     def mark_failed(self, provider: str, reason: str = "") -> list[tuple[str, str, str]]:
         """Mark provider dead for this job and advance TEXT/VISION routes.
 
@@ -903,7 +1238,7 @@ class RouteSession:
                     for p in self.order:
                         if p == provider or p in self.failed:
                             continue
-                        if cap not in CAPABILITIES.get(p, ()):
+                        if cap not in self._caps(p):
                             continue
                         r = self.results.get(p)
                         if r is not None and r.ok:
@@ -918,33 +1253,34 @@ class RouteSession:
             self.routes[str(capability).lower()] = provider
 
     def fallback_labels(self) -> str:
-        labels = [provider_label(p) for p in self.order]
+        labels = [self._label(p) for p in self.order]
         return " → ".join(labels)
 
     def summary_lines(self) -> list[str]:
         mode = "STRICT" if self.strict else "AUTO"
-        text_lbl = provider_label(self.text_provider) if self.text_provider else "—"
-        vis_lbl = provider_label(self.vision_provider) if self.vision_provider else "—"
+        text_lbl = self._label(self.text_provider) if self.text_provider else "—"
+        vis_lbl = self._label(self.vision_provider) if self.vision_provider else "—"
         lines: list[str] = []
         prim_res = self.results.get(self.primary)
-        if (not self.strict) and self.primary in PROVIDERS and self.text_provider and self.text_provider != self.primary:
+        if (not self.strict) and self.text_provider and self.text_provider != self.primary:
             why = prim_res.short_detail() if prim_res is not None else "không khả dụng"
             lines.append(
-                f"🛟 [AI Preflight] AI đã chọn ({provider_label(self.primary)}) không khả dụng ({why}) "
+                f"🛟 [AI Preflight] AI đã chọn ({self._label(self.primary)}) không khả dụng ({why}) "
                 f"→ tự chuyển TEXT sang {text_lbl} cho job này."
             )
         lines.append(
-            f"🧪 [AI Preflight] Chế độ={mode} | Chọn ban đầu={provider_label(self.primary)} | "
+            f"🧪 [AI Preflight] Chế độ={mode} | Chọn ban đầu={self._label(self.primary)} | "
             f"TEXT={text_lbl} | VISION={vis_lbl} | Thứ tự ưu tiên: {self.fallback_labels()}"
         )
         probe_bits = []
-        for p in PROVIDERS:
+        ids = self.all_providers or tuple(self.results.keys()) or tuple(self.order)
+        for p in ids:
             r = self.results.get(p)
             if r is None:
-                probe_bits.append(f"{provider_label(p)}: ⚪ chưa kiểm tra")
+                probe_bits.append(f"{self._label(p)}: ⚪ chưa kiểm tra")
             else:
                 ms = f" {r.latency_ms / 1000.0:.1f}s" if r.latency_ms else ""
-                probe_bits.append(f"{provider_label(p)}: {r.icon}{ms} — {r.short_detail()}")
+                probe_bits.append(f"{self._label(p)}: {r.icon}{ms} — {r.short_detail()}")
         lines.append("🧪 [AI Preflight] " + " | ".join(probe_bits))
         if self.error:
             lines.append(f"⛔ [AI Preflight] {self.error}")
@@ -955,27 +1291,31 @@ def _missing_route_error(
     cfg: dict[str, Any], primary: str, strict: bool, results: dict[str, ProbeResult],
     missing_caps: list[str],
 ) -> str:
-    if strict and primary in PROVIDERS:
+    ids = list(provider_ids(cfg))
+    if primary and primary not in ids:
+        ids.append(primary)
+    if strict and primary in ids:
         pr = results.get(primary)
         if pr is None or not pr.ok:
             why = pr.short_detail() if pr is not None else "chưa kiểm tra"
             return (
-                f"Chế độ Strict: AI đã chọn ({provider_label(primary)}) không khả dụng — {why}. "
+                f"Chế độ Strict: AI đã chọn ({provider_label(primary, cfg)}) không khả dụng — {why}. "
                 "Hãy sửa kết nối/key hoặc tắt Strict để tự động fallback."
             )
     parts: list[str] = []
     for cap in missing_caps:
         cap_lbl = "TEXT" if cap == "text" else "VISION"
         reasons = []
-        for p in PROVIDERS:
-            if cap not in CAPABILITIES.get(p, ()):
-                continue
+        for p in ids:
             r = results.get(p)
+            caps = r.capabilities if (r is not None and r.capabilities) else provider_capabilities(p, cfg)
+            if cap not in caps:
+                continue
             if r is None:
-                reasons.append(f"{provider_label(p)} ⚪ chưa kiểm tra")
+                reasons.append(f"{provider_label(p, cfg)} ⚪ chưa kiểm tra")
             else:
                 ms = f" {r.latency_ms / 1000.0:.1f}s" if r.latency_ms else ""
-                reasons.append(f"{provider_label(p)} {r.icon}{ms}: {r.short_detail()}")
+                reasons.append(f"{provider_label(p, cfg)} {r.icon}{ms}: {r.short_detail()}")
         parts.append(f"Thiếu AI cho {cap_lbl}: " + "; ".join(reasons))
     return " | ".join(parts) or "Không có AI khả dụng sau preflight."
 
@@ -993,38 +1333,51 @@ def plan_routes(
     primary = resolve_primary_provider(cfg)
     strict_mode = is_strict_mode(cfg) if strict is None else bool(strict)
     config_sig = route_config_signature(cfg)
-    if primary not in PROVIDERS:
-        # Legacy backend (claude/gemini/openai...): khong co preflight rieng, khong probe 3 provider
+    ids = list(provider_ids(cfg))
+    if primary not in ids and not str(primary).startswith(CUSTOM_PREFIX):
+        # Legacy backend (claude/gemini/openai...): khong co preflight rieng, khong probe cac provider
         # va giu nguyen hanh vi cu.
         return RouteSession(
             primary=primary, strict=strict_mode, order=[primary], results={},
             routes={"text": primary, "vision": primary}, config_sig=config_sig,
         )
+    if primary not in ids:
+        # API tùy chỉnh đã chọn nhưng chưa có trong config (bị xóa): vẫn probe để báo lỗi rõ ràng.
+        ids.append(primary)
     res_map = results if results is not None else probe_all(cfg, timeout=timeout, force=force)
-    # Dam bao co du ca 3 provider trong ket qua (ke ca khi caller truyen results thieu).
     results_norm: dict[str, ProbeResult] = {}
-    for p in PROVIDERS:
+    caps_map: dict[str, tuple[str, ...]] = {}
+    labels_map: dict[str, str] = {}
+    for p in ids:
+        base_caps = provider_capabilities(p, cfg)
+        labels_map[p] = provider_label(p, cfg)
         r = res_map.get(p)
         if r is None:
             r = ProbeResult(p, False, "skip", detail="Chưa kiểm tra.", error_code="not_probed",
-                            capabilities=CAPABILITIES.get(p, ()))
+                            capabilities=base_caps)
         results_norm[p] = r
+        if r.ok and r.capabilities:
+            caps_map[p] = r.capabilities
+        else:
+            caps_map[p] = base_caps
 
-    order = fallback_order_for(primary)
+    order = fallback_order_for(primary, cfg)
+    if primary and primary not in order:
+        order.insert(0, primary)
 
     def _healthy(provider: str) -> bool:
         r = results_norm.get(provider)
         return bool(r is not None and r.ok)
 
-    text_candidates = [p for p in order if "text" in CAPABILITIES[p] and _healthy(p)]
-    vision_candidates = [p for p in order if "vision" in CAPABILITIES[p] and _healthy(p)]
+    text_candidates = [p for p in order if "text" in caps_map.get(p, ()) and _healthy(p)]
+    vision_candidates = [p for p in order if "vision" in caps_map.get(p, ()) and _healthy(p)]
 
     if strict_mode:
-        if "text" in CAPABILITIES[primary] and _healthy(primary):
+        if "text" in caps_map.get(primary, ()) and _healthy(primary):
             text_route = primary
         else:
             text_route = ""
-        if "vision" in CAPABILITIES[primary]:
+        if "vision" in caps_map.get(primary, ()):
             # AI da chon co Vision: strict bat buoc dung dung no.
             vision_route = primary if _healthy(primary) else ""
         else:
@@ -1049,6 +1402,9 @@ def plan_routes(
         routes=routes,
         error=error,
         config_sig=config_sig,
+        capabilities=caps_map,
+        all_providers=tuple(ids),
+        labels=labels_map,
     )
 
 
@@ -1101,7 +1457,14 @@ def preflight_ai_route_for_job(pipe: Any, ai_backend: str, log_line: Any = None,
 def format_status_line(results: dict[str, ProbeResult]) -> str:
     """Compact one-line status for UI settings panel."""
     bits: list[str] = []
-    for p in PROVIDERS:
+    try:
+        ids = list(provider_ids())
+    except Exception:
+        ids = list(PROVIDERS)
+    for p in (results or {}):
+        if p not in ids:
+            ids.append(p)
+    for p in ids:
         r = results.get(p)
         if r is None:
             bits.append(f"{provider_label(p)} ⚪")

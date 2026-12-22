@@ -1503,6 +1503,83 @@ class AiPreflightWorker(QThread):
             self.failed_preflight.emit(str(exc))
 
 
+class CustomApiDialog(QDialog):
+    """Simple dialog: only Base URL + API Key + Model."""
+
+    def __init__(self, parent=None, data: dict[str, Any] | None = None):
+        super().__init__(parent)
+        data = data or {}
+        self._result: dict[str, Any] = {}
+        self.setWindowTitle("Sửa API tùy chỉnh" if data else "Thêm API tùy chỉnh")
+        self.setMinimumWidth(540)
+
+        v = QVBoxLayout(self)
+        v.setContentsMargins(18, 16, 18, 14)
+        v.setSpacing(10)
+
+        hint = _lbl(
+            "Chỉ cần URL + API Key + Model. Hỗ trợ API chuẩn OpenAI "
+            "(chat/completions hoặc responses), dùng được cho cả TEXT và ảnh (nếu model hỗ trợ Vision).",
+            "SubtleHint",
+        )
+        hint.setWordWrap(True)
+        v.addWidget(hint)
+
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(8)
+
+        grid.addWidget(QLabel("URL API:"), 0, 0)
+        self.edt_url = QLineEdit(str(data.get("base_url") or ""))
+        self.edt_url.setPlaceholderText("https://api.example.com/v1")
+        grid.addWidget(self.edt_url, 0, 1)
+
+        grid.addWidget(QLabel("API Key:"), 1, 0)
+        self.edt_key = QLineEdit(str(data.get("api_key") or ""))
+        self.edt_key.setEchoMode(QLineEdit.EchoMode.Password)
+        self.edt_key.setPlaceholderText("sk-... (có thể để trống với API local)")
+        grid.addWidget(self.edt_key, 1, 1)
+
+        grid.addWidget(QLabel("Model:"), 2, 0)
+        self.edt_model = QLineEdit(str(data.get("model") or ""))
+        self.edt_model.setPlaceholderText("gpt-4o-mini / claude-sonnet-4-5 / gemini-2.5-flash...")
+        grid.addWidget(self.edt_model, 2, 1)
+        grid.setColumnStretch(1, 1)
+        v.addLayout(grid)
+
+        row = QHBoxLayout()
+        row.addStretch()
+        btn_cancel = QPushButton("Hủy")
+        btn_cancel.clicked.connect(self.reject)
+        btn_ok = QPushButton("Lưu API")
+        btn_ok.setObjectName("PrimaryBtn")
+        btn_ok.clicked.connect(self._on_ok)
+        row.addWidget(btn_cancel)
+        row.addWidget(btn_ok)
+        v.addLayout(row)
+
+    def _on_ok(self):
+        url = self.edt_url.text().strip()
+        model = self.edt_model.text().strip()
+        if not url:
+            QMessageBox.warning(self, "Thiếu URL", "Hãy nhập URL API (ví dụ: https://api.example.com/v1).")
+            return
+        if not url.lower().startswith(("http://", "https://")):
+            url = "https://" + url
+        if not model:
+            QMessageBox.warning(self, "Thiếu Model", "Hãy nhập tên Model.")
+            return
+        self._result = {
+            "base_url": url.rstrip("/"),
+            "api_key": self.edt_key.text().strip(),
+            "model": model,
+        }
+        self.accept()
+
+    def values(self) -> dict[str, Any]:
+        return dict(self._result)
+
+
 class ReviewVideoApp(QMainWindow):
     log_signal = Signal(str, int)
 
@@ -2448,15 +2525,22 @@ class ReviewVideoApp(QMainWindow):
         b_codex = QPushButton("🧠 Codex CLI (ChatGPT — gpt-6.1-sol)")
         b_codex.setObjectName("PillBtn")
         b_codex.setCheckable(True)
+        b_custom = QPushButton("🔌 API Tùy Chỉnh (URL + Key + Model)")
+        b_custom.setObjectName("PillBtn")
+        b_custom.setCheckable(True)
         cur_backend = str(self.cfg.get("ai_backend") or "agy").strip().lower()
         if cur_backend == "codex":
             b_codex.setChecked(True)
+        elif cur_backend.startswith("custom:"):
+            b_custom.setChecked(True)
         else:
             b_agy.setChecked(True)
         self.ai_grp.addButton(b_agy, 0)
         self.ai_grp.addButton(b_codex, 1)
+        self.ai_grp.addButton(b_custom, 2)
         ai_row.addWidget(b_agy, 1)
         ai_row.addWidget(b_codex, 1)
+        ai_row.addWidget(b_custom, 1)
         l1.addWidget(ai_track)
 
         # Panel A: Antigravity CLI
@@ -2601,6 +2685,50 @@ class ReviewVideoApp(QMainWindow):
         cdx_v.addLayout(cdx_row)
         l1.addWidget(self.codex_panel)
 
+        # Panel C: Custom OpenAI-compatible APIs (URL + API Key + Model)
+        self.custom_panel = QWidget()
+        self.custom_panel.setObjectName("TransparentBox")
+        cust_v = QVBoxLayout(self.custom_panel)
+        cust_v.setContentsMargins(0, 4, 0, 0)
+        cust_v.setSpacing(8)
+        self.lbl_custom_status = _lbl(
+            "Thêm API OpenAI-compatible chỉ với URL + API Key + Model — dùng ngay để đổi AI.",
+            "SubtleHint",
+        )
+        self.lbl_custom_status.setWordWrap(True)
+        cust_v.addWidget(self.lbl_custom_status)
+
+        cust_row = QHBoxLayout()
+        cust_row.setSpacing(8)
+        cust_row.addWidget(_lbl("API đang chọn:"))
+        self.cmb_custom_provider = QComboBox()
+        self.cmb_custom_provider.currentIndexChanged.connect(self._on_custom_provider_changed)
+        cust_row.addWidget(self.cmb_custom_provider, 1)
+        self.btn_add_custom = QPushButton("➕ Thêm API")
+        self.btn_add_custom.setObjectName("CopyAccentBtn")
+        self.btn_add_custom.clicked.connect(self._add_custom_provider)
+        cust_row.addWidget(self.btn_add_custom)
+        self.btn_edit_custom = QPushButton("Sửa")
+        self.btn_edit_custom.clicked.connect(self._edit_custom_provider)
+        cust_row.addWidget(self.btn_edit_custom)
+        self.btn_test_custom = QPushButton("Test")
+        self.btn_test_custom.clicked.connect(self._test_custom_provider)
+        cust_row.addWidget(self.btn_test_custom)
+        self.btn_del_custom = QPushButton("Xóa")
+        self.btn_del_custom.setObjectName("DangerBtn")
+        self.btn_del_custom.clicked.connect(self._delete_custom_provider)
+        cust_row.addWidget(self.btn_del_custom)
+        cust_v.addLayout(cust_row)
+
+        self.lbl_custom_detail = _lbl("", "SubtleHint")
+        self.lbl_custom_detail.setWordWrap(True)
+        cust_v.addWidget(self.lbl_custom_detail)
+        self._refresh_custom_provider_combo(
+            select_id=cur_backend.split(":", 1)[1] if cur_backend.startswith("custom:") else ""
+        )
+        self.custom_panel.setVisible(False)
+        l1.addWidget(self.custom_panel)
+
         ai_pref_row = QHBoxLayout()
         ai_pref_row.setSpacing(8)
         self.chk_ai_strict = QCheckBox("Strict")
@@ -2613,7 +2741,7 @@ class ReviewVideoApp(QMainWindow):
         self.lbl_ai_preflight = _lbl("AI: chưa kiểm tra — bấm Test hoặc chạy job.", "SubtleHint")
         self.lbl_ai_preflight.setWordWrap(True)
         self.lbl_ai_preflight.setMinimumWidth(80)
-        self.lbl_ai_preflight.setToolTip("Kết quả kiểm tra thật AGY / AgentRouter / XingchiAPI (cập nhật khi bấm Test hoặc đổi AI).")
+        self.lbl_ai_preflight.setToolTip("Kết quả kiểm tra thật AGY / AgentRouter / XingchiAPI / API tùy chỉnh (cập nhật khi bấm Test hoặc đổi AI).")
         ai_pref_row.addWidget(self.chk_ai_strict)
         ai_pref_row.addWidget(self.lbl_ai_preflight, 1)
         l1.addLayout(ai_pref_row)
@@ -2626,7 +2754,8 @@ class ReviewVideoApp(QMainWindow):
             pass
 
         self.ai_grp.idClicked.connect(self._on_ai_backend_toggled)
-        self._on_ai_backend_toggled(1 if cur_backend == "codex" else 0, save_now=False)
+        initial_btn = 1 if cur_backend == "codex" else (2 if cur_backend.startswith("custom:") else 0)
+        self._on_ai_backend_toggled(initial_btn, save_now=False)
         lay.addWidget(c1)
 
         # Bento Row 2 (2 Equal Columns): YouTube Cloud Cookie (Left) | CapCut Drafts Folder (Right)
@@ -3338,6 +3467,12 @@ class ReviewVideoApp(QMainWindow):
             if hasattr(self, "lbl_sb_agy"):
                 self.lbl_sb_agy.setText("● AI: Codex CLI")
                 self.lbl_sb_agy.setStyleSheet("color: #38BDF8; font-size: 11.5px; font-weight: 600;")
+        elif cur_be.startswith("custom:"):
+            from review_engine.ai_preflight import provider_label
+            ai_lbl = provider_label(cur_be)
+            if hasattr(self, "lbl_sb_agy"):
+                self.lbl_sb_agy.setText(f"● AI: {ai_lbl}")
+                self.lbl_sb_agy.setStyleSheet("color: #F472B6; font-size: 11.5px; font-weight: 600;")
         else:
             sel_agy = (
                 str(self.cmb_agy_model.currentData() or "").strip()
@@ -4683,33 +4818,233 @@ class ReviewVideoApp(QMainWindow):
             if cid == 1:
                 return "codex"
             if cid == 2:
-                return "claude"
+                pid = ""
+                if hasattr(self, "cmb_custom_provider"):
+                    pid = str(self.cmb_custom_provider.currentData() or "").strip()
+                return f"custom:{pid}" if pid else "agy"
             return "agy"
         return str(self.cfg.get("ai_backend") or "agy").strip().lower()
+
+    def _get_custom_providers(self) -> list[dict[str, Any]]:
+        from review_engine.ai_preflight import custom_provider_list
+        self.cfg = load_config()
+        return custom_provider_list(self.cfg)
+
+    def _save_custom_providers(self, providers: list[dict[str, Any]], active_id: str = "") -> None:
+        self.cfg = load_config()
+        self.cfg["custom_providers"] = [
+            {k: str(p.get(k) or "") for k in ("id", "name", "base_url", "api_key", "model")}
+            for p in providers
+        ]
+        if active_id:
+            self.cfg["ai_backend"] = f"custom:{active_id}"
+        save_config(self.cfg)
+        self._refresh_custom_provider_combo(select_id=active_id)
+
+    def _refresh_custom_provider_combo(self, select_id: str = "") -> None:
+        if not hasattr(self, "cmb_custom_provider"):
+            return
+        providers = self._get_custom_providers()
+        self.cmb_custom_provider.blockSignals(True)
+        self.cmb_custom_provider.clear()
+        for p in providers:
+            label = f"{p.get('name') or p.get('id')}  ·  {p.get('model') or '?'}"
+            self.cmb_custom_provider.addItem(label, p.get("id"))
+        if select_id:
+            idx = self.cmb_custom_provider.findData(select_id)
+            if idx >= 0:
+                self.cmb_custom_provider.setCurrentIndex(idx)
+        self.cmb_custom_provider.blockSignals(False)
+        self._update_custom_detail_label()
+
+    def _update_custom_detail_label(self) -> None:
+        if not hasattr(self, "lbl_custom_detail"):
+            return
+        providers = self._get_custom_providers()
+        pid = str(self.cmb_custom_provider.currentData() or "").strip() if hasattr(self, "cmb_custom_provider") else ""
+        cur = next((p for p in providers if p.get("id") == pid), None)
+        has_any = cur is not None
+        for attr in ("btn_edit_custom", "btn_test_custom", "btn_del_custom"):
+            if hasattr(self, attr):
+                getattr(self, attr).setEnabled(has_any)
+        if cur is None:
+            self.lbl_custom_detail.setText("Chưa có API tùy chỉnh — bấm «➕ Thêm API» để thêm URL + API Key + Model.")
+            return
+        key = str(cur.get("api_key") or "")
+        key_tail = f"••••{key[-4:]}" if key else "(không có key)"
+        self.lbl_custom_detail.setText(
+            f"URL: {cur.get('base_url') or '—'}  ·  Model: {cur.get('model') or '—'}  ·  Key: {key_tail}"
+        )
+
+    def _on_custom_provider_changed(self, *_args):
+        if not hasattr(self, "cmb_custom_provider"):
+            return
+        self._update_custom_detail_label()
+        if not hasattr(self, "ai_grp") or self.ai_grp.checkedId() != 2:
+            return
+        pid = str(self.cmb_custom_provider.currentData() or "").strip()
+        if not pid:
+            return
+        self.cfg = load_config()
+        self.cfg["ai_backend"] = f"custom:{pid}"
+        save_config(self.cfg)
+        self._on_ai_backend_toggled(2, save_now=False)
+        if hasattr(self, "lbl_ai_preflight"):
+            self._run_ai_preflight_async(force=False, show_popup=False)
+
+    def _open_custom_provider_dialog(self, existing: dict[str, Any] | None = None) -> dict[str, Any] | None:
+        dlg = CustomApiDialog(self, existing)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            return dlg.values()
+        return None
+
+    def _add_custom_provider(self):
+        vals = self._open_custom_provider_dialog()
+        if not vals:
+            return
+        import uuid
+        providers = self._get_custom_providers()
+        pid = f"custom_{uuid.uuid4().hex[:8]}"
+        host = str(vals["base_url"]).split("://", 1)[-1].split("/", 1)[0]
+        name = f"{host} · {vals['model']}" if host else str(vals["model"])
+        providers.append({
+            "id": pid,
+            "name": name,
+            "base_url": vals["base_url"],
+            "api_key": vals["api_key"],
+            "model": vals["model"],
+        })
+        self._save_custom_providers(providers, active_id=pid)
+        if hasattr(self, "ai_grp") and self.ai_grp.button(2) is not None:
+            self.ai_grp.button(2).setChecked(True)
+        self._on_ai_backend_toggled(2, save_now=False)
+        if hasattr(self, "lbl_ai_preflight"):
+            self._run_ai_preflight_async(force=False, show_popup=False, only_provider=pid)
+
+    def _edit_custom_provider(self):
+        providers = self._get_custom_providers()
+        pid = str(self.cmb_custom_provider.currentData() or "").strip() if hasattr(self, "cmb_custom_provider") else ""
+        cur = next((p for p in providers if p.get("id") == pid), None)
+        if cur is None:
+            QMessageBox.information(self, "Chưa có API", "Hãy bấm «➕ Thêm API» trước.")
+            return
+        vals = self._open_custom_provider_dialog(cur)
+        if not vals:
+            return
+        host = str(vals["base_url"]).split("://", 1)[-1].split("/", 1)[0]
+        for p in providers:
+            if p.get("id") == pid:
+                p["base_url"] = vals["base_url"]
+                p["api_key"] = vals["api_key"]
+                p["model"] = vals["model"]
+                p["name"] = f"{host} · {vals['model']}" if host else str(vals["model"])
+        self._save_custom_providers(providers, active_id=pid)
+        if hasattr(self, "ai_grp") and self.ai_grp.button(2) is not None:
+            self.ai_grp.button(2).setChecked(True)
+        self._on_ai_backend_toggled(2, save_now=False)
+        if hasattr(self, "lbl_ai_preflight"):
+            self._run_ai_preflight_async(force=False, show_popup=False, only_provider=pid)
+
+    def _delete_custom_provider(self):
+        providers = self._get_custom_providers()
+        pid = str(self.cmb_custom_provider.currentData() or "").strip() if hasattr(self, "cmb_custom_provider") else ""
+        cur = next((p for p in providers if p.get("id") == pid), None)
+        if cur is None:
+            return
+        if QMessageBox.question(
+            self,
+            "Xóa API tùy chỉnh",
+            f"Xóa API «{cur.get('name') or pid}» khỏi danh sách?",
+            QMessageBox.Yes | QMessageBox.No,
+        ) != QMessageBox.Yes:
+            return
+        self.cfg = load_config()
+        active_be = str(self.cfg.get("ai_backend") or "").strip().lower()
+        was_active = active_be == f"custom:{pid}"
+        remain = [p for p in providers if p.get("id") != pid]
+        self.cfg["custom_providers"] = [
+            {k: str(p.get(k) or "") for k in ("id", "name", "base_url", "api_key", "model")}
+            for p in remain
+        ]
+        if was_active:
+            self.cfg["ai_backend"] = f"custom:{remain[0]['id']}" if remain else "agy"
+        save_config(self.cfg)
+        self._refresh_custom_provider_combo(select_id=(remain[0]["id"] if remain else ""))
+        if was_active:
+            if remain:
+                if hasattr(self, "ai_grp") and self.ai_grp.button(2) is not None:
+                    self.ai_grp.button(2).setChecked(True)
+                self._on_ai_backend_toggled(2, save_now=False)
+                if hasattr(self, "lbl_ai_preflight"):
+                    self._run_ai_preflight_async(force=False, show_popup=False)
+            else:
+                if hasattr(self, "ai_grp") and self.ai_grp.button(0) is not None:
+                    self.ai_grp.button(0).setChecked(True)
+                self._on_ai_backend_toggled(0, save_now=False)
+                if hasattr(self, "lbl_ai_preflight"):
+                    self._run_ai_preflight_async(force=False, show_popup=False)
+        elif hasattr(self, "lbl_ai_preflight"):
+            self._run_ai_preflight_async(force=False, show_popup=False)
+
+    def _test_custom_provider(self):
+        pid = str(self.cmb_custom_provider.currentData() or "").strip() if hasattr(self, "cmb_custom_provider") else ""
+        if not pid:
+            QMessageBox.information(self, "Chưa có API", "Hãy bấm «➕ Thêm API» để thêm URL + API Key + Model trước.")
+            return
+        if hasattr(self, "lbl_custom_status"):
+            self.lbl_custom_status.setText("⏳ Đang kiểm tra API tùy chỉnh thật...")
+            self.lbl_custom_status.setStyleSheet("color: #fbbf24; font-size: 12px; font-weight: 600;")
+        self._run_ai_preflight_async(force=False, show_popup=True, only_provider=pid)
 
     def _on_ai_backend_toggled(self, btn_id: int, save_now: bool = True):
         if hasattr(self, "ai_grp") and self.ai_grp.button(btn_id) is not None:
             self.ai_grp.button(btn_id).setChecked(True)
         is_codex = (btn_id == 1)
-        is_claude = (btn_id == 2)
-        self.agy_panel.setVisible(not is_codex and not is_claude)
+        is_custom = (btn_id == 2)
+        if is_custom and save_now:
+            if not self._get_custom_providers():
+                self._add_custom_provider()
+                if not self._get_custom_providers():
+                    prev_be = str(load_config().get("ai_backend") or "agy").strip().lower()
+                    restore_id = 1 if prev_be == "codex" else 0
+                    if hasattr(self, "ai_grp") and self.ai_grp.button(restore_id) is not None:
+                        self.ai_grp.button(restore_id).setChecked(True)
+                    self._on_ai_backend_toggled(restore_id, save_now=False)
+                return
+        self.agy_panel.setVisible(not is_codex and not is_custom)
         self.codex_panel.setVisible(is_codex)
+        if hasattr(self, "custom_panel"):
+            self.custom_panel.setVisible(is_custom)
         if hasattr(self, "claude_panel"):
-            self.claude_panel.setVisible(is_claude)
+            self.claude_panel.setVisible(False)
         if save_now:
             self.cfg = load_config()
-            self.cfg["ai_backend"] = "codex" if is_codex else ("claude" if is_claude else "agy")
+            if is_codex:
+                self.cfg["ai_backend"] = "codex"
+            elif is_custom:
+                pid = str(self.cmb_custom_provider.currentData() or "").strip() if hasattr(self, "cmb_custom_provider") else ""
+                self.cfg["ai_backend"] = f"custom:{pid}" if pid else "agy"
+            else:
+                self.cfg["ai_backend"] = "agy"
             save_config(self.cfg)
         if is_codex:
             self.lbl_sb_agy.setText("● AI: Codex CLI")
             self.lbl_sb_agy.setStyleSheet("color: #38BDF8; font-size: 11.5px; font-weight: 600;")
             self.lbl_sb_quota.setText("● Quota: ChatGPT / Codex")
             self.lbl_sb_quota.setStyleSheet("color: #93C5FD; font-size: 11px; font-weight: 600;")
-        elif is_claude:
-            self.lbl_sb_agy.setText("● AI: Claude Code")
-            self.lbl_sb_agy.setStyleSheet("color: #C084FC; font-size: 11.5px; font-weight: 600;")
-            self.lbl_sb_quota.setText("● Quota: Claude Code CLI")
-            self.lbl_sb_quota.setStyleSheet("color: #D8B4FE; font-size: 11px; font-weight: 600;")
+        elif is_custom:
+            providers = self._get_custom_providers()
+            pid = str(self.cmb_custom_provider.currentData() or "").strip() if hasattr(self, "cmb_custom_provider") else ""
+            cur = next((p for p in providers if p.get("id") == pid), None)
+            cust_lbl = str(cur.get("name") or "chưa thêm API") if cur else "chưa thêm API"
+            self.lbl_sb_agy.setText(f"● AI: {cust_lbl}")
+            self.lbl_sb_agy.setStyleSheet("color: #F472B6; font-size: 11.5px; font-weight: 600;")
+            self.lbl_sb_quota.setText("● Quota: API tùy chỉnh")
+            self.lbl_sb_quota.setStyleSheet("color: #F9A8D4; font-size: 11px; font-weight: 600;")
+            if hasattr(self, "lbl_custom_status") and cur is None:
+                self.lbl_custom_status.setText(
+                    "Chưa có API tùy chỉnh — bấm «➕ Thêm API» để thêm URL + API Key + Model."
+                )
         else:
             sel_agy = (
                 str(self.cmb_agy_model.currentData() or "").strip()
@@ -4723,6 +5058,8 @@ class ReviewVideoApp(QMainWindow):
             self.lbl_sb_quota.setStyleSheet("color: #94A3B8; font-size: 11px;")
             if save_now and AntigravityProcessor.executable():
                 self._refresh_agy_quota(manual=False)
+        if is_custom:
+            self._update_custom_detail_label()
         self._refresh_active_cfg_summary()
         if save_now and hasattr(self, "lbl_ai_preflight"):
             self._run_ai_preflight_async(force=False, show_popup=False)
@@ -4751,7 +5088,7 @@ class ReviewVideoApp(QMainWindow):
         self._run_ai_preflight_async(force=False, show_popup=True, only_provider=provider)
 
     def _run_ai_preflight_async(self, force: bool = False, show_popup: bool = False, only_provider: str = ""):
-        """Kiểm tra AI thật ở nền (không treo UI). only_provider rỗng = probe cả AGY/AgentRouter/Xingchi."""
+        """Kiểm tra AI thật ở nền (không treo UI). only_provider rỗng = probe tất cả AI đã cấu hình."""
         seq = int(getattr(self, "_ai_probe_seq", 0)) + 1
         self._ai_probe_seq = seq
         if hasattr(self, "lbl_ai_preflight"):
@@ -4759,7 +5096,10 @@ class ReviewVideoApp(QMainWindow):
         if only_provider == "agy" and hasattr(self, "lbl_agy_status"):
             self.lbl_agy_status.setText("⏳ Đang kiểm tra AGY thật (login + prompt + quota)...")
             self.lbl_agy_status.setStyleSheet("color: #fbbf24; font-size: 12px; font-weight: 600;")
-        self.statusBar().showMessage("⏳ Đang kiểm tra kết nối AI thật (AGY / AgentRouter / XingchiAPI)...")
+        if str(only_provider).startswith("custom:") and hasattr(self, "lbl_custom_status"):
+            self.lbl_custom_status.setText("⏳ Đang kiểm tra API tùy chỉnh thật (text + ảnh)...")
+            self.lbl_custom_status.setStyleSheet("color: #fbbf24; font-size: 12px; font-weight: 600;")
+        self.statusBar().showMessage("⏳ Đang kiểm tra kết nối AI thật (AGY / AgentRouter / XingchiAPI / API tùy chỉnh)...")
         w = AiPreflightWorker(force=force, only_provider=only_provider)
         w.finished_preflight.connect(
             lambda res, ses, single, s=seq, sp=show_popup: self._on_ai_preflight_finished(s, res, ses, single, sp)
@@ -4793,6 +5133,10 @@ class ReviewVideoApp(QMainWindow):
                 self.lbl_codex_status.setText(f"{'🟢' if ok else '🔴'} {p}: {single.short_detail()}"[:190])
                 self.lbl_codex_status.setToolTip(detail)
                 self.lbl_codex_status.setStyleSheet(f"color: {color}; font-size: 12px; font-weight: 600;")
+            elif p.startswith("custom:") and hasattr(self, "lbl_custom_status"):
+                self.lbl_custom_status.setText(f"{single.icon} {provider_label(p)}: {single.short_detail()}"[:240])
+                self.lbl_custom_status.setToolTip(detail)
+                self.lbl_custom_status.setStyleSheet(f"color: {color}; font-size: 12px; font-weight: 600;")
             self.statusBar().showMessage((("✅ " if ok else "⚠️ ") + detail.replace("\n", " · "))[:180])
             if show_popup:
                 if ok:
@@ -4835,8 +5179,7 @@ class ReviewVideoApp(QMainWindow):
         if hasattr(self, "lbl_ai_preflight"):
             self.lbl_ai_preflight.setText(format_status_line(results))
             tips: list[str] = []
-            for p in ("agy", "agentrouter", "xingchi"):
-                r = results.get(p)
+            for p, r in results.items():
                 if r is not None:
                     tips.append(f"{provider_label(p)}: {r.icon} {r.short_detail()} ({r.latency_ms} ms)")
             self.lbl_ai_preflight.setToolTip("\n".join(tips) or "Chưa có kết quả kiểm tra AI.")
@@ -4854,6 +5197,16 @@ class ReviewVideoApp(QMainWindow):
             self.lbl_codex_status.setToolTip(f"{provider_label(r_codex.provider)}: {r_codex.icon} {r_codex.short_detail()}")
             color = "#34d399" if (r_codex.ok and r_codex.status == "ok") else ("#fbbf24" if r_codex.ok else "#f87171")
             self.lbl_codex_status.setStyleSheet(f"color: {color}; font-size: 12px; font-weight: 600;")
+        active_be = str(self.cfg.get("ai_backend") or "").strip().lower()
+        if active_be.startswith("custom:") and hasattr(self, "lbl_custom_status"):
+            r_cust = results.get(active_be)
+            if r_cust is not None:
+                self.lbl_custom_status.setText(f"{r_cust.icon} {provider_label(active_be)}: {r_cust.short_detail()}"[:240])
+                self.lbl_custom_status.setToolTip(
+                    f"{provider_label(active_be)}: {r_cust.icon} {r_cust.short_detail()} ({r_cust.latency_ms} ms)"
+                )
+                color = "#34d399" if (r_cust.ok and r_cust.status == "ok") else ("#fbbf24" if r_cust.ok else "#f87171")
+                self.lbl_custom_status.setStyleSheet(f"color: {color}; font-size: 12px; font-weight: 600;")
 
     def _test_claude_cli(self):
         if self.ai_test_worker and self.ai_test_worker.isRunning():
