@@ -343,7 +343,8 @@ class TestAgyModelTitleAndContentGuards(unittest.TestCase):
                         "voice_id": "Jessie",
                     }
 
-            with patch.object(app_gui, "ReviewPipeline", _FakePipeline):
+            with patch.object(app_gui, "ReviewPipeline", _FakePipeline), \
+                 patch("review_engine.ai_preflight.preflight_ai_route_for_job", lambda *a, **k: None):
                 worker = app_gui.PipelineWorker(jobs=[], queue_obj=q)
                 worker.start()
                 self.assertTrue(first_started.wait(timeout=3.0))

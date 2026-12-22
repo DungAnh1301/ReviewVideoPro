@@ -1233,6 +1233,14 @@ class PipelineWorker(QThread):
                 else:
                     os.environ.pop("AGY_MODEL", None)
                 pipe = ReviewPipeline(ai_backend=ai_backend)
+                from review_engine.ai_preflight import preflight_ai_route_for_job
+
+                preflight_ai_route_for_job(
+                    pipe,
+                    ai_backend,
+                    lambda _msg: self.log_msg.emit(str(_msg), logging.INFO),
+                    force=True,
+                )
                 pause_for_frame = bool(snap.get("pause_for_frame_edit", False))
 
                 def _on_media_ready(media_obj: dict[str, Any], cur_ft: dict[str, Any] | None):
@@ -1467,6 +1475,34 @@ class AiTestWorker(QThread):
         self.finished_test.emit(self.target, ok, msg)
 
 
+class AiPreflightWorker(QThread):
+    finished_preflight = Signal(dict, object, object)
+    failed_preflight = Signal(str)
+
+    def __init__(self, force: bool = False, only_provider: str = ""):
+        super().__init__()
+        self.force = bool(force)
+        self.only_provider = str(only_provider or "").strip().lower()
+
+    def run(self):
+        try:
+            from core.config_manager import load_config
+            from review_engine.ai_preflight import cached_results, plan_routes, probe_all, probe_provider
+
+            cfg = load_config()
+            if self.only_provider:
+                one = probe_provider(self.only_provider, cfg=cfg, force=True)
+                merged = cached_results(cfg)
+                merged[self.only_provider] = one
+                self.finished_preflight.emit(merged, None, one)
+                return
+            results = probe_all(cfg=cfg, force=self.force)
+            session = plan_routes(cfg=cfg, results=results)
+            self.finished_preflight.emit(results, session, None)
+        except Exception as exc:
+            self.failed_preflight.emit(str(exc))
+
+
 class ReviewVideoApp(QMainWindow):
     log_signal = Signal(str, int)
 
@@ -1487,6 +1523,9 @@ class ReviewVideoApp(QMainWindow):
         self.upd_worker: UpdateCheckWorker | None = None
         self.cli_install_worker: CliInstallWorker | None = None
         self.ai_test_worker: AiTestWorker | None = None
+        self.ai_preflight_worker: AiPreflightWorker | None = None
+        self._ai_preflight_workers: list[AiPreflightWorker] = []
+        self._ai_probe_seq: int = 0
 
         self.setWindowTitle("ReviewVideo Pro")
         self._win32_hicons: list[int] = []
@@ -2458,7 +2497,7 @@ class ReviewVideoApp(QMainWindow):
         self.btn_agy_logout = QPushButton("Đổi tài khoản")
         self.btn_agy_logout.clicked.connect(lambda: self._run_agy_auth("logout"))
         self.btn_agy_check = QPushButton("Kiểm tra kết nối")
-        self.btn_agy_check.clicked.connect(lambda: self._run_agy_auth("check"))
+        self.btn_agy_check.clicked.connect(self._test_agy_connection)
         self.btn_agy_quota = QPushButton("Xem Quota %")
         self.btn_agy_quota.clicked.connect(lambda: self._refresh_agy_quota(manual=True))
         agy_row.addWidget(self.btn_agy_login)
@@ -2561,6 +2600,30 @@ class ReviewVideoApp(QMainWindow):
         cdx_row.addStretch()
         cdx_v.addLayout(cdx_row)
         l1.addWidget(self.codex_panel)
+
+        ai_pref_row = QHBoxLayout()
+        ai_pref_row.setSpacing(8)
+        self.chk_ai_strict = QCheckBox("Strict")
+        self.chk_ai_strict.setToolTip(
+            "BẬT (Strict): chỉ dùng đúng AI đã chọn — nếu AI lỗi thì job dừng ngay, không tự chuyển.\n"
+            "TẮT (Auto — khuyến nghị): kiểm tra AI thật đầu job, tự chuyển sang AI khỏe tiếp theo và khóa cho cả job."
+        )
+        self.chk_ai_strict.setChecked(str(self.cfg.get("ai_fallback_mode") or "auto").strip().lower() == "strict")
+        self.chk_ai_strict.toggled.connect(self._on_ai_strict_toggled)
+        self.lbl_ai_preflight = _lbl("AI: chưa kiểm tra — bấm Test hoặc chạy job.", "SubtleHint")
+        self.lbl_ai_preflight.setWordWrap(True)
+        self.lbl_ai_preflight.setMinimumWidth(80)
+        self.lbl_ai_preflight.setToolTip("Kết quả kiểm tra thật AGY / AgentRouter / XingchiAPI (cập nhật khi bấm Test hoặc đổi AI).")
+        ai_pref_row.addWidget(self.chk_ai_strict)
+        ai_pref_row.addWidget(self.lbl_ai_preflight, 1)
+        l1.addLayout(ai_pref_row)
+        try:
+            from review_engine.ai_preflight import cached_results
+            _cached_ai = cached_results(self.cfg)
+            if _cached_ai:
+                self._update_ai_preflight_labels(_cached_ai)
+        except Exception:
+            pass
 
         self.ai_grp.idClicked.connect(self._on_ai_backend_toggled)
         self._on_ai_backend_toggled(1 if cur_backend == "codex" else 0, save_now=False)
@@ -4282,6 +4345,8 @@ class ReviewVideoApp(QMainWindow):
         self.cfg["agy_preferred_model"] = chosen_m
         save_config(self.cfg)
         self._refresh_active_cfg_summary()
+        if hasattr(self, "lbl_ai_preflight"):
+            self._run_ai_preflight_async(force=False, show_popup=False)
 
     def _copy_queue_job_text(self, jid: str, with_hashtags: bool = True):
         job = next((j for j in self.queue.snapshot() if str(j.get("id")) == str(jid)), None)
@@ -4659,6 +4724,136 @@ class ReviewVideoApp(QMainWindow):
             if save_now and AntigravityProcessor.executable():
                 self._refresh_agy_quota(manual=False)
         self._refresh_active_cfg_summary()
+        if save_now and hasattr(self, "lbl_ai_preflight"):
+            self._run_ai_preflight_async(force=False, show_popup=False)
+
+    def _on_ai_strict_toggled(self, checked: bool):
+        self.cfg = load_config()
+        self.cfg["ai_fallback_mode"] = "strict" if checked else "auto"
+        save_config(self.cfg)
+        if checked:
+            self.statusBar().showMessage("🔒 AI: chế độ Strict — chỉ dùng AI đã chọn; AI lỗi sẽ dừng job ngay.")
+        else:
+            self.statusBar().showMessage("🛟 AI: chế độ Auto — preflight đầu job + tự chuyển sang AI khỏe tiếp theo nếu cần.")
+
+    def _test_agy_connection(self):
+        # Kiểm tra THẬT (login + gọi prompt nhỏ + quota) thay vì chỉ kiểm tra file agy.exe tồn tại.
+        self._run_ai_preflight_async(force=False, show_popup=True, only_provider="agy")
+
+    def _test_codex_provider(self):
+        # Kiểm tra THẬT server API đang chọn (AgentRouter / XingchiAPI) thay vì chỉ kiểm tra key tĩnh.
+        self.cfg = load_config()
+        prov = str(self.cfg.get("codex_provider") or "xingchi").strip().lower()
+        provider = "agentrouter" if prov == "agentrouter" else "xingchi"
+        if hasattr(self, "lbl_codex_status"):
+            self.lbl_codex_status.setText(f"⏳ Đang kiểm tra AI thật ({provider})...")
+            self.lbl_codex_status.setStyleSheet("color: #fbbf24; font-size: 12px; font-weight: 600;")
+        self._run_ai_preflight_async(force=False, show_popup=True, only_provider=provider)
+
+    def _run_ai_preflight_async(self, force: bool = False, show_popup: bool = False, only_provider: str = ""):
+        """Kiểm tra AI thật ở nền (không treo UI). only_provider rỗng = probe cả AGY/AgentRouter/Xingchi."""
+        seq = int(getattr(self, "_ai_probe_seq", 0)) + 1
+        self._ai_probe_seq = seq
+        if hasattr(self, "lbl_ai_preflight"):
+            self.lbl_ai_preflight.setText("⏳ Đang kiểm tra AI thật...")
+        if only_provider == "agy" and hasattr(self, "lbl_agy_status"):
+            self.lbl_agy_status.setText("⏳ Đang kiểm tra AGY thật (login + prompt + quota)...")
+            self.lbl_agy_status.setStyleSheet("color: #fbbf24; font-size: 12px; font-weight: 600;")
+        self.statusBar().showMessage("⏳ Đang kiểm tra kết nối AI thật (AGY / AgentRouter / XingchiAPI)...")
+        w = AiPreflightWorker(force=force, only_provider=only_provider)
+        w.finished_preflight.connect(
+            lambda res, ses, single, s=seq, sp=show_popup: self._on_ai_preflight_finished(s, res, ses, single, sp)
+        )
+        w.failed_preflight.connect(lambda err, s=seq, sp=show_popup: self._on_ai_preflight_failed(s, err, sp))
+        refs = [x for x in getattr(self, "_ai_preflight_workers", []) if x is not w and x.isRunning()]
+        refs.append(w)
+        self._ai_preflight_workers = refs
+        self.ai_preflight_worker = w
+        w.start()
+
+    def _on_ai_preflight_finished(self, seq: int, results: dict, session: Any, single: Any, show_popup: bool = False):
+        if seq != getattr(self, "_ai_probe_seq", 0):
+            return
+        from review_engine.ai_preflight import provider_label
+
+        self._update_ai_preflight_labels(results if isinstance(results, dict) else {})
+        if single is not None:
+            ok = bool(single.ok)
+            p = str(getattr(single, "provider", "") or "").strip().lower()
+            detail = f"{provider_label(p or single.provider)}: {single.icon} {single.short_detail()}"
+            if single.model:
+                detail += f"\nModel: {single.model}"
+            detail += f"\nThời gian: {single.latency_ms} ms"
+            color = "#34d399" if (ok and single.status == "ok") else ("#fbbf24" if ok else "#f87171")
+            if p == "agy" and hasattr(self, "lbl_agy_status"):
+                self.lbl_agy_status.setText(f"{'🟢' if ok else '🔴'} AGY: {single.short_detail()}"[:190])
+                self.lbl_agy_status.setToolTip(detail)
+                self.lbl_agy_status.setStyleSheet(f"color: {color}; font-size: 12px; font-weight: 600;")
+            elif p in ("agentrouter", "xingchi") and hasattr(self, "lbl_codex_status"):
+                self.lbl_codex_status.setText(f"{'🟢' if ok else '🔴'} {p}: {single.short_detail()}"[:190])
+                self.lbl_codex_status.setToolTip(detail)
+                self.lbl_codex_status.setStyleSheet(f"color: {color}; font-size: 12px; font-weight: 600;")
+            self.statusBar().showMessage((("✅ " if ok else "⚠️ ") + detail.replace("\n", " · "))[:180])
+            if show_popup:
+                if ok:
+                    QMessageBox.information(self, "Kết nối AI OK", "✅ " + detail)
+                else:
+                    QMessageBox.warning(self, "Kết nối AI", "⚠️ " + detail)
+            return
+        if session is not None:
+            lines = session.summary_lines()
+            if hasattr(self, "lbl_ai_preflight"):
+                self.lbl_ai_preflight.setToolTip("\n".join(lines))
+            if session.ok:
+                msg = (
+                    f"AI sẵn sàng: TEXT={provider_label(session.text_provider)} · "
+                    f"VISION={provider_label(session.vision_provider)}"
+                )
+                self.statusBar().showMessage(("✅ " + msg)[:180])
+                if show_popup:
+                    QMessageBox.information(self, "Kiểm tra AI", "\n".join(lines)[:3200])
+            else:
+                self.statusBar().showMessage(("⚠️ " + (session.error or "Không có AI khả dụng"))[:180])
+                if show_popup:
+                    QMessageBox.warning(self, "Kiểm tra AI", "\n".join(lines)[:3200])
+
+    def _on_ai_preflight_failed(self, seq: int, err: str, show_popup: bool = False):
+        if seq != getattr(self, "_ai_probe_seq", 0):
+            return
+        msg = f"⚠️ Lỗi kiểm tra AI: {err or 'không rõ'}"
+        self.statusBar().showMessage(msg)
+        if hasattr(self, "lbl_ai_preflight"):
+            self.lbl_ai_preflight.setText("🔴 Kiểm tra AI lỗi — bấm Test để thử lại.")
+        if show_popup:
+            QMessageBox.warning(self, "Kiểm tra AI", msg)
+
+    def _update_ai_preflight_labels(self, results: dict):
+        from review_engine.ai_preflight import format_status_line, provider_label
+
+        if not results:
+            return
+        if hasattr(self, "lbl_ai_preflight"):
+            self.lbl_ai_preflight.setText(format_status_line(results))
+            tips: list[str] = []
+            for p in ("agy", "agentrouter", "xingchi"):
+                r = results.get(p)
+                if r is not None:
+                    tips.append(f"{provider_label(p)}: {r.icon} {r.short_detail()} ({r.latency_ms} ms)")
+            self.lbl_ai_preflight.setToolTip("\n".join(tips) or "Chưa có kết quả kiểm tra AI.")
+        r_agy = results.get("agy")
+        if r_agy is not None and hasattr(self, "lbl_agy_status"):
+            self.lbl_agy_status.setText(f"{r_agy.icon} AGY: {r_agy.short_detail()}"[:190])
+            self.lbl_agy_status.setToolTip(f"{provider_label('agy')}: {r_agy.icon} {r_agy.short_detail()}")
+            color = "#34d399" if (r_agy.ok and r_agy.status == "ok") else ("#fbbf24" if r_agy.ok else "#f87171")
+            self.lbl_agy_status.setStyleSheet(f"color: {color}; font-size: 12px; font-weight: 600;")
+        codex_provider = str(self.cfg.get("codex_provider") or "xingchi").strip().lower()
+        r_codex = results.get("agentrouter" if codex_provider == "agentrouter" else "xingchi")
+        if r_codex is not None and hasattr(self, "lbl_codex_status"):
+            codex_lbl = "AgentRouter" if codex_provider == "agentrouter" else "XingchiAPI"
+            self.lbl_codex_status.setText(f"{r_codex.icon} {codex_lbl}: {r_codex.short_detail()}"[:190])
+            self.lbl_codex_status.setToolTip(f"{provider_label(r_codex.provider)}: {r_codex.icon} {r_codex.short_detail()}")
+            color = "#34d399" if (r_codex.ok and r_codex.status == "ok") else ("#fbbf24" if r_codex.ok else "#f87171")
+            self.lbl_codex_status.setStyleSheet(f"color: {color}; font-size: 12px; font-weight: 600;")
 
     def _test_claude_cli(self):
         if self.ai_test_worker and self.ai_test_worker.isRunning():
@@ -4747,18 +4942,7 @@ class ReviewVideoApp(QMainWindow):
         return [ln.strip() for ln in self.txt_codex_keys.toPlainText().splitlines() if ln.strip()]
 
     def _test_codex_cli(self):
-        if self.ai_test_worker and self.ai_test_worker.isRunning():
-            QMessageBox.information(self, "Đang kiểm tra", "⏳ Đang kiểm tra kết nối AI ở nền, vui lòng chờ xong...")
-            return
-        self.cfg = load_config()
-        keys = self._collect_codex_keys()
-        self.btn_test_codex.setEnabled(False)
-        self.btn_test_codex.setText("⏳ Đang test ngầm...")
-        self.lbl_codex_status.setText("⏳ Đang kiểm tra kết nối Codex CLI ở nền (GUI vẫn mượt)...")
-        self.lbl_codex_status.setStyleSheet("color: #fbbf24; font-size: 12px; font-weight: 600;")
-        self.ai_test_worker = AiTestWorker("codex", keys)
-        self.ai_test_worker.finished_test.connect(self._on_ai_test_done)
-        self.ai_test_worker.start()
+        self._test_codex_provider()
 
     def _run_cloud_sync(self, mode: str = "pull", silent: bool = False, force_cookie: bool = False):
         if self.sync_worker and self.sync_worker.isRunning():
@@ -4811,6 +4995,8 @@ class ReviewVideoApp(QMainWindow):
             else:
                 txt = f"🟢 {res.get('message') or 'Đồng bộ thành công!'}"
                 self._refresh_cookie_status_label()
+            if hasattr(self, "lbl_ai_preflight"):
+                self._run_ai_preflight_async(force=False, show_popup=False)
             if not silent:
                 QMessageBox.information(self, "Đồng Bộ Cloud Thành Công", txt)
         else:
@@ -4901,6 +5087,8 @@ class ReviewVideoApp(QMainWindow):
         except Exception:
             pass
         self._refresh_active_cfg_summary()
+        if hasattr(self, "lbl_ai_preflight"):
+            self._run_ai_preflight_async(force=False, show_popup=False)
 
     @staticmethod
     def _mask_api_key(k: str) -> str:
@@ -4947,6 +5135,8 @@ class ReviewVideoApp(QMainWindow):
         save_config(self.cfg)
         self._render_ar_keys_box()
         self._refresh_active_cfg_summary()
+        if hasattr(self, "lbl_ai_preflight"):
+            self._run_ai_preflight_async(force=False, show_popup=False)
         QMessageBox.information(
             self,
             "Đã lưu AgentRouter",
@@ -4966,6 +5156,8 @@ class ReviewVideoApp(QMainWindow):
         self.cfg["capcut_drafts_dir"] = self.edt_cc_dir.text().strip()
         save_config(self.cfg)
         self._refresh_active_cfg_summary()
+        if hasattr(self, "lbl_ai_preflight"):
+            self._run_ai_preflight_async(force=False, show_popup=False)
         QMessageBox.information(self, "Đã lưu", "✅ Đã lưu cài đặt.")
 
 

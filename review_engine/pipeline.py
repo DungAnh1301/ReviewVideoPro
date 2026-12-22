@@ -103,16 +103,23 @@ def _make_fast_proxy_360p(src_video: str, out_proxy: str) -> bool:
     # Below-Normal priority + no console window so Windows & GUI stay 100% smooth during proxy encode
     cflags = (0x08000000 | 0x00004000) if os.name == "nt" else 0
     hw = hardware_manager.get_hardware_profile() or {}
-    v_enc = str(hw.get("video_encoder") or "libx264").strip()
+    v_enc = str(hw.get("encoder") or hw.get("video_encoder") or "libx264").strip()
 
     with _PROXY_ENCODE_SEM:
         if os.path.isfile(out_proxy) and os.path.getsize(out_proxy) > 50_000:
             return True
-        if v_enc == "h264_nvenc":
+        if v_enc in ("h264_nvenc", "h264_qsv", "h264_amf"):
+            if v_enc == "h264_nvenc":
+                enc_args = ["-c:v", "h264_nvenc", "-preset", "p1", "-rc", "vbr", "-cq", "30", "-pix_fmt", "yuv420p"]
+            elif v_enc == "h264_qsv":
+                enc_args = ["-c:v", "h264_qsv", "-preset", "veryfast", "-global_quality", "28", "-pix_fmt", "yuv420p"]
+            else:
+                enc_args = ["-c:v", "h264_amf", "-quality", "speed", "-rc", "cqp", "-qp_i", "28", "-qp_p", "30", "-pix_fmt", "yuv420p"]
             cmd_gpu = [
-                "ffmpeg", "-y", "-hwaccel", "auto", "-i", src_video,
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-hwaccel", "auto", "-i", src_video,
                 "-vf", "scale=-2:360",
-                "-c:v", "h264_nvenc", "-preset", "p1", "-rc", "vbr", "-cq", "30",
+                *enc_args,
                 "-an", "-movflags", "+faststart",
                 out_proxy,
             ]
@@ -141,7 +148,7 @@ class ReviewPipeline:
 
     def __init__(self, ai_backend: str = ""):
         self.cfg = load_config()
-        self.llm = LLMClient(backend=ai_backend or self.cfg.get("ai_backend", "agy"))
+        self.llm = LLMClient(backend=ai_backend or self.cfg.get("ai_backend", "agy"), allow_hot_switch=True)
 
     def prepare_source(self, source: str, job_dir: Path, skip_transcript: bool = False) -> dict[str, Any]:
         """Ingest either a YouTube/TikTok URL (HD + 360p proxy) or a local video file."""
@@ -2340,28 +2347,39 @@ class ReviewPipeline:
                 dur = max(2.0, s1 - s0)
                 out_clip = clips_dir / f"doc_{idx + 1:03d}_soundbite.mp4"
                 fade_out_st = max(0.05, dur - 0.08)
+                from review_engine.beat_locked_editor import _run_ffmpeg as _doc_run_ffmpeg
+                from core import hardware_manager as _doc_hwm
+                _doc_enc = str((_doc_hwm.get_hardware_profile() or {}).get("encoder") or "libx264").strip()
+                if _doc_enc == "h264_nvenc":
+                    _doc_vargs = ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "21", "-r", "30", "-pix_fmt", "yuv420p"]
+                elif _doc_enc == "h264_qsv":
+                    _doc_vargs = ["-c:v", "h264_qsv", "-preset", "veryfast", "-global_quality", "21", "-r", "30", "-pix_fmt", "yuv420p"]
+                elif _doc_enc == "h264_amf":
+                    _doc_vargs = ["-c:v", "h264_amf", "-quality", "balanced", "-r", "30", "-pix_fmt", "yuv420p"]
+                else:
+                    _doc_vargs = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-threads", "4", "-r", "30", "-pix_fmt", "yuv420p"]
                 if src_has_audio:
                     sb_af = f"highpass=f=65,loudnorm=I=-16:TP=-1.5:LRA=11,afade=t=in:st=0:d=0.06,afade=t=out:st={fade_out_st:.3f}:d=0.08"
-                    subprocess.run(
+                    _doc_run_ffmpeg(
                         [
                             "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                            "-ss", f"{s0:.3f}", "-i", str(src_video), "-t", f"{dur:.3f}",
-                            "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-r", "30", "-pix_fmt", "yuv420p",
+                            "-hwaccel", "auto", "-ss", f"{s0:.3f}", "-i", str(src_video), "-t", f"{dur:.3f}",
+                            *_doc_vargs,
                             "-af", sb_af,
                             "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-ac", "2",
                             "-movflags", "+faststart", str(out_clip),
                         ],
-                        check=True, timeout=120, creationflags=cnw,
+                        label=f"doc_soundbite_{idx + 1}",
                     )
                 else:
-                    subprocess.run(
+                    _doc_run_ffmpeg(
                         [
                             "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                            "-ss", f"{s0:.3f}", "-i", str(src_video), "-t", f"{dur:.3f}",
-                            "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-r", "30", "-pix_fmt", "yuv420p",
+                            "-hwaccel", "auto", "-ss", f"{s0:.3f}", "-i", str(src_video), "-t", f"{dur:.3f}",
+                            "-an", *_doc_vargs,
                             "-movflags", "+faststart", str(out_clip),
                         ],
-                        check=True, timeout=120, creationflags=cnw,
+                        label=f"doc_soundbite_{idx + 1}",
                     )
                 # Per-clip random speed ±8% around user's config speed (e.g., 1.20x -> 1.10x..1.30x)
                 clip_spd = round(max(0.75, min(2.0, eff_speed * rng.uniform(0.92, 1.08))), 3)
@@ -2438,29 +2456,40 @@ class ReviewPipeline:
                     if 0.12 < (rem - take) < 1.5 and sh_d >= rem and rem <= 20.0:
                         take = rem
                     part_p = clips_dir / f"doc_{idx + 1:03d}_broll_{s_idx + 1:02d}.mp4"
+                    from review_engine.beat_locked_editor import _run_ffmpeg as _doc_run_ffmpeg2
+                    from core import hardware_manager as _doc_hwm2
+                    _doc_enc2 = str((_doc_hwm2.get_hardware_profile() or {}).get("encoder") or "libx264").strip()
+                    if _doc_enc2 == "h264_nvenc":
+                        _doc_vargs2 = ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "21", "-r", "30", "-pix_fmt", "yuv420p"]
+                    elif _doc_enc2 == "h264_qsv":
+                        _doc_vargs2 = ["-c:v", "h264_qsv", "-preset", "veryfast", "-global_quality", "21", "-r", "30", "-pix_fmt", "yuv420p"]
+                    elif _doc_enc2 == "h264_amf":
+                        _doc_vargs2 = ["-c:v", "h264_amf", "-quality", "balanced", "-r", "30", "-pix_fmt", "yuv420p"]
+                    else:
+                        _doc_vargs2 = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-threads", "4", "-r", "30", "-pix_fmt", "yuv420p"]
                     if src_has_audio:
                         amb_fade_out = max(0.05, take - 0.08)
                         amb_af = f"highpass=f=80,lowpass=f=3200,volume=0.05,afade=t=in:st=0:d=0.06,afade=t=out:st={amb_fade_out:.3f}:d=0.08"
-                        subprocess.run(
+                        _doc_run_ffmpeg2(
                             [
                                 "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                                "-ss", f"{sh_s:.3f}", "-i", str(src_video), "-t", f"{take:.3f}",
-                                "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-r", "30", "-pix_fmt", "yuv420p",
+                                "-hwaccel", "auto", "-ss", f"{sh_s:.3f}", "-i", str(src_video), "-t", f"{take:.3f}",
+                                *_doc_vargs2,
                                 "-af", amb_af,
                                 "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2",
                                 str(part_p),
                             ],
-                            check=True, timeout=90, creationflags=cnw,
+                            label=f"doc_broll_{idx + 1}_{s_idx + 1}",
                         )
                     else:
-                        subprocess.run(
+                        _doc_run_ffmpeg2(
                             [
                                 "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                                "-ss", f"{sh_s:.3f}", "-i", str(src_video), "-t", f"{take:.3f}",
-                                "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-r", "30", "-pix_fmt", "yuv420p",
+                                "-hwaccel", "auto", "-ss", f"{sh_s:.3f}", "-i", str(src_video), "-t", f"{take:.3f}",
+                                "-an", *_doc_vargs2,
                                 str(part_p),
                             ],
-                            check=True, timeout=90, creationflags=cnw,
+                            label=f"doc_broll_{idx + 1}_{s_idx + 1}",
                         )
                     sub_parts.append(part_p)
                     rem -= take

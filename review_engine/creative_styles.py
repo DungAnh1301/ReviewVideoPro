@@ -1,31 +1,52 @@
-"""Auto-adaptive Viral Comedy Storytime & Witty Review Engine for ReviewVideo Pro.
+"""Auto-adaptive Content Router & Scene-Locked Situational Comedy Engine for ReviewVideo Pro.
 
-Zero GUI clutter: automatically inspects subtitles, speech density, and visual profile to choose:
-- `asmr_full_comedy`: For silent / ASMR / craft / haircut / low-dialogue videos -> unlocks the
-  **80/20 Viral Comedy Storytime Engine**: 80% pure, continuous, laugh-out-loud everyday story
-  (family drama, spouse budget hustle, petty chaos, imaginary dialogue, escalating lies & twists)
-  playing over satisfying visual footage, with 20% razor-sharp "Visual Winks" at the 3-5 biggest
-  on-screen moments so the story collides hilariously with the video!
-- `story_witty_comedy`: For subtitled / movie / drama / story videos -> stays 100% faithful to real
-  plot events from subtitles & visuals while layering deadpan inner monologue, witty exaggeration,
-  relatable everyday comparisons, and sharp comedic callbacks.
+Routes each video automatically after Vision + Transcript comprehension into 3 distinct tracks:
+1. `scene_locked_comedy` (Silent / ASMR / haircut / spa / craft / low-dialogue videos):
+   - **Scene-Locked Situational Fiction ("Bịa Tại Hiện Trường")**: Invents a hilarious, escalating
+     in-room situation (ego upgrade regret, wallet panic, unspoken awkwardness, point-of-no-return
+     treatments, soul-leaving-body moments) happening **100% RIGHT INSIDE THE VISIBLE ROOM** between
+     the exact people on screen.
+   - **Strict On-Screen Stage Lock**: ZERO off-screen side plots (never rambles about moving couches,
+     sibling brunch bets, or events at another location). Every single beat's comedy escalation is
+     triggered directly by what appears or changes on screen in that beat's `shot_ids`.
+2. `story_witty_comedy` (Subtitled / movie / drama / dialogue videos where humor fits):
+   - Stays 100% faithful to real plot events and dialogue while layering sharp deadpan inner
+     monologue, relatable comparisons anchored to visible reactions, and comedic callbacks.
+3. `serious_narrative` (Genuinely serious / tragic / investigative / educational videos with `humor_allowed=False`):
+   - High-retention human storytelling or analytical commentary matching `story_archetype` and
+     `recommended_tone` without forced jokes or fictional comedy premises.
 
-All directives are written in clean native English (WAF-safe across XingchiAPI & AgentRouter)
-and dynamically output 100% natively in any target `language` (en-US, es, fr, de, ja, ko, vi, ...).
+All directives are written in clean, WAF-safe native English (compatible with XingchiAPI & AgentRouter)
+and instruct the model to think and write 100% natively in target `language`.
 """
 
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
+_SERIOUS_TOPIC_KEYWORDS: tuple[str, ...] = (
+    "tragedy", "tragic", "funeral", "bereavement", "death", "fatal", "murder", "homicide",
+    "crime", "true crime", "disaster", "catastrophe", "war", "memorial", "mourning",
+    "cancer", "terminal", "autopsy", "missing person", "kidnap", "horror", "terror",
+    "bi kịch", "tang lễ", "tử vong", "án mạng", "thảm họa", "chiến tranh", "đau thương",
+    "bệnh hiểm nghèo", "tai nạn nghiêm trọng", "kinh dị nặng", "tội phạm", "mất tích",
+)
 
-def resolve_creative_mode(
-    comprehension: dict[str, Any] | None,
-    narrative_mode: str = "",
-) -> str:
-    """Automatically classify whether the video should use 80/20 Comedy Storytime (`asmr_full_comedy`)
-    or plot-faithful witty comedy (`story_witty_comedy`).
+_LIFESTYLE_ASMR_EXEMPT_KEYWORDS: tuple[str, ...] = (
+    "asmr", "barber", "haircut", "salon", "spa", "wellness", "relax", "personal care",
+    "craft", "restoration", "cooking", "food", "diy", "tattoo", "chiropractic", "stretch",
+    "cắt tóc", "gội đầu", "thư giãn", "chăm sóc", "làm đẹp", "nấu ăn", "ẩm thực", "thủ công",
+    "phục chế", "kéo giãn", "bẻ khớp",
+)
+
+
+def is_truly_serious_content(comprehension: dict[str, Any] | None) -> bool:
+    """Return True ONLY when humor must be turned off for genuinely serious, tragic, or purely educational content.
+
+    Prevents quiet/relaxing ASMR, haircut, spa, or craft videos from accidentally losing their
+    Scene-Locked Comedy punch just because Vision tagged their raw mood as calm (`humor_allowed=False`).
     """
     comp = comprehension if isinstance(comprehension, dict) else {}
     profile = (
@@ -33,7 +54,62 @@ def resolve_creative_mode(
         if isinstance(comp.get("content_profile"), dict)
         else (comp.get("video_profile") if isinstance(comp.get("video_profile"), dict) else {})
     )
-    n_mode = str(narrative_mode or comp.get("narrative_mode") or "").strip().lower()
+    story_bible = comp.get("story_bible") if isinstance(comp.get("story_bible"), dict) else {}
+
+    humor_flag = profile.get("humor_allowed")
+    genre_blob = " ".join(
+        str(x or "")
+        for x in (
+            profile.get("detected_genre"),
+            profile.get("sub_genre"),
+            profile.get("core_premise"),
+            profile.get("recommended_tone"),
+            story_bible.get("core_premise"),
+        )
+    ).lower()
+    archetype = str(
+        story_bible.get("story_archetype") or profile.get("story_archetype") or ""
+    ).strip().lower()
+
+    has_serious_kw = any(kw in genre_blob for kw in _SERIOUS_TOPIC_KEYWORDS)
+    is_lifestyle_asmr = any(kw in genre_blob for kw in _LIFESTYLE_ASMR_EXEMPT_KEYWORDS)
+
+    if has_serious_kw and not is_lifestyle_asmr:
+        return True
+
+    if humor_flag is False:
+        if is_lifestyle_asmr:
+            return False
+        if archetype in ("explainer_guide", "storytelling_doc"):
+            return True
+        audio_type = str(profile.get("source_audio_type") or "").strip().lower()
+        n_mode = str(comp.get("narrative_mode") or profile.get("narrative_mode") or "").strip().lower()
+        if audio_type != "silent_or_music" or n_mode == "chronological":
+            return True
+
+    return False
+
+
+def is_scene_locked_comedy_mode(creative_mode: str) -> bool:
+    """Check if `creative_mode` is `scene_locked_comedy` (or legacy alias `asmr_full_comedy`)."""
+    return str(creative_mode or "").strip().lower() in ("scene_locked_comedy", "asmr_full_comedy")
+
+
+def resolve_creative_mode(
+    comprehension: dict[str, Any] | None,
+    narrative_mode: str = "",
+) -> str:
+    """Route video to `serious_narrative`, `scene_locked_comedy`, or `story_witty_comedy`."""
+    comp = comprehension if isinstance(comprehension, dict) else {}
+    if is_truly_serious_content(comp):
+        return "serious_narrative"
+
+    profile = (
+        comp.get("content_profile")
+        if isinstance(comp.get("content_profile"), dict)
+        else (comp.get("video_profile") if isinstance(comp.get("video_profile"), dict) else {})
+    )
+    n_mode = str(narrative_mode or comp.get("narrative_mode") or profile.get("narrative_mode") or "").strip().lower()
     audio_type = str(profile.get("source_audio_type") or "").strip().lower()
 
     groups = comp.get("shot_groups") if isinstance(comp.get("shot_groups"), list) else []
@@ -46,13 +122,13 @@ def resolve_creative_mode(
 
     speech_ratio = float(comp.get("speech_ratio") or profile.get("speech_ratio") or 0.0)
     if audio_type == "silent_or_music":
-        return "asmr_full_comedy"
+        return "scene_locked_comedy"
     if n_mode == "non_linear" and dlg_chars < 180:
-        return "asmr_full_comedy"
+        return "scene_locked_comedy"
     if speech_ratio > 0.0 and speech_ratio < 0.16 and dlg_chars < 180:
-        return "asmr_full_comedy"
+        return "scene_locked_comedy"
     if dlg_chars < 100 and n_mode != "chronological":
-        return "asmr_full_comedy"
+        return "scene_locked_comedy"
     return "story_witty_comedy"
 
 
@@ -63,13 +139,7 @@ def compute_story_driven_word_budget(
     wps: float,
     final_speed: float = 1.2,
 ) -> tuple[int, int]:
-    """Honor the user's GUI `% thời lượng` target (`gui_target_words`) 100% while protecting a >= 68s floor.
-
-    Never shrinks or overrides the user's chosen duration; instead lets AI expand the invented comedy
-    story (multi-act twists, imaginary dialogue, petty family drama, callbacks) to naturally fill
-    the chosen runtime without robotic padding.
-    Returns `(effective_target_words, soft_max_beats)`.
-    """
+    """Honor the user's GUI `% thời lượng` target (`gui_target_words`) 100% while protecting a >= 68s floor."""
     eff_speed = max(0.8, min(1.8, float(final_speed or 1.2)))
     min_words_floor = max(145, int(round(68.0 * eff_speed * max(2.2, wps))))
     eff_words = max(min_words_floor, int(gui_target_words))
@@ -81,75 +151,84 @@ def build_pass2_creative_directive(
     creative_mode: str,
     language: str,
     variant_history: list[dict[str, Any]] | None = None,
+    comprehension: dict[str, Any] | None = None,
 ) -> str:
-    """Build deep, native-English Pass 2 Storyroom directive (WAF-safe) for `{language}`."""
+    """Build WAF-safe Pass 2 Editorial Strategist directive matched to the resolved creative track."""
     prev_premises = [
         str(h.get("premise_tag") or h.get("angle") or "").strip()
         for h in (variant_history or [])[-5:]
         if isinstance(h, dict) and (h.get("premise_tag") or h.get("angle"))
     ]
     avoid_line = (
-        f"- NEVER reuse or resemble these previous premises: {json.dumps(prev_premises, ensure_ascii=False)}.\n"
+        f"- NEVER reuse or resemble these previous premises/angles: {json.dumps(prev_premises, ensure_ascii=False)}.\n"
         if prev_premises
         else ""
     )
 
-    if creative_mode == "asmr_full_comedy":
+    if creative_mode == "serious_narrative":
+        comp = comprehension if isinstance(comprehension, dict) else {}
+        prof = comp.get("content_profile") if isinstance(comp.get("content_profile"), dict) else {}
+        sb = comp.get("story_bible") if isinstance(comp.get("story_bible"), dict) else {}
+        rec_tone = str(prof.get("recommended_tone") or "engaging, insightful, human").strip()
+        arch = str(sb.get("story_archetype") or prof.get("story_archetype") or "storytelling_doc").strip()
         return (
-            "\n=== AUTO CREATIVE MODE: 80/20 VIRAL COMEDY STORYTIME (ASMR / CRAFT / LOW-DIALOGUE VIDEO) ===\n"
-            f"- TARGET OUTPUT LANGUAGE: `{language}`. Think and write 100% natively in `{language}` using real everyday "
-            f"humor, cultural idioms, and spoken TikTok/YouTube storytelling cadence of `{language}` (NEVER literal translation!).\n"
+            "\n=== AUTO CREATIVE MODE: HIGH-RETENTION SERIOUS / ANALYTICAL STORYTELLING ===\n"
+            f"- TARGET OUTPUT LANGUAGE: `{language}`. Think and write 100% natively in `{language}`.\n"
+            f"- DETECTED ARCHETYPE: `{arch}` | RECOMMENDED TONE: `{rec_tone}`.\n"
+            "- STRICT TONE RESPECT: Humor is DISABLED for this topic. Do NOT force jokes, sarcasm, silly nicknames, "
+            "or invented comedy premises (`running_gag` and `character_nicknames` MUST be empty strings `\"\"`).\n"
+            "- STAY 100% FAITHFUL to verified facts, transcript quotes, and real visual evidence. Build retention through "
+            "a sharp curiosity question, clear cause-and-effect stakes, vivid human insight, and an impactful ending payoff.\n"
+            f"{avoid_line}"
+            "- Honor 80%-115% of the user's target duration.\n"
+        )
+
+    if is_scene_locked_comedy_mode(creative_mode):
+        return (
+            "\n=== AUTO CREATIVE MODE: SCENE-LOCKED SITUATIONAL COMEDY (100% ON-SCREEN STAGE LOCK) ===\n"
+            f"- TARGET OUTPUT LANGUAGE: `{language}`. Think and write 100% natively in `{language}` using sharp everyday "
+            f"spoken humor, cultural idioms, and viral storytelling rhythm of `{language}` (NEVER literal translation!).\n"
             "\n"
-            "CORE PHILOSOPHY — THE 80/20 VIRAL STORYTIME FORMULA:\n"
-            "- DO NOT force every beat to describe the video! Viewers stay for a WILD, HILARIOUS, CONTINUOUS STORY playing over "
-            "satisfying visuals (haircut, restoration, cooking, ASMR, craft).\n"
-            "- **80% PURE COMEDY STORY:** Invent a funny, messy, hyper-relatable everyday story with real stakes, petty family/couple/friend "
-            "drama, secret schemes, overheard texts/calls, escalating lies, and a killer ending twist!\n"
-            "- **20% CLEVER VISUAL WINKS:** Pick ONLY the 3-5 biggest visual moments in the video (e.g., the dramatic drop, the funny mask, "
-            "the unexpected reveal) and make the story collide with what is on screen right at those moments for maximum laughs.\n"
+            "CORE PHILOSOPHY — INVENT THE IN-ROOM COMEDY, LOCK 100% TO THE VISUALS:\n"
+            "- Because this video has little or no dialogue, pure physical play-by-play ('now she places her hands', 'now she lifts a towel') "
+            "is BORING. You MUST invent a hilarious human situation, inner monologue, unspoken tension, and escalating regret!\n"
+            "- **HARD RULE #1 — ON-SCREEN STAGE LOCK (ZERO OFF-SCREEN RAMBLING!):**\n"
+            "  * 100% of your invented story MUST happen **RIGHT HERE, INSIDE THIS EXACT ROOM/SETTING, BETWEEN THE EXACT PEOPLE ON SCREEN**!\n"
+            "  * Do NOT invent off-screen storylines, distant locations, or off-camera characters doing things elsewhere "
+            "(NO 'moving a 9-foot couch on the third floor', NO 'brothers renting a van', NO 'Sunday brunch hair challenge with her sister', "
+            "NO long off-screen subplot that ignores what our eyes are looking at!).\n"
+            "  * If the viewer looks at the screen at ANY second, your joke MUST be about what is happening to THAT person in THAT chair/room right now!\n"
             "\n"
-            "STEP 1 — SCENE-FIRST OPEN-ENDED COMEDY BRAINSTORM (`candidate_premises` — ZERO PRESET TEMPLATES!):\n"
-            "- FIRST, STUDY THE WHOLE VIDEO CAREFULLY: Who are the exact people on screen (age, gender, vibe, facial expressions, body language)? "
-            "Where are they (dim massage parlor, stretching studio, street barbershop, chiropractic clinic, kitchen, garage, salon)? "
-            "What is the funniest, most awkward, or most dramatic energy in those exact visuals?\n"
-            "- STRICT RULE #1 (PROTAGONIST = THE PERSON ON SCREEN): NEVER write a boring 'me and my sister/friend watching this clip and betting' framing! "
-            "The comedy story MUST be about the real-life situation, secret motive, and chaos of the ACTUAL PEOPLE ON SCREEN.\n"
-            "- STRICT RULE #2 (ZERO CORNY PG SITCOM & ZERO RECYCLED TEMPLATES): Do NOT rely on any fixed list of cliches and NEVER write mild, "
-            "wholesome, boring sitcom jokes (NO 'picking Mom up at the airport', NO 'bowling team', NO 'ID photo', NO polite family banter!).\n"
-            "- UNLIMITED CREATIVE FREEDOM: Freely invent 3 COMPLETELY ORIGINAL, bold, street-smart, adult-funny everyday premises born DIRECTLY "
-            "from the exact people, setting, and expressions you see in this video (for example, whatever fits THIS exact scene best—sneaking out "
-            "from a spouse for a secret massage, regretting signing up for extreme stretching after talking big, awkward unspoken tension between "
-            "client and worker, wild petty lies, secret hustles, embarrassing misunderstandings, or any fresh real-life absurdity that makes viewers laugh out loud!).\n"
-            "- Pick the sharpest, funniest, most original premise with the best ending twist, and lock it into "
-            "`chosen_premise`, `premise_tag`, `running_gag`, and `character_nicknames`.\n"
+            "- **HARD RULE #2 — VISUAL-TRIGGERED ESCALATION (SCENE CHANGE = COMEDY ESCALATION):**\n"
+            "  * Study the exact sequence of `shot_groups` from start to finish first (the chair/setup, the person's motionless or tense face, "
+            "the tools/towels/Techniques, the sudden intense moves, and the final room/reveal).\n"
+            "  * Brainstorm 3 distinct **In-Room Situational Premises** in `candidate_premises` born directly from those exact visuals "
+            "(for example: impulsively nodding 'yes' to the 'Deluxe VIP package' out of ego without asking the price and silently calculating his bank balance "
+            "as each new step locks him in deeper; walking in for a quick 15-minute trim only to get trapped in an endless multi-stage deluxe routine he is too polite "
+            "to cancel; talking tough before an intense session and pretending to be relaxed while his soul leaves his body).\n"
+            "  * Every act/chapter of the story MUST escalate **because of the next visual stage on screen** (e.g., giant white sheet covers him = official point of no return, "
+            "cannot even sit up to cancel now; intense grip/pull = soul and paycheck leaving his body; lighting/room change at the end = dragged straight into VIP round two!).\n"
             f"{avoid_line}"
             "\n"
-            "STEP 2 — STRICT DURATION HONOR (>= 80% OF USER TARGET) VIA MULTI-ACT STORYTELLING:\n"
-            "- You MUST hit 80%-115% of the requested target word/duration budget (e.g., if user asks for 50% of source length, "
-            "deliver 40%-55%, NEVER shrink it down to 10%-15%!).\n"
-            "- For longer runtimes (3-8 min), expand the STORY (NOT visual descriptions!) into 4-5 hilarious chapters:\n"
-            "  * Act 1 (The Bad Idea): The ridiculous situation + petty deal that starts it all.\n"
-            "  * Act 2 (The Hustle): Specific funny numbers, secret bargaining, and overconfidence.\n"
-            "  * Act 3 (Things Go Sideways): First visual wink + a sudden text/phone call/complication that wrecks the plan.\n"
-            "  * Act 4 (The Escalating Lie): Doubling down with an even dumber excuse + second visual wink.\n"
-            "  * Act 5 (The Karma Twist): Final visual reveal colliding with the hilarious consequence.\n"
-            "\n"
-            "STEP 3 — HOOK TEASE vs PAYOFF LOCK:\n"
-            "- Open Beat 1 with an irresistible story hook (the craziest line of the comedy premise) over a 2.5-4s pre-climax tease shot "
-            "(NEVER spoil the final payoff in Beat 1!). Keep the full climax shot intact for the body, and land the final Beat on the twist + result.\n"
+            "- **STEP 2 — STRICT DURATION HONOR (>= 80% OF USER TARGET) VIA VISUAL CHAPTERS:**\n"
+            "  * Hit 80%-115% of the requested target word/duration budget.\n"
+            "  * Structure `sections` across the real progression of `shot_groups`: Opening Tease Hook (pre-climax visual) -> "
+            "The Impulsive Decision / Ego Setup (early setup shots) -> Silent Regret & Mental Math (first hands-on shots) -> "
+            "Point of No Return (mid-video transition/covering/tool upgrade) -> Soul-Leaving-Body Peak (Tier S intense action shots) -> "
+            "The Hilarious Final Outcome (ending shots/reveal).\n"
         )
 
     return (
-        "\n=== AUTO CREATIVE MODE: PLOT-FAITHFUL WITTY COMEDY (SUBTITLED / MOVIE / DRAMA VIDEO) ===\n"
+        "\n=== AUTO CREATIVE MODE: PLOT-FAITHFUL WITTY COMMENTARY (SUBTITLED / STORY VIDEO) ===\n"
         f"- TARGET OUTPUT LANGUAGE: `{language}`. Write 100% natively in `{language}` using sharp, natural everyday wit "
         f"and comedic timing of `{language}` culture (NEVER literal translation!).\n"
-        "- STAY 100% FAITHFUL to every real plot event and fact from the subtitles and visuals (never contradict the real story), "
-        "HOWEVER write like a top viral comedy commentator sitting on the couch with a friend:\n"
-        "  * Layer hilarious deadpan inner monologue ('what they are secretly thinking right now').\n"
-        "  * Drop sharp, relatable everyday comparisons (rent, bills, toxic bosses, petty family arguments).\n"
-        "  * Build a recurring `running_gag` callback across the video that pays off on the final Beat.\n"
+        "- STAY 100% FAITHFUL to every real plot event, motive, and fact from the subtitles and visuals (NEVER invent fake off-screen subplots "
+        "or contradict the real story!), WHILE narrating like a razor-sharp, entertaining friend watching right beside the viewer:\n"
+        "  * Layer hilarious deadpan inner monologue ('what that face is obviously thinking right now').\n"
+        "  * Drop quick, relatable everyday comparisons anchored directly to the exact action/reaction on screen.\n"
+        "  * Build a recurring `running_gag` callback born from a real detail in the video that pays off on the final Beat.\n"
         f"{avoid_line}"
-        "- Honor 80%-115% of the user's target duration; use a tense pre-climax tease for Beat 1 Hook so you NEVER steal the main climax shot from the body.\n"
+        "- Honor 80%-115% of the user's target duration; use a tense pre-climax tease for Beat 1 Hook so you NEVER steal the main climax payoff from the body.\n"
     )
 
 
@@ -158,87 +237,104 @@ def build_pass3a_creative_directive(
     language: str,
     editorial_plan: dict[str, Any] | None = None,
 ) -> str:
-    """Build deep Pass 3A Comedy Craft & Pattern-Only Style Bank directive."""
+    """Build WAF-safe Pass 3A Beat-Writing directive strictly locking narration to each beat's `shot_ids`."""
     plan = editorial_plan if isinstance(editorial_plan, dict) else {}
     premise = str(plan.get("chosen_premise") or plan.get("chosen_angle") or "").strip()
     running_gag = str(plan.get("running_gag") or "").strip()
     nicknames = plan.get("character_nicknames") or ""
 
+    if creative_mode == "serious_narrative":
+        return (
+            "\n=== HIGH-RETENTION SERIOUS / ANALYTICAL STORYTELLER (100% FACT & TONE FAITHFUL) ===\n"
+            f"- Core Editorial Angle: {premise}\n"
+            f"- LANGUAGE: Write 100% natively in `{language}` with natural spoken flow, vivid clarity, and authentic human presence.\n"
+            "- STRICT RULES:\n"
+            "  1. Keep 100% fidelity to `dialogue_snippets`, `story_bible`, and `visual_summary` — zero invented facts, zero forced jokes or sarcasm.\n"
+            "  2. Build momentum through curiosity, sharp insight, cause-and-effect transitions, and emotional precision.\n"
+            "  3. Never narrate robotic CCTV descriptions ('a man sits in front of a microphone', 'he raises his hand').\n"
+        )
+
     plan_anchor = ""
     if premise or running_gag or nicknames:
         plan_anchor = (
-            f"LOCKED COMEDY STORY BIBLE:\n"
-            f"- Core Story Premise: {premise}\n"
-            f"- Running Gag / Callback: {running_gag}\n"
-            f"- Character Nicknames: {json.dumps(nicknames, ensure_ascii=False) if isinstance(nicknames, (dict, list)) else nicknames}\n"
+            "LOCKED IN-ROOM COMEDY BIBLE:\n"
+            f"- In-Room Premise: {premise}\n"
+            f"- Running Callback: {running_gag}\n"
+            f"- On-Screen Nicknames: {json.dumps(nicknames, ensure_ascii=False) if isinstance(nicknames, (dict, list)) else nicknames}\n"
         )
 
-    if creative_mode == "asmr_full_comedy":
+    if is_scene_locked_comedy_mode(creative_mode):
         return (
-            "\n=== 80/20 VIRAL COMEDY STORYTIME WRITER (STORY FIRST — ZERO CCTV DESCRIPTION!) ===\n"
+            "\n=== SCENE-LOCKED SITUATIONAL COMEDY WRITER (INVENT IN-ROOM HUMOR — 100% ANCHORED TO EVERY SHOT!) ===\n"
             f"{plan_anchor}"
-            f"- LANGUAGE: Write 100% natively in `{language}` using casual spoken contractions, punchy interruptions, and real human humor.\n"
+            f"- LANGUAGE: Write 100% natively in `{language}` using casual spoken rhythm, punchy timing, and real human humor.\n"
             "\n"
-            "COMEDY CRAFT RULES (FOLLOW EVERY SINGLE ONE):\n"
-            "1. **THE PERSON ON SCREEN IS THE MAIN CHARACTER:** Tell the wild, shameless story ABOUT THE PERSON WE ARE LOOKING AT — NEVER break into a boring 'me and my sister watching this video' bet!\n"
-            "2. **UNFILTERED, STREET-SMART HUMOR (ZERO CORNY PG SITCOM):** Write with real bite, absurdity, petty selfishness, shameless lies, and savage punchlines that make adults actually laugh out loud. NO wholesome/mild family sitcom jokes!\n"
-            "3. **80% PURE CONTINUOUS STORY / 20% VISUAL WINKS:** Write the entire script as ONE hilarious, uninterrupted story "
-            "someone would tell their friends over drinks. Do NOT break the story every beat to explain what the hands/scissors/tools are doing! "
-            "On 80% of beats, let the footage simply roll smoothly forward underneath while you tell the wild hustle/catfish/revenge drama. "
-            "On the 3-5 biggest visual moments (the big cut, the mask, the reveal), drop a sharp VISUAL WINK that ties the screen directly into your joke!\n"
-            "4. **USE SPECIFIC PETTY DETAILS & REAL DIALOGUE:** Generic jokes die; specific details kill. Use exact funny numbers "
-            "('$100 cash', '65 bucks hidden in his sock', '45 minutes before his Tinder date'), quoted back-and-forth dialogue ('He leaned in and whispered...', "
-            "'Then his phone buzzed...'), and shameless human logic everyone instantly recognizes.\n"
-            "5. **ESCALATION (RULE OF 3):** Every few beats, raise the stakes: shameless scheme -> awkward complication -> even dumber lie -> savage karma payoff. "
-            "Never repeat the same joke or observation twice.\n"
-            "6. **ZERO ROBOTIC FILLER:** Strictly FORBIDDEN to narrate obvious motions ('now he picks up the comb', 'the water runs down') "
-            "or write cringe fake personal comments ('my lip is tickling', 'I could never do that').\n"
-            "7. **FREE STORYTELLING RHYTHM:** Do NOT force choppy micro-beats. Let a great comedic setup breathe across 25-48 words on a smooth "
-            "continuous sequence of shots, followed by a razor-sharp 8-14 word punchline beat.\n"
-            "\n"
-            "PATTERN-ONLY STYLE EXAMPLES (ABSORB THE VOICE, DIALOGUE & TIMING — NEVER COPY THESE SAMPLE PLOTS!):\n"
-            "  * [Opening Hook — Instant Petty Stakes]: 'So his wife handed him a hundred bucks cash and said, please, come home looking like a human being. "
-            "Naturally, he walked straight into the shop and asked for the forty-dollar special so he could keep sixty for wings with the boys.'\n"
-            "  * [Pure Story Beat — Zero Visual Play-by-Play]: 'The plan was bulletproof. Except he forgot one tiny detail: his wife has push notifications "
-            "turned on for the joint card, and he accidentally tapped it for a three-dollar soda next door.'\n"
-            "  * [Visual Wink — Story Collides With Screen]: 'Right as his phone lit up with a text saying send me a selfie right now, the barber swiped "
-            "half his beard onto the floor in one brick. Brother cannot even unlock his own FaceID anymore.'\n"
-            "  * [Karma Twist Ending]: 'He walked out looking like a million bucks, tipped the barber the exact sixty dollars he tried to hide, "
-            "and still had to explain to his wife why he smelled like lavender instead of wings.'\n"
+            "THE 6 GOLDEN RULES OF SCENE-LOCKED COMEDY (FOLLOW EVERY SINGLE ONE):\n"
+            "1. **100% ON-SCREEN STAGE LOCK (NO OFF-SCREEN RAMBLING!):**\n"
+            "   Every single sentence MUST be about the exact people, room, chair, tools, posture, and actions visible on screen! "
+            "Never ramble about off-screen locations, moving couches, rented vans, brunch wagers, or invisible relatives doing things elsewhere.\n"
+            "2. **EVERY BEAT MUST HOOK INTO ITS OWN `shot_ids` (`VISUAL -> COMEDY INTERPRETATION`):**\n"
+            "   Never treat the video as ignored background wallpaper, and never read dry spa-brochure CCTV descriptions! "
+            "Instead, take the **exact visual detail in THIS beat's `shot_ids`** and twist it into hilarious in-room psychology, ego regret, or silent panic:\n"
+            "   * *Visual: oversized leather reclining chair & attendant stepping in* -> 'The second his back hit a leather chair the size of a studio apartment, he knew this was not a ten-dollar trim. Then she asked if he wanted the Deluxe VIP Special, his ego answered before his wallet could object.'\n"
+            "   * *Visual: customer lying completely motionless while hands work on his arm* -> 'Look how still he is. That is not deep meditation—that is a man staring at the ceiling silently calculating whether his debit card will clear or if he has to call his wife to bail him out.'\n"
+            "   * *Visual: giant white sheet lifted and draped completely over him* -> 'And there goes the giant white sheet from neck to toe. That right there is the official point of no return—even if he wanted to cancel the upgrade now, he is tucked in like a burrito with zero escape route.'\n"
+            "   * *Visual: intense grip/pull on his foot or darkened green VIP room at the end* -> 'Before he can even recover, they do not even let him go home—they wheel him straight into the green-lit VIP room in the back for round two. Came in for a fifteen-minute neck trim, now he is basically an overnight inpatient.'\n"
+            "   *(Absorb this exact SCENE-LOCKED craft & comedic voice — NEVER copy sample lines verbatim; build 100% from THIS video's actual `visual_summary`!)*\n"
+            "3. **CONTINUOUS ESCALATING STORY ARC (ROTATE COMEDIC ANGLES — NO ONE-JOKE FATIGUE!):**\n"
+            "   Each beat flows naturally from the previous beat as ONE continuous in-room saga, AND shifts to a FRESH comedic angle as the visuals progress "
+            "(impulsive ego start -> silent wallet math -> trapped too deep to cancel -> sudden physical shock -> hilarious final state). "
+            "NEVER hammer the exact same single metaphor (e.g., repeating 'job/shift/supervisor/promoted' in every single beat) across the whole script!\n"
+            "4. **SPECIFIC HUMAN DETAILS & IMAGINED IN-ROOM THOUGHTS:**\n"
+            "   Use crisp specific numbers, relatable pride/politeness traps ('too awkward to speak up mid-treatment', 'nodding like he totally knew this step was included'), and brief in-room exchanges.\n"
+            "5. **ZERO CCTV BROCHURE BOREDOM:**\n"
+            "   NEVER write flat, humorless descriptions ('next she spreads a white cloth to keep him warm', 'now we see a foot treatment sequence'). Every visual observation MUST carry a comedic punch or human motive!\n"
+            "6. **NATURAL BREATHING RHYTHM:**\n"
+            "   Match beat word count naturally to the real `clean_duration_sec` of the chosen `shot_ids` (let rich multi-shot sequences breathe across 25-45 words, punctuated by sharp 10-16 word reaction beats).\n"
         )
 
     return (
-        "\n=== PLOT-FAITHFUL WITTY STORYTELLER (REAL PLOT + DEADPAN COMEDY) ===\n"
+        "\n=== PLOT-FAITHFUL WITTY STORYTELLER (100% REAL PLOT + SHARP ON-SCREEN WIT) ===\n"
         f"{plan_anchor}"
         f"- LANGUAGE: Write 100% natively in `{language}` (casual spoken rhythm, contractions, sharp punchlines, zero robotic summary).\n"
         "\n"
         "COMEDY COMMENTARY RULES:\n"
-        "1. **100% FAITHFUL PLOT + HILARIOUS PERSONALITY:** Keep every real story event, name, and outcome true to `dialogue_snippets` and `visual_summary`, "
-        "but narrate it like a hilarious friend roasting the characters on the couch.\n"
-        "2. **DEADPAN INNER MONOLOGUE & RELATABLE COMPARISONS:** Reveal what characters are *obviously* thinking behind their poker faces, "
-        "compare dramatic movie moments to painfully relatable everyday life (rent, bills, stubborn bosses, petty arguments), and weave in your `running_gag`.\n"
-        "3. **CLEAR LINE BETWEEN FACT & JOKE:** Phrase your comedic guesses/inner monologue clearly as witty commentary so the viewer always follows the true plot.\n"
-        "4. **ZERO CCTV DESCRIPTION:** Never narrate mundane gestures ('he raises his hand', 'he looks left') unless it sets up a punchline.\n"
-        "\n"
-        "PATTERN-ONLY STYLE EXAMPLE (LEARN THE DEADPAN TIMING ONLY — NEVER COPY THIS LINE!):\n"
-        "  * 'Look at his face right there. That is not confidence. That is a man quietly doing math on how much rent he has left before Friday.'\n"
+        "1. **100% FAITHFUL PLOT + HILARIOUS PERSONALITY:** Keep every real story event, name, motive, and outcome true to `dialogue_snippets` and `visual_summary` "
+        "(ZERO invented off-screen subplots!), while narrating like a sharp, funny friend roasting the situation on the couch.\n"
+        "2. **DEADPAN INNER MONOLOGUE & VISUAL-ANCHORED COMPARISONS:** Decode what characters are obviously thinking behind their expressions on screen, "
+        "compare dramatic moments to relatable everyday life, and weave in your `running_gag` naturally.\n"
+        "3. **CLEAR LINE BETWEEN FACT & WIT:** Phrase comedic reads clearly as commentary so the viewer follows 100% of the true plot without confusion.\n"
+        "4. **ZERO CCTV DESCRIPTION:** Never narrate mundane gestures ('he raises his hand', 'he looks left') unless directly setting up a punchline.\n"
     )
 
 
 def build_pass3b_trim_directive(creative_mode: str, language: str) -> str:
-    """Build Pass 3B directive: preserve comedy & >=80% target duration, rewrite dull beats into funnier escalations."""
-    mode_note = (
-        "This is an 80/20 Viral Comedy Storytime script — PROTECT the invented comedy story, petty dialogue, nicknames, and running gag! "
-        "NEVER strip the story out or turn it back into a boring description of what the hands/tools are doing."
-        if creative_mode == "asmr_full_comedy"
-        else "This is a Plot-Faithful Witty Comedy script — keep real plot facts accurate AND preserve the sharp comedic inner monologue & roast voice."
-    )
+    """Build Pass 3B Self-Critic directive enforcing visual grounding, tone fidelity, and >=80% target duration."""
+    if creative_mode == "serious_narrative":
+        mode_note = (
+            "This is a SERIOUS / ANALYTICAL script (`humor_allowed=False`) — strip out any inappropriate jokes, "
+            "sarcasm, or invented fiction while keeping the narration vivid, human, and high-retention."
+        )
+    elif is_scene_locked_comedy_mode(creative_mode):
+        mode_note = (
+            "This is a SCENE-LOCKED SITUATIONAL COMEDY script — AUDIT EVERY BEAT FOR TWO FLAWS AND FIX BOTH:\n"
+            "  (a) **OFF-SCREEN RAMBLING FIX:** If ANY beat rambles about off-screen locations/events/characters not visible in `vis` "
+            "(e.g., moving couches elsewhere, brunch wagers, unrelated side stories), REWRITE its `narration` in `patches` so the comedy "
+            "happens 100% INSIDE the visible room and hooks directly into that beat's `vis` visual action!\n"
+            "  (b) **BLAND CCTV FIX:** If ANY beat sounds like a dry spa/barber brochure merely describing hand motions without humor, "
+            "REWRITE it into funny in-room inner monologue, ego regret, or situational escalation anchored to `vis`!"
+        )
+    else:
+        mode_note = (
+            "This is a PLOT-FAITHFUL WITTY COMEDY script — keep 100% of real plot facts from `dlg`/`vis` accurate "
+            "(remove any invented off-screen fiction) while sharpening deadpan inner monologue and witty commentary."
+        )
+
     return (
-        f"\n- COMEDY PRESERVATION: {mode_note}\n"
-        "- REWRITE DULL BEATS INSTEAD OF SHRINKING RUNTIME: NEVER drop beats if doing so would shrink the script below 80% of the user's target duration! "
-        "Whenever a middle beat sounds boring, repetitive, or too much like a visual description, REWRITE its `narration` in `patches` into a funnier "
-        "story escalation, quoted dialogue, petty twist, or callback instead of deleting it.\n"
-        "- OPTIONAL TRIM (`drop_beat_ids`): ONLY drop a redundant beat (max 20% of beats; NEVER Beat 1 Hook or the final Beat) when the script is ALREADY "
-        "above target words — and whenever you drop Beat `k`, patch Beat `k+1` if needed so there are zero broken story transitions.\n"
-        f"- Keep all patched lines 100% native in `{language}`, punchy, and genuinely funny.\n"
+        f"\n- CREATIVE & GROUNDING AUDIT: {mode_note}\n"
+        "- REWRITE FLAWED BEATS INSTEAD OF SHRINKING RUNTIME: NEVER drop beats if doing so would shrink the script below 80% of the user's target duration! "
+        "Rewrite weak, bland, or off-screen rambling beats in `patches` so every beat stays funny AND visually locked.\n"
+        "- OPTIONAL TRIM (`drop_beat_ids`): ONLY drop a truly redundant beat (max 20% of beats; NEVER Beat 1 Hook or the final Beat) when the script is ALREADY "
+        "above target words — and patch Beat `k+1` if needed so transitions stay seamless.\n"
+        f"- Keep all patched lines 100% native in `{language}`, natural, and clean of AI clichés.\n"
     )

@@ -1097,24 +1097,51 @@ class DownloaderProcessor:
 
     @classmethod
     def render_low_res_360p(cls, source_path: str, dest_path: str) -> str:
-        """Transcode 360p đủ duration từ source_video.mp4 (không phụ thuộc YouTube 360p)."""
+        """Transcode 360p đủ duration từ source_video.mp4 — ưu tiên GPU (NVENC/QSV/AMF), fallback CPU giới hạn luồng."""
+        from core import hardware_manager
+
         dest_dir = os.path.dirname(dest_path)
         if dest_dir:
             os.makedirs(dest_dir, exist_ok=True)
         tmp = dest_path + ".tmp.mp4"
-        cls._ff_run(
-            [
-                "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-                "-i", source_path,
-                "-vf", "scale=-2:360",
-                "-r", "20",
-                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "30",
-                "-an",
-                "-movflags", "+faststart",
-                tmp,
-            ],
-            check=True,
-        )
+        hw = hardware_manager.get_hardware_profile() or {}
+        v_enc = str(hw.get("encoder") or "libx264").strip()
+        gpu_ok = False
+        if v_enc in ("h264_nvenc", "h264_qsv", "h264_amf"):
+            if v_enc == "h264_nvenc":
+                enc_args = ["-c:v", "h264_nvenc", "-preset", "p1", "-rc", "vbr", "-cq", "30", "-pix_fmt", "yuv420p"]
+            elif v_enc == "h264_qsv":
+                enc_args = ["-c:v", "h264_qsv", "-preset", "veryfast", "-global_quality", "28", "-pix_fmt", "yuv420p"]
+            else:
+                enc_args = ["-c:v", "h264_amf", "-quality", "speed", "-rc", "cqp", "-qp_i", "28", "-qp_p", "30", "-pix_fmt", "yuv420p"]
+            res_gpu = cls._ff_run(
+                [
+                    "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                    "-hwaccel", "auto", "-i", source_path,
+                    "-vf", "scale=-2:360",
+                    "-r", "20",
+                    *enc_args,
+                    "-an",
+                    "-movflags", "+faststart",
+                    tmp,
+                ],
+                check=False,
+            )
+            gpu_ok = (res_gpu.returncode == 0 and os.path.exists(tmp) and os.path.getsize(tmp) > 50_000)
+        if not gpu_ok:
+            cls._ff_run(
+                [
+                    "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                    "-i", source_path,
+                    "-vf", "scale=-2:360",
+                    "-r", "20",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-crf", "30", "-threads", "2",
+                    "-an",
+                    "-movflags", "+faststart",
+                    tmp,
+                ],
+                check=True,
+            )
         if not os.path.exists(tmp) or os.path.getsize(tmp) <= 0:
             raise RuntimeError("FFmpeg render 360p ra file rỗng.")
         if os.path.exists(dest_path):

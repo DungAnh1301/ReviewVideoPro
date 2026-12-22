@@ -49,7 +49,7 @@ def _swap_cmd_to_cpu_x264(cmd: list[str]) -> list[str] | None:
             skip_next = False
             continue
         if i == enc_idx:
-            out.extend(["libx264", "-preset", "veryfast", "-crf", "20"])
+            out.extend(["libx264", "-preset", "veryfast", "-crf", "20", "-threads", "4"])
             continue
         if tok in ("-preset", "-cq", "-global_quality", "-quality") and i > enc_idx and i < enc_idx + 8:
             skip_next = True
@@ -60,6 +60,8 @@ def _swap_cmd_to_cpu_x264(cmd: list[str]) -> list[str] | None:
 
 def _exec_proc_cancellable(cmd: list[str]) -> tuple[int, str, str]:
     cancel_manager.check_cancelled()
+    # BELOW_NORMAL_PRIORITY_CLASS (0x4000) keeps Windows UI & mouse 100% responsive during GPU/CPU FFmpeg renders
+    low_prio_flags = (CREATE_NO_WINDOW | 0x00004000) if os.name == "nt" else 0
     proc = subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
@@ -67,7 +69,7 @@ def _exec_proc_cancellable(cmd: list[str]) -> tuple[int, str, str]:
         text=True,
         encoding="utf-8",
         errors="replace",
-        creationflags=CREATE_NO_WINDOW,
+        creationflags=low_prio_flags,
     )
     cancel_manager.register_proc(proc)
     try:

@@ -34,6 +34,7 @@ from review_engine.creative_styles import (
     build_pass3a_creative_directive,
     build_pass3b_trim_directive,
     compute_story_driven_word_budget,
+    is_scene_locked_comedy_mode,
     resolve_creative_mode,
 )
 from review_engine.llm_client import LLMClient
@@ -609,16 +610,16 @@ class AdaptiveStorytellerAI:
             )
 
         rec_tone = str(profile.get("recommended_tone") or "giải trí, cuốn hút, gần gũi").strip()
-        humor_ok = profile.get("humor_allowed", True)
+        humor_ok = (creative_mode != "serious_narrative")
         humor_note = (
-            "Ưu tiên tính GIẢI TRÍ CAO & DUYÊN DÁNG: bắt trúng chi tiết trớ trêu, biểu cảm buồn cười hoặc pha xử lý bất ngờ để thả câu bình luận sắc, vui, tự nhiên như người bạn có khiếu kể chuyện ngồi xem chung — "
-            "TUYỆT ĐỐI KHÔNG nhạt nhẽo kiểu đọc tóm tắt, nhưng cũng KHÔNG gồng rặn trò đùa hay cố châm biếm ở mọi câu (biết lúc dẫn nhịp nhanh để lấy đà, lúc nào tình huống chín mới thả miếng hài tự nhiên!)."
+            "Ưu tiên tính GIẢI TRÍ CAO & DUYÊN DÁNG BÁM SÁT HÌNH ẢNH: bắt trúng chi tiết trớ trêu, biểu cảm buồn cười hoặc pha xử lý bất ngờ NGAY TRÊN MÀN HÌNH để thả câu bình luận sắc, vui, tự nhiên như người bạn có khiếu kể chuyện ngồi xem chung — "
+            "TUYỆT ĐỐI KHÔNG nhạt nhẽo kiểu đọc tóm tắt, cũng KHÔNG bịa chuyện lan man ngoài khung hình (ghế sofa chỗ khác, chuyện quán ăn nơi khác...) và KHÔNG gồng rặn trò đùa máy móc!"
             if humor_ok
-            else "Giữ nhịp kể lôi cuốn, giàu cảm xúc và sắc bén — không đùa cợt phản cảm nhưng vẫn hấp dẫn, không khô khan."
+            else "Giữ nhịp kể lôi cuốn, giàu cảm xúc, tôn trọng sắc thái thật của chủ đề — tuyệt đối không đùa cợt phản cảm hay chế chuyện hài nhưng vẫn cuốn hút, không khô khan."
         )
         tone_rule = (
-            f"🎬 GIỌNG BIÊN TẬP VIÊN GIẢI TRÍ NGƯỜI THẬT (Bám sát chất video: `{rec_tone}`): "
-            "Viết như **một creator / biên tập viên giải trí có duyên ngoài đời thật** — năng lượng tươi, kể chuyện cực cuốn, có cảm xúc thật (bất ngờ, khoái chí, tò mò, bật cười) để người xem không bị chán. "
+            f"🎬 GIỌNG BIÊN TẬP VIÊN NGƯỜI THẬT (Bám sát chất video: `{rec_tone}`): "
+            "Viết như **một creator kể chuyện có duyên ngoài đời thật** — năng lượng tươi, mạch kể cực cuốn, có cảm xúc thật để người xem không bị chán. "
             f"{humor_note} "
             "CẤM gồng hài công nghiệp (không lặp mấy câu cửa miệng sáo kiểu 'Sure, bro', 'Priorities, I guess', 'mượt như Oscar'), "
             "CẤM giọng đọc báo/luật sư (*the practitioner*, *doesn't establish*, *no confirmation here*), "
@@ -637,6 +638,7 @@ class AdaptiveStorytellerAI:
             creative_mode=creative_mode,
             language=language,
             variant_history=variant_history,
+            comprehension=comprehension,
         )
         sys_p = (
             "Bạn là Tổng biên tập YouTube/TikTok triệu view — áp dụng TƯ DUY KỂ CHUYỆN TỰ NHIÊN (KHÔNG ép cứng khuôn giây hay 1 motip duy nhất).\n"
@@ -690,11 +692,11 @@ Gợi ý góc nhìn người dùng: {user_angle_hint or "(Tự sáng tạo góc 
 TRẢ VỀ JSON:
 {{
   "video_title_ideas": ["Tiêu đề cuốn hút 1", "Tiêu đề cuốn hút 2"],
-  "candidate_premises": ["3 tiền đề/ý tưởng kể chuyện hài hước khác hẳn nhau khớp hình ảnh"],
-  "chosen_premise": "Tiền đề hài hước xuất sắc nhất được chọn (khớp nhiều cảnh thật nhất + cú chốt cuối duyên nhất)",
+  "candidate_premises": ["3 tiền đề/ý tưởng kể chuyện KHÁC HẲN NHAU bám chặt 100% bối cảnh & nhân vật ĐANG CÓ TRÊN MÀN HÌNH (CẤM bịa chuyện lan man ở địa điểm khác ngoài khung hình!)"],
+  "chosen_premise": "Tiền đề xuất sắc nhất được chọn (diễn ra ngay tại hiện trường trên hình, leo thang theo từng bước chuyển cảnh thật + cú chốt cuối đắt nhất)",
   "premise_tag": "2-4 từ khóa ngắn đặt tên tiền đề này để lần sau không lặp lại",
-  "running_gag": "1 chi tiết hài xuyên suốt (callback) lặp lại duyên dáng từ đầu đến cuối",
-  "character_nicknames": "Biệt danh đời thường vui nhộn cho nhân vật chính (nếu hợp)",
+  "running_gag": "1 chi tiết xuyên suốt (callback) gắn với hình ảnh thật trên màn hình (để rỗng nếu serious_narrative)",
+  "character_nicknames": "Biệt danh đời thường gắn với đặc điểm trên hình của nhân vật (để rỗng nếu serious_narrative)",
   "chosen_angle": "Góc nhìn độc đáo riêng cho phiên bản #{run_index} này",
   "compilation_spine": "Nếu là nhiều link: 1 sợi dây liên kết / trục so sánh xuyên suốt cả bộ clip (nếu 1 link thì để rỗng)",
   "hook_candidates": [
@@ -816,12 +818,12 @@ TRẢ VỀ JSON:
             )
 
         rec_tone = str(profile.get("recommended_tone") or "giải trí, cuốn hút, gần gũi").strip()
-        humor_ok = profile.get("humor_allowed", True)
+        humor_ok = (creative_mode != "serious_narrative")
         humor_guidance = (
-            "Giữ độ GIẢI TRÍ CAO & TỰ NHIÊN: biết bắt đúng chi tiết 'trời ơi đất hỡi', biểu cảm hài hoặc pha quay xe để bật ra câu bình luận cực duyên như bạn thân ngồi xem cùng — "
-            "dùng nhịp **lấy đà tự nhiên → thả miếng hài đúng lúc** (KHÔNG kể khô khan nhàm chán, nhưng cũng KHÔNG ép câu nào cũng phải rặn joke gượng gạo!)."
+            "Giữ độ GIẢI TRÍ CAO & BÁM CHẶT HÌNH ẢNH: bắt đúng chi tiết trên màn hình, biểu cảm hài hoặc pha chuyển cảnh để bật ra câu bình luận/nội tâm cực duyên như bạn thân ngồi xem cùng — "
+            "TUYỆT ĐỐI KHÔNG bịa chuyện lan man ngoài khung hình (không có trên màn hình thì không kể!) và KHÔNG kể khô khan nhàm chán."
             if humor_ok
-            else "Giữ nhịp kể cuốn hút, sống động, có điểm nhấn cảm xúc — không đùa cợt nhưng tuyệt đối không khô khan nhàm chán."
+            else "Giữ nhịp kể cuốn hút, sống động, tôn trọng sắc thái nghiêm túc/cảm xúc của chủ đề — không đùa cợt nhưng tuyệt đối không khô khan nhàm chán."
         )
         tone_block = (
             f"   - 🎬 **GIỌNG BIÊN TẬP VIÊN GIẢI TRÍ NGƯỜI THẬT (Theo đúng chất video: `{rec_tone}`):** "
@@ -875,11 +877,20 @@ TRẢ VỀ JSON:
             language=language,
             editorial_plan=editorial_plan,
         )
-        truth_rule_line = (
-            "   - **CÔNG THỨC 80/20 VIRAL STORYTIME (KỂ CHUYỆN HÀI LÀ CHÍNH — KHÔNG BỊ TRÓI VÀO TỪNG ĐỘNG TÁC TAY):** Video này ít/không có thoại gốc nên bạn ĐƯỢC PHÉP tự do kể một câu chuyện đời thường cực hài (chuyện gia đình, vợ chồng, tiền bạc, bạn bè, lời nói dối leo thang, đối thoại tưởng tượng, cú twist cuối) chạy xuyên suốt 80% thời lượng trên nền hình ảnh mượt mà — chỉ cần **nháy mắt móc về hình ảnh (Visual Wink) ở 3–5 khoảnh khắc đắt giá nhất** (lúc râu rơi, lúc đắp mặt nạ, lúc lộ diện cuối) để tạo cú cười bùng nổ! Cấm tả hình kiểu camera an ninh.\n"
-            if creative_mode == "asmr_full_comedy"
-            else "   - TUYỆT ĐỐI giữ đúng sự kiện cốt truyện thật từ `dialogue_snippets`/`visual_summary` (KHÔNG bịa sai tình tiết phim), NHƯNG lồng suy nghĩ nội tâm hài hước, so sánh đời thường duyên dáng & cà khịa đúng nhịp! **CẤM GIỌNG LUẬT SƯ / BIÊN BẢN TÒA ÁN** (*'doesn't establish'*, *'no confirmation here'*, *'remains unsettled'*).\n"
-        )
+        if creative_mode == "serious_narrative":
+            truth_rule_line = (
+                "   - **CHẾ ĐỘ KỂ CHUYỆN / PHÂN TÍCH SÂU (TÔN TRỌNG SẮC THÁI GỐC):** Giữ đúng 100% sự kiện, dữ kiện và cảm xúc thật từ `dialogue_snippets`, `story_bible` & `visual_summary` — KHÔNG chế chuyện hài hay đùa cợt lệch tông, dẫn dắt cuốn hút bằng câu hỏi tò mò, nhân–quả sắc bén và chi tiết đắt giá!\n"
+            )
+        elif is_scene_locked_comedy_mode(creative_mode):
+            truth_rule_line = (
+                "   - **LUẬT BỊA TẠI HIỆN TRƯỜNG (SCENE-LOCKED COMEDY — BÁM 100% HÌNH ẢNH ĐỂ BỊA, CẤM LAN MAN NGOÀI KHUNG HÌNH!):** Video này ít/không có thoại gốc nên bạn ĐƯỢC PHÉP & BẮT BUỘC sáng tạo tình huống hài, động cơ sĩ diện/lỡ miệng, nỗi lo đau ví, suy nghĩ nội tâm của ĐÚNG NHÂN VẬT TRÊN MÀN HÌNH — "
+                "NHƯNG **100% tình tiết bịa phải diễn ra NGAY TRONG CĂN PHÒNG/BỐI CẢNH ĐANG THẤY và mỗi Beat phải móc trực tiếp vào hành động/đạo cụ/biểu cảm thật của `shot_ids` đó** (VD: thấy ghế to -> biết mùi tốn tiền; thấy nằm im -> đang nhẩm số dư tài khoản; thấy trùm khăn trắng -> hết đường xin hủy gói; thấy đổi phòng -> bị bế sang tăng hai)! "
+                "**TUYỆT ĐỐI CẤM** bịa tuyến truyện phụ ở địa điểm khác không có trên màn hình (cấm chuyện khiêng sofa chuyển nhà, cấm cá cược ở quán ăn, cấm kể lan man việc không nhìn thấy trên hình) và **CẤM** tả thao tác tay khô khan nhạt nhẽo!\n"
+            )
+        else:
+            truth_rule_line = (
+                "   - TUYỆT ĐỐI giữ đúng sự kiện cốt truyện thật từ `dialogue_snippets`/`visual_summary` (KHÔNG bịa sai tình tiết phim hay nhân vật ngoài lề), NHƯNG lồng suy nghĩ nội tâm hài hước, so sánh đời thường duyên dáng & cà khịa đúng nhịp trên chính cảnh đang chiếu! **CẤM GIỌNG LUẬT SƯ / BIÊN BẢN TÒA ÁN** (*'doesn't establish'*, *'no confirmation here'*, *'remains unsettled'*).\n"
+            )
         sys_p = (
             "Bạn là Biên kịch YouTube/TikTok triệu view & Đạo diễn dựng hình Shot-First (viết tự nhiên 100% như NGƯỜI THẬT nói chuyện, KHÔNG mùi AI).\n"
             "1. PHẦN MỞ ĐẦU & MẠCH KỂ LIỀN MỘT HƠI THỞ (THINK CONTINUOUS, OUTPUT LOCKED BEATS):\n"
@@ -974,12 +985,12 @@ TRẢ VỀ JSON:
 
         hook_enforce_block = ""
         if hook_candidates and narrative_mode in ("chronological", "non_linear"):
-            if creative_mode == "asmr_full_comedy":
+            if is_scene_locked_comedy_mode(creative_mode):
                 hook_enforce_block = (
                     f"\n🔥 HOOK_SHOT_IDS_BẮT_BUỘC (cảnh nhá hàng mở đầu): {json.dumps(hook_candidates, ensure_ascii=False)}\n"
-                    "- ⭐ QUY TẮC MỞ ĐẦU STORYTIME: **BEAT 1** BẮT BUỘC chọn `shot_ids` từ `HOOK_SHOT_IDS_BẮT_BUỘC` ở trên, "
-                    "VÀ mở đầu ngay bằng **CÂU CHUYỆN HÀI / TÌNH HUỐNG ÉO LE BẤT NGỜ NHẤT** từ `best_hook_line` / `chosen_premise` (KHÔNG tả hình kiểu 'cây tông đơ chạm vào râu'!). "
-                    "Từ Beat 2 trở đi kể liền mạch câu chuyện hài 5 hồi xuôi theo dòng hình ảnh mượt mà bên dưới!\n"
+                    "- ⭐ QUY TẮC MỞ ĐẦU BỊA TẠI HIỆN TRƯỜNG: **BEAT 1** BẮT BUỘC chọn `shot_ids` từ `HOOK_SHOT_IDS_BẮT_BUỘC` ở trên, "
+                    "VÀ mở đầu ngay bằng **TÌNH HUỐNG ÉO LE / LỠ MIỆNG / CÚ HỚ NGAY TẠI HIỆN TRƯỜNG** khớp trực tiếp với cảnh đang thấy trên `HOOK_SHOT_IDS_BẮT_BUỘC` (KHÔNG tả hình khô khan kiểu 'cây tông đơ chạm vào râu', và KHÔNG kể chuyện lạc sang địa điểm khác!). "
+                    "Từ Beat 2 trở đi dẫn dắt tình huống tại chỗ leo thang khớp chặt từng chặng cảnh thật!\n"
                 )
             else:
                 hook_enforce_block = (
@@ -1158,13 +1169,20 @@ TRẢ VỀ ĐÚNG JSON SAU (BẮT BUỘC có mảng `beats` ít nhất {min_beat
                 f"và giữ đúng thứ tự review tuần tự **{order_chain}** (TUYỆT ĐỐI KHÔNG đảo thứ tự link!)."
             )
 
-        p3b_truth_axis = (
-            "2. TRỤC 2 — BẢO VỆ CỐT TRUYỆN HÀI 80/20 (ASMR/KHÔNG SUB): Đây là kịch bản kể chuyện hài sáng tạo (80% chuyện đời thường hài hước + 20% Visual Wink). "
-            "TUYỆT ĐỐI GIỮ NGUYÊN cốt truyện chế, biệt danh, đối thoại tưởng tượng và running gag — CẤM xóa chuyện hài để biến ngược lại thành bài tả hình khô khan! "
-            "Nếu Beat nào ở giữa nghe nhạt hoặc thiên về tả thao tác tay/lược, HÃY VIẾT LẠI thành tình huống hài/đối thoại bựa hơn!\n"
-            if creative_mode == "asmr_full_comedy"
-            else "2. TRỤC 2 — KIỂM CHỨNG KÉP (CẢ THOẠI `dlg` LẪN HÌNH `vis`): Giữ đúng 100% sự kiện cốt truyện thật từ `dlg`/`story_bible` (KHÔNG xóa oan chi tiết thật), ĐỒNG THỜI giữ trọn giọng bình luận hài hước, lồng nội tâm & cà khịa duyên dáng!\n"
-        )
+        if creative_mode == "serious_narrative":
+            p3b_truth_axis = (
+                "2. TRỤC 2 — TÔN TRỌNG SẮC THÁI NGHIÊM TÚC / PHÂN TÍCH (`serious_narrative`): Giữ đúng 100% sự kiện & dữ kiện thật từ `dlg`/`vis`/`story_bible`; xóa bỏ mọi câu đùa cợt/cà khịa lệch tông nhưng giữ nhịp kể cuốn hút, sâu sắc.\n"
+            )
+        elif is_scene_locked_comedy_mode(creative_mode):
+            p3b_truth_axis = (
+                "2. TRỤC 2 — KIỂM SOÁT HÀI BỊA TẠI HIỆN TRƯỜNG (CHỐNG LAN MAN NGOÀI KHUNG HÌNH & CHỐNG NHẠT): "
+                "(a) Nếu bất kỳ Beat nào bịa chuyện lan man sang địa điểm/sự kiện/nhân vật KHÔNG CÓ trên màn hình `vis` (VD: chuyển nhà, khiêng sofa chỗ khác, chuyện quán ăn nơi khác...), BẮT BUỘC VIẾT LẠI câu đó sao cho tình huống hài diễn ra 100% NGAY TRONG CĂN PHÒNG và móc trực tiếp vào hành động/chi tiết thật trong `vis`! "
+                "(b) Nếu Beat nào chỉ tả thao tác tay khô khan kiểu thuyết minh spa/cắt tóc nhạt nhẽo, HÃY VIẾT LẠI thành suy nghĩ nội tâm/cú hớ/tâm lý hài hước bám sát chính hành động trong `vis`!\n"
+            )
+        else:
+            p3b_truth_axis = (
+                "2. TRỤC 2 — KIỂM CHỨNG KÉP (CẢ THOẠI `dlg` LẪN HÌNH `vis`): Giữ đúng 100% sự kiện cốt truyện thật từ `dlg`/`story_bible` (xóa mọi chi tiết bịa ngoài lề lệch cốt truyện), ĐỒNG THỜI giữ trọn giọng bình luận hài hước, lồng nội tâm & cà khịa duyên dáng bám đúng cảnh đang chiếu!\n"
+            )
         sys_p = (
             "Bạn là Biên tập viên Giọng Nói YouTube & Kiểm chứng Kép (CHỈ ĐƯỢC SỬA `narration`, TUYỆT ĐỐI GIỮ NGUYÊN SỐ LƯỢNG BEAT, `beat_id` VÀ `shot_ids`!).\n"
             "Kiểm tra bản nháp theo 2 trục và SỬA TRIỆT ĐỂ:\n"

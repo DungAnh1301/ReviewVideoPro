@@ -28,6 +28,7 @@ from review_engine.story_comprehension_engine import JUNK_KEYWORDS, parse_srt_cu
 logger = logging.getLogger("SmartCondenser")
 
 VALID_CHAPTER_ROLES = frozenset({
+    "hook_flash",
     "intro_junk",
     "setup",
     "core_scene",
@@ -191,6 +192,22 @@ def _is_short_interjection_or_opener(text: str) -> bool:
         return False
     words = core.split()
     return len(core) <= 10 and len(words) <= 2
+
+
+def _has_trailing_transition_clause(text: str) -> bool:
+    """Detect cues where a short 1-4 word transition opener ('By Tuesday,', 'At school,', 'Next morning,') dangles after a sentence."""
+    norm = unicodedata.normalize("NFC", str(text or "")).strip()
+    if not norm:
+        return False
+    if not _ends_complete_sentence(norm):
+        return True
+    # Check if there is an unfinished clause after the last sentence terminal (handled above), or comma-terminated short opener
+    parts = re.split(r"[.!?…]+[\"'”’)]*\s+", norm)
+    if len(parts) >= 2:
+        tail = parts[-1].strip()
+        if tail and not _ends_complete_sentence(tail) and len(tail.split()) <= 5:
+            return True
+    return False
 
 
 def _is_dangling_opener(text: str) -> bool:
@@ -593,12 +610,31 @@ def _build_condense_variant_prompt_block(
     return strat, block
 
 
+def _atoms_safe_to_heal_micro_gap(omitted_atoms: list[dict[str, Any]]) -> bool:
+    """Return True if a short (<8s) omitted gap between two kept story segments is pure narrative tissue (no ads/signoff/stumble)."""
+    if not omitted_atoms:
+        return True
+    for a in omitted_atoms:
+        txt = str(a.get("text") or "").strip()
+        if not txt:
+            continue
+        if _YOUTUBE_SIGNOFF_OUTRO_RE.search(txt) or _NEXT_EP_PREVIEW_RE.search(txt):
+            return False
+        if _DISPOSABLE_FILLER_RE.match(txt):
+            return False
+        low = txt.lower()
+        if any(jk in low for jk in JUNK_KEYWORDS):
+            return False
+    return True
+
+
 def resolve_ai_atom_segments(
     raw_segments: list[dict[str, Any]],
     timeline_atoms: list[dict[str, Any]],
     duration_sec: float,
     target_src_budget: float | None = None,
     max_adjacent_breath_gap_sec: float = 2.5,
+    min_meaningful_cut_gap_sec: float = 8.0,
 ) -> list[dict[str, Any]]:
     """Deterministically resolve AI-chosen `{start_atom, end_atom}` segments to exact safe timestamps.
 
@@ -676,7 +712,7 @@ def resolve_ai_atom_segments(
     parsed.sort(key=lambda x: (x["source_id"], x["src_start"], x["src_end"]))
 
     raw_kept_total = sum(max(0.0, p["src_end"] - p["src_start"]) for p in parsed)
-    budget_ceiling = (float(target_src_budget) * 1.08) if (target_src_budget and target_src_budget > 0) else float("inf")
+    budget_ceiling = (float(target_src_budget) * 1.10) if (target_src_budget and target_src_budget > 0) else float("inf")
     added_breath_total = 0.0
 
     resolved: list[dict[str, Any]] = []
@@ -687,11 +723,25 @@ def resolve_ai_atom_segments(
         prev = resolved[-1]
         same_src = (seg["source_id"] == prev["source_id"])
         gap = seg["src_start"] - prev["src_end"]
-        # Strictly zero omitted atoms in between (`start_idx <= prev.end_idx + 1`)!
         zero_omitted_atoms = same_src and (seg["start_idx"] <= prev["end_idx"] + 1)
+        omitted_slice = (
+            timeline_atoms[prev["end_idx"] : max(prev["end_idx"], seg["start_idx"] - 1)]
+            if (same_src and seg["start_idx"] > prev["end_idx"] + 1)
+            else []
+        )
+        can_heal_micro_hole = (
+            same_src
+            and 0.02 < gap < float(min_meaningful_cut_gap_sec or 12.0)
+            and prev.get("role") != "hook_flash"
+            and seg.get("role") != "hook_flash"
+            and _atoms_safe_to_heal_micro_gap(omitted_slice)
+        )
         within_budget = (raw_kept_total + added_breath_total + max(0.0, gap)) <= budget_ceiling
 
-        if same_src and (gap <= 0.02 or (zero_omitted_atoms and gap <= max_adjacent_breath_gap_sec and within_budget)):
+        if same_src and (
+            gap <= 0.02
+            or ((zero_omitted_atoms and gap <= max_adjacent_breath_gap_sec or can_heal_micro_hole) and within_budget)
+        ):
             if gap > 0.02:
                 added_breath_total += gap
             if seg["end_idx"] > prev["end_idx"]:
@@ -1053,11 +1103,11 @@ def enforce_anti_strike_breathing_gaps(
     timeline_atoms: list[dict[str, Any]],
     duration_sec: float,
     shot_catalog: dict[str, Any] | None = None,
-    target_chunk_src_sec: float = 18.0,
+    target_chunk_src_sec: float = 19.0,
     max_chunk_src_sec: float = 20.0,
     min_skip_gap_sec: float = 2.8,
     max_skip_gap_sec: float = 4.5,
-    min_subblock_src_sec: float = 8.0,
+    min_subblock_src_sec: float = 11.0,
     run_index: int = 1,
 ) -> list[dict[str, Any]]:
     """Enforce max ~20s source segments by splitting cleanly on COMPLETE SENTENCE boundaries or SHOT CUTS.
@@ -1072,13 +1122,14 @@ def enforce_anti_strike_breathing_gaps(
     if not resolved_segments or not timeline_atoms:
         return resolved_segments
 
-    # Cadence Phase Shift per run_index so re-rendering the same video NEVER lands on identical cut timestamps!
+    # Cadence Phase Shift per run_index so re-rendering the same video NEVER lands on identical cut timestamps,
+    # while keeping every chunk substantial (~16–19.8s source, NEVER dropping to choppy 8–11s fragments!).
     _cadence_profiles = (
-        (18.0, 20.0, 3.2),  # Run #1
-        (13.0, 15.5, 3.9),  # Run #2
-        (15.2, 17.5, 2.7),  # Run #3
-        (11.8, 14.5, 4.3),  # Run #4
-        (16.8, 19.5, 3.5),  # Run #5
+        (19.0, 20.0, 3.2),  # Run #1
+        (17.2, 19.2, 3.5),  # Run #2
+        (18.2, 19.8, 2.9),  # Run #3
+        (16.5, 18.8, 3.8),  # Run #4
+        (18.6, 20.0, 3.3),  # Run #5
     )
     r_idx = max(1, int(run_index or 1))
     if r_idx > 1:
@@ -1168,25 +1219,21 @@ def enforce_anti_strike_breathing_gaps(
             for ns_s, ns_e, a_left, a_right in non_speech_spans:
                 if ns_s > cur_s + max_chunk_src_sec:
                     break
-                if ns_e <= cur_s + min_subblock_src_sec + min_skip_gap_sec:
+                if ns_e <= cur_s + min_subblock_src_sec:
                     continue
-                # Case A: Long non-speech visual stretch (`ns_e - max(cur_s, ns_s) >= 18s`, e.g. pure visual video or long action!)
+                # Case A: Non-speech / visual stretch -> split SEAMLESSLY (cut_in == cut_out) at a real camera shot cut!
+                # NEVER punch artificial 3.2s visual holes in the middle of a kept action/restoration scene!
                 rem_span = seg_e - cur_s
-                min_lead = min_subblock_src_sec if rem_span <= 29.0 else 14.0
+                min_lead = min_subblock_src_sec if rem_span <= 26.0 else 15.0
                 earliest_out = max(cur_s + min_lead, ns_s)
-                latest_out = min(ns_e - min_skip_gap_sec, seg_e - min_skip_gap_sec - min_subblock_src_sec)
+                latest_out = min(ns_e, seg_e - min_subblock_src_sec, cur_s + max_chunk_src_sec)
                 if earliest_out <= latest_out:
-                    target_here = (rem_span - 3.2) * 0.5 if rem_span <= 29.0 else target_chunk_src_sec
+                    target_here = (rem_span * 0.5) if rem_span <= 26.0 else target_chunk_src_sec
                     ideal_out = min(latest_out, max(earliest_out, cur_s + target_here))
-                    cand_shots = [sc for sc in shot_cuts if earliest_out <= sc <= min(latest_out, cur_s + max_chunk_src_sec)]
-                    cut_out = round(min(cand_shots, key=lambda t: abs(t - ideal_out)) if cand_shots else ideal_out, 3)
-                    # Skip ~3.2s (or full pause if pause is <= max_skip_gap_sec and ends right before next speech)
-                    if ns_e - cut_out <= max_skip_gap_sec and ns_e < seg_e - min_subblock_src_sec:
-                        cut_in = round(ns_e, 3)
-                    else:
-                        cut_in = round(min(ns_e, cut_out + 3.2), 3)
-                    if cut_in - cut_out >= min_skip_gap_sec and (seg_e - cut_in) >= min_subblock_src_sec * 0.8:
-                        chosen_cut = (cut_out, cut_in, a_left, a_right)
+                    cand_shots = [sc for sc in shot_cuts if earliest_out <= sc <= latest_out]
+                    cut_pt = round(min(cand_shots, key=lambda t: abs(t - ideal_out)) if cand_shots else ideal_out, 3)
+                    if (cut_pt - cur_s) >= min_subblock_src_sec * 0.8 and (seg_e - cut_pt) >= min_subblock_src_sec * 0.8:
+                        chosen_cut = (cut_pt, cut_pt, a_left, a_right)
                         break
 
             if chosen_cut is None:
@@ -1194,7 +1241,7 @@ def enforce_anti_strike_breathing_gaps(
                 # Drill straight into individual `member_cues` inside `[cur_s, seg_e]` so we ALWAYS cut cleanly
                 # on a real phrase/sentence boundary <= max_chunk_src_sec (NEVER leaving 50s-90s blobs!).
                 rem_span = seg_e - cur_s
-                ideal_t = cur_s + (rem_span * 0.5 if rem_span <= 30.0 else target_chunk_src_sec)
+                ideal_t = cur_s + (rem_span * 0.5 if rem_span <= 26.0 else target_chunk_src_sec)
 
                 # Flatten all atomic cues inside this segment's timeline_atoms
                 flat_cues: list[dict[str, Any]] = []
@@ -1238,46 +1285,53 @@ def enforce_anti_strike_breathing_gaps(
                     def _score_cut_out(ic: tuple[int, dict[str, Any]]) -> tuple[int, float]:
                         idx_c, c_obj = ic
                         t_end = float(c_obj["end"])
-                        is_sent = _ends_complete_sentence(c_obj["text"])
+                        txt_c = str(c_obj.get("text") or "")
+                        is_sent = _ends_complete_sentence(txt_c) and not _has_trailing_transition_clause(txt_c)
+                        has_dangling = _has_trailing_transition_clause(txt_c)
                         gap_nxt = (flat_cues[idx_c + 1]["start"] - t_end) if (idx_c + 1 < len(flat_cues)) else 0.5
                         has_pause = gap_nxt >= 0.12
                         d_sc, _ = _nearest_shot_dist(t_end)
                         near_shot = d_sc <= 0.65
-                        if (is_sent or has_pause) and near_shot:
-                            tier = 0  # Hạng 1: Vừa ngắt câu VỪA đúng vùng chuyển cảnh!
+                        if is_sent and near_shot:
+                            tier = 0  # Hạng 1: Vừa kết trọn câu (. ? !) VỪA đúng vùng chuyển cảnh!
                         elif is_sent:
-                            tier = 1  # Hạng 2: Hết trọn câu (. ? !)
-                        elif near_shot:
-                            tier = 2  # Hạng 3: Trùng vùng chuyển cảnh
-                        elif has_pause:
-                            tier = 3  # Hạng 4: Có khoảng thở giữa cụm câu
+                            tier = 1  # Hạng 2: Kết trọn câu (. ? !), không dính cụm mở câu sau
+                        elif not has_dangling and near_shot and has_pause:
+                            tier = 2
+                        elif not has_dangling and has_pause:
+                            tier = 3
                         else:
-                            tier = 4
-                        return (tier, abs(t_end - ideal_t) + min(d_sc, 2.0) * 0.6)
+                            tier = 5  # Phạt nặng các cue kết lửng bằng dấu phẩy ('By Tuesday,', 'At school,')
+                        penalty = 25.0 if has_dangling else 0.0
+                        return (tier, abs(t_end - ideal_t) + min(d_sc, 2.0) * 0.6 + penalty)
 
                     left_i, left_c = min(cand_pool, key=_score_cut_out)
-                    cut_out = round(left_c["end"], 3)
-                    # If a real shot cut sits strictly inside the silence gap between left_c.end and next_cue.start,
-                    # snap cut_out right onto that exact scene-cut frame (0 sliced words + 0 jump-cut jolt!)
-                    nxt_start_lim = flat_cues[left_i + 1]["start"] if (left_i + 1 < len(flat_cues)) else seg_e
-                    d_sc_out, sc_out = _nearest_shot_dist(cut_out)
-                    if sc_out is not None and (cut_out - 0.02) <= sc_out <= (nxt_start_lim - 0.03):
-                        cut_out = round(sc_out, 3)
+                    raw_left_end = float(left_c["end"])
+                    nxt_start_lim = float(flat_cues[left_i + 1]["start"]) if (left_i + 1 < len(flat_cues)) else seg_e
                     left_idx = left_c["atom_idx"]
 
                     next_cues = [
                         c for c in flat_cues[left_i + 1 :]
-                        if c["start"] >= cut_out - 0.05
+                        if c["start"] >= raw_left_end - 0.05
                         and c["start"] <= seg_e - min_subblock_src_sec * 0.65
                     ]
                     if next_cues:
-                        # Clean split right at the immediate next complete sentence (NO mechanical 2-3s code auto-skip!)
                         right_c = next_cues[0]
-                        cut_in = round(max(cut_out, right_c["start"]), 3)
-                        # Snap cut_in slightly back to a real shot cut if it lies cleanly in the silence right before right_c.start
-                        d_sc_in, sc_in = _nearest_shot_dist(cut_in)
-                        if sc_in is not None and max(cut_out, cut_in - 0.35) <= sc_in <= cut_in:
-                            cut_in = round(sc_in, 3)
+                        raw_right_start = max(raw_left_end, float(right_c["start"]))
+                        breath_span = raw_right_start - raw_left_end
+                        # Seamless Mid-Breath Split: keep 100% of natural breath (cut_out == cut_in at shot_cut or breath midpoint)
+                        # so zero words & zero breath pauses are lost while still splitting into <=20s variable-speed clips!
+                        if 0.0 <= breath_span <= 2.5:
+                            d_sc_b, sc_b = _nearest_shot_dist(0.5 * (raw_left_end + raw_right_start))
+                            if sc_b is not None and (raw_left_end - 0.02) <= sc_b <= (raw_right_start + 0.02):
+                                seam_t = round(sc_b, 3)
+                            else:
+                                seam_t = round(0.5 * (raw_left_end + raw_right_start), 3)
+                            cut_out = seam_t
+                            cut_in = seam_t
+                        else:
+                            cut_out = round(raw_left_end, 3)
+                            cut_in = round(raw_right_start, 3)
                         right_idx = right_c["atom_idx"]
                         if cut_out > cur_s + 3.0 and seg_e - cut_in >= 3.0:
                             chosen_cut = (cut_out, cut_in, left_idx, right_idx)
@@ -1290,9 +1344,7 @@ def enforce_anti_strike_breathing_gaps(
                     ]
                     if sc_pool:
                         cut_out = round(min(sc_pool, key=lambda t: abs(t - ideal_t)), 3)
-                        cut_in = round(min(seg_e - min_subblock_src_sec * 0.7, cut_out + min_skip_gap_sec), 3)
-                        if cut_in <= cut_out:
-                            cut_in = cut_out
+                        cut_in = cut_out  # Seamless split at shot_cut — never punch artificial visual holes!
                         chosen_cut = (cut_out, cut_in, cur_atom_s, cur_atom_s)
 
             if chosen_cut is None:
@@ -2117,10 +2169,12 @@ class SmartCondensePlanner:
                 f"      • Mở đoạn: {first_txt}\n"
                 f"      • Kết đoạn: {last_txt}"
             )
-            if s_dur > 23.0:
-                auto_flags.append(
-                    f"Đoạn #{idx} đang quá dài ({s_dur:.1f}s nguồn liền mạch > 23s — nguy cơ gậy bản quyền TikTok/YouTube!) — hãy tách làm các nhịp 14s–21s bằng cách bỏ qua ~3s–5s câu đệm/cảm thán/chào hỏi phụ ở giữa mà không mất ý chính."
-                )
+            if idx >= 2 and seg.get("role") != "hook_flash" and resolved_segs[idx - 2].get("role") != "hook_flash":
+                micro_gap = seg["src_start"] - resolved_segs[idx - 2]["src_end"]
+                if 0.8 <= micro_gap < 7.5 and seg["start_idx"] > resolved_segs[idx - 2]["end_idx"] + 1:
+                    auto_flags.append(
+                        f"Khe cắt nhỏ {micro_gap:.1f}s trước đoạn #{idx} có nguy cơ làm vụn nhịp kể — hãy nối liền nếu câu bị bỏ là câu dẫn/phản ứng hay, hoặc chỉ cắt bỏ nguyên mảng cảnh phụ >= 12s."
+                    )
 
         # Omitted gaps >= 5.0s (lowered from 12.0s so 5-11s state-change actions & causal setup beats are ALWAYS audited!)
         lines.append("\nCÁC KHOẢNG ĐANG BỊ CẮT BỎ (>= 5.0s — kiểm tra xem có cắt mất hành động đổi trạng thái nhân vật, cầu nối nhân quả setup→payoff hay MÀN KẾT CỤC cuối video không):")
@@ -2239,9 +2293,9 @@ class SmartCondensePlanner:
             "3. BẢO TOÀN BẰNG CHỨNG TỐI THIỂU CHO ĐỔI TRẠNG THÁI & NHÂN QUẢ (`keep(payoff) => covered(setup)`): "
             "Không giữ cảnh di chuyển thừa thãi, NHƯNG: (a) nếu qua một khe ngắn mà nhân vật đổi hẳn trạng thái vật lý hoặc tạo pha quyết định (ví dụ tỉnh → ngất/ngủ, ra đòn/ghi điểm, mở vật thể then chốt — kể cả khi chỉ là `[KHOẢNG KHÔNG THOẠI / HÀNH ĐỘNG]` ít chữ), hãy giữ nhịp hành động ngắn đó; "
             "(b) nếu phần kết/giải thích phía sau nhắc trực tiếp tới một hành động thực địa đã làm trước đó ('khi kiểm tra...', 'nhờ lấy thứ đó...'), hãy giữ cầu nối tối thiểu cho thấy hành động đó đã diễn ra.\n"
-            "4. NHỊP CẮT CHỐNG GẬY BẢN QUYỀN MÀ KHÔNG MẤT NGHĨA (`~12s–21s` chạy → cách khoảng trắng `~3s–5s` → nối tiếp): "
-            "TUYỆT ĐỐI KHÔNG ôm nguyên một tảng dài 40s–100s liên tục (dễ ăn gậy bản quyền TikTok/YouTube) và cũng KHÔNG băm vụn 3s–4s loạn mắt! "
-            "Khi gặp trường đoạn đối thoại/cao trào dài, hãy giữ mỗi nhịp `12s–21s` nguồn rồi chủ động nhảy qua `~3s–5s` câu cảm thán lặp, chào hỏi xã giao hoặc khoảng nghỉ phụ để tạo khoảng trắng lách bản quyền nhưng người xem vẫn hiểu 100% mạch truyện!\n"
+            "4. ƯU TIÊN MẢNG DÀI LIỀN MẠCH (35s–90s/CHƯƠNG) — CẤM NHẢY CÓC VỤN & CẤM RỈA LỖ NHỎ: "
+            "Hãy giữ LIỀN MẠCH trọn vẹn từng phân cảnh hay thành ít chương dài (khoảng 8–15 chương mượt mà cho video 15–45 phút, mỗi chương 35s–90s — hệ thống hậu kỳ sẽ tự chẻ êm `< 20s` không sụt tiếng và không mất khung hình!). "
+            "Khi cần rút gọn thời lượng, hãy mạnh dạn CẮT BỎ NGUYÊN MẢNG cảnh phụ / thao tác lặp / đoạn đệm dài `>= 15–20s`; TUYỆT ĐỐI KHÔNG cắt nhảy cóc 25–30 mẩu ngắn 15–20s rời rạc và KHÔNG khoét lỗ nhỏ 3s–12s ở giữa cùng một cảnh đang cuốn!\n"
             "5. MỐI NỐI TỰ HIỂU & SẠCH PREVIEW CUỐI TẬP (`Zero Orphan Context & Zero Preview Leak`): Câu đầu mỗi đoạn (`start_atom`) phải rõ chủ ngữ/ngữ cảnh; câu cuối (`end_atom`) phải khép trọn câu. Với Anime/Phim bộ, CẮT DỨT KHOÁT ngay tại câu kết thúc câu chuyện chính (như cảnh hoàng hôn kết tập), TUYỆT ĐỐI KHÔNG lấy đoạn ngoại truyện/nhân vật lạ của phần Giới thiệu tập sau nằm ngay trước câu 'Tập tiếp theo'!\n"
             "6. CẮT THEO BEAT GIÁ TRỊ MỚI & CHỐNG DỒN CỤC (PHỔ QUÁT MỌI THỂ LOẠI): Mỗi đoạn giữ lại PHẢI đóng góp 1 bước tiến mới (bối cảnh, trở ngại, bước ngoặt, cao trào hoặc kết quả) — CẤM ôm nguyên 70%–85% liên tục của bất kỳ vùng 2–6 phút nào (đặc biệt là đoạn cuối!) chỉ vì lười cắt phần chờ đợi/giải thích lặp/phản ứng trùng ý. Hãy bảo vệ trọn vẹn khoảnh khắc đỉnh cảm xúc nhất, nhưng gọt gọn phần râu ria xung quanh để toàn bộ video cô đặc, hấp dẫn và không bị đánh lỗi tái sử dụng nguyên đoạn!\n"
             "Chỉ trả về JSON hợp lệ dùng đúng mã `a_XXXX` trong danh sách."
@@ -2337,13 +2391,18 @@ class SmartCondensePlanner:
                 f"{variant_prompt_block}{blueprint_block}\n"
                 f"TOÀN BỘ TIMELINE TỪ ĐẦU ĐẾN CUỐI VIDEO ({len(timeline_atoms)} đơn vị `a_0001..{timeline_atoms[-1]['atom_id']}`):\n"
                 f"{timeline_txt}\n\n"
-                "Hãy chọn danh sách các đoạn giữ lại (`segments`) theo thứ tự thời gian sao cho tổng thời lượng nguồn giữ lại xấp xỉ "
-                f"**{target_src_sec:.1f}s** (±8%), câu chuyện mạch lạc, gọt sạch phần rườm rà/OP/ED/preview, và BẮT BUỘC giữ trọn màn kết án/giải quyết cuối cùng!\n"
-                "TRẢ VỀ JSON:\n"
+                "Hãy chọn danh sách các đoạn giữ lại (`segments`) sao cho tổng thời lượng nguồn giữ lại xấp xỉ "
+                f"**{target_src_sec:.1f}s** (±8%), giữ liền khối các cảnh đinh (chỉ bỏ nguyên mảng cảnh phụ >= 12s, cấm rỉa vụn câu lẻ 3-6s!), gọt sạch phần rườm rà/OP/ED/preview, và BẮT BUỘC giữ trọn màn kết án/giải quyết cuối cùng!\n"
+                + (
+                    "⚡ LƯU Ý FLASH-FORWARD BẮT BUỘC: Đoạn đầu tiên `segments[0]` PHẢI có `\"role\": \"hook_flash\"` (dài ~7–13s, nhặt 1 khoảnh khắc kịch tính/cao trào nhất ở giữa hoặc gần cuối video nhưng không lộ kết cục), sau đó từ `segments[1]` trở đi mới chạy theo thứ tự thời gian từ đầu!\n"
+                    if strat.get("key") == "flash_forward_hook"
+                    else ""
+                )
+                + "TRẢ VỀ JSON:\n"
                 "{\n"
                 '  "condensed_title": "Tiêu đề hấp dẫn cho bản rút gọn",\n'
                 '  "segments": [\n'
-                '    {"start_atom": "a_0005", "end_atom": "a_0018", "role": "setup | core_scene | climax_scene | resolution", "summary": "Tóm tắt ngắn ý chính đoạn này"}\n'
+                '    {"start_atom": "a_0005", "end_atom": "a_0018", "role": "hook_flash | setup | core_scene | climax_scene | resolution", "summary": "Tóm tắt ngắn ý chính đoạn này"}\n'
                 "  ]\n"
                 "}"
             )
@@ -2397,18 +2456,28 @@ class SmartCondensePlanner:
                 pos = end_pos - overlap_atoms
                 w_num += 1
 
-        # Preserve leading Flash-Forward hook segment (role == 'hook_flash') at position #0 whenever chosen by Blueprint/Director
-        flash_hook_resolved: list[dict[str, Any]] = []
-        body_raw_segments = raw_segments
-        if (
-            raw_segments
-            and str(raw_segments[0].get("role") or "").strip().lower() in ("hook_flash", "flash_forward", "hook")
-        ):
-            fh = resolve_ai_atom_segments([raw_segments[0]], timeline_atoms, dur, target_src_budget=None)
-            if fh:
-                fh[0]["role"] = "hook_flash"
-                flash_hook_resolved = fh[:1]
-                body_raw_segments = raw_segments[1:]
+        # Preserve leading Flash-Forward hook segment at position #0 whenever chosen by Blueprint/Director
+        def _extract_leading_flash_hook(seg_items: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+            if not seg_items:
+                return [], seg_items
+            first_role = str(seg_items[0].get("role") or "").strip().lower()
+            is_explicit_hook = first_role in ("hook_flash", "flash_forward", "hook")
+            is_temporal_flash = False
+            if not is_explicit_hook and len(seg_items) >= 2:
+                fh_probe = resolve_ai_atom_segments([seg_items[0]], timeline_atoms, dur, target_src_budget=None)
+                s2_probe = resolve_ai_atom_segments([seg_items[1]], timeline_atoms, dur, target_src_budget=None)
+                if fh_probe and s2_probe:
+                    fh_d = fh_probe[0]["src_end"] - fh_probe[0]["src_start"]
+                    if fh_probe[0]["src_start"] >= 35.0 and fh_d <= 22.0 and fh_probe[0]["src_start"] > s2_probe[0]["src_start"] + 20.0:
+                        is_temporal_flash = True
+            if is_explicit_hook or is_temporal_flash:
+                fh = resolve_ai_atom_segments([seg_items[0]], timeline_atoms, dur, target_src_budget=None)
+                if fh:
+                    fh[0]["role"] = "hook_flash"
+                    return fh[:1], seg_items[1:]
+            return [], seg_items
+
+        flash_hook_resolved, body_raw_segments = _extract_leading_flash_hook(raw_segments)
 
         resolved = resolve_ai_atom_segments(
             body_raw_segments,
@@ -2419,27 +2488,13 @@ class SmartCondensePlanner:
         if flash_hook_resolved:
             resolved = flash_hook_resolved + resolved
 
-        # Pre-Critic Cleanup & <=20s Sentence/Shot Splitting:
-        # Run trim_tail + enforce_anti_strike_breathing_gaps BEFORE Pass 2 Critic so the Critic audits
-        # the ACTUAL final <=20s cut timeline (checking continuity, complete sentences & exact duration!).
+        # Pre-Critic Cleanup (DO NOT split <=20s yet so Critic sees clean narrative chapters without 18s sub-chunks!)
         if resolved:
             resolved = trim_tail_episode_preview(
                 resolved,
                 timeline_atoms,
                 duration_sec=dur,
                 shot_catalog=shot_catalog,
-            )
-            resolved = enforce_anti_strike_breathing_gaps(
-                resolved,
-                timeline_atoms,
-                duration_sec=dur,
-                shot_catalog=shot_catalog,
-                target_chunk_src_sec=18.0,
-                max_chunk_src_sec=20.0,
-                min_skip_gap_sec=2.8,
-                max_skip_gap_sec=4.5,
-                min_subblock_src_sec=8.0,
-                run_index=run_index,
             )
 
         # Pass 2: Always-on AI Editorial Critic & Refiner (audits the ACTUAL <=20s cut timeline!)
@@ -2462,7 +2517,7 @@ class SmartCondensePlanner:
                     "(a) Nếu qua một khe cắt mà nhân vật bỗng đổi trạng thái đột ngột (ví dụ đang tỉnh táo bỗng đã gục ngủ/ngất, hoặc bỗng xuất hiện kết quả pha bóng/đòn đánh mà mất pha ra đòn ngắn ở giữa), hãy khôi phục atom hành động nối đó; "
                     "(b) Nếu ở phần giải thích cuối video nhân vật nhắc tới một việc đã làm trước đó ('khi kiểm tra...', 'lúc ra ngoài xem...'), hãy khôi phục cầu nối ngắn nhất chứng minh việc đó đã diễn ra (NHƯNG KHÔNG khôi phục câu nói vấp, lặp ý hay cảnh đi lại vô nghĩa!).\n"
                     "3. HẪNG NGỮ CẢNH / DÍNH TỪ MỞ CÂU Ở MỐI NỐI: Kiểm tra từng đoạn `#1..#K` xem `Mở đoạn` có bắt đầu bằng câu đáp lửng/đại từ mồ côi không, hoặc `Kết đoạn` có bị thừa từ mở lời câu sau ('Ơ,', 'À,') không.\n"
-                    "4. CHỐNG TẢNG DÀI ĂN GẬY BẢN QUYỀN (`<= 23s` nguồn/đoạn) & CHẶN PREVIEW TẬP SAU: Nếu có đoạn dài > 23s nguồn liền mạch, hãy tách thành các nhịp 14s–21s bằng cách bỏ qua ~3s–5s câu cảm thán/chào hỏi/lặp ý ở giữa mà không mất nội dung. Kiểm tra đoạn cuối cùng để gọt sạch mọi cảnh ngoại truyện Giới thiệu tập sau!\n"
+                    "4. GIỮ LIỀN KHỐI CẢNH ĐINH & SẠCH PREVIEW TẬP SAU: Hàn liền mọi khe cắt vụn `< 7.5s` nếu câu bị bỏ là câu dẫn/phản ứng cảm xúc (chỉ cắt bỏ nguyên mảng cảnh phụ/dài dòng `>= 12s`). Nếu đoạn đầu tiên đang là `hook_flash` (Flash-Forward mở màn), BẮT BUỘC giữ nguyên nó ở vị trí đầu tiên `segments[0]`. Kiểm tra đoạn cuối cùng để gọt sạch mọi cảnh ngoại truyện Giới thiệu tập sau!\n"
                     "5. CÂN BẰNG THỜI LƯỢNG: Giữ tổng thời lượng về sát `target_src_sec` (±10%) bằng cách gọt thoại lặp/bảng liệt kê phụ trước tiên — KHÔNG BAO GIỜ cắt đứt chuỗi cao trào quyết định hoặc đoạn kết để ép giây!\n"
                     'Nếu bản dựng đã hoàn hảo cả 5 tiêu chí trên và lệch thời lượng <= 10%, trả về `{"approved": true, "segments": []}`. Ngược lại trả về `{"approved": false, "notes": "tóm tắt chỗ vừa tinh chỉnh", "segments": [{"start_atom": "a_...", "end_atom": "a_...", "role": "...", "summary": "..."}]}` đầy đủ từ đầu đến cuối!'
                 )
@@ -2486,14 +2541,17 @@ class SmartCondensePlanner:
                             break
                         rev_list = [x for x in (crit_res.get("segments") or []) if isinstance(x, dict)]
                         if rev_list:
+                            crit_fh, crit_body = _extract_leading_flash_hook(rev_list)
+                            active_fh = crit_fh or flash_hook_resolved
                             cand_resolved = resolve_ai_atom_segments(
-                                rev_list,
+                                crit_body,
                                 timeline_atoms,
                                 dur,
-                                target_src_budget=target_src_sec,
+                                target_src_budget=max(5.0, target_src_sec - sum(x["src_end"] - x["src_start"] for x in active_fh)),
                             )
                             if cand_resolved:
-                                resolved = cand_resolved
+                                flash_hook_resolved = active_fh
+                                resolved = (active_fh + cand_resolved) if active_fh else cand_resolved
                                 note_s = str(crit_res.get("notes") or "").strip()
                                 logger.info(
                                     "✨ [AI Biên Tập Tinh Chỉnh Vòng %d] Cập nhật → %d đoạn (%.1fs nguồn): %s",
@@ -2520,11 +2578,11 @@ class SmartCondensePlanner:
                 timeline_atoms,
                 duration_sec=dur,
                 shot_catalog=shot_catalog,
-                target_chunk_src_sec=18.0,
+                target_chunk_src_sec=19.0,
                 max_chunk_src_sec=20.0,
                 min_skip_gap_sec=2.8,
                 max_skip_gap_sec=4.5,
-                min_subblock_src_sec=8.0,
+                min_subblock_src_sec=11.0,
                 run_index=run_index,
             )
             resolved = apply_safe_final_tail_pad(

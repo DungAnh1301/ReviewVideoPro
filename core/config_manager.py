@@ -21,6 +21,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "default_language": "vi",
     "default_target_duration_sec": 180,
     "ai_backend": "agy",  # agy | codex | gemini | openai
+    "ai_fallback_mode": "auto",  # auto = preflight + tự chuyển AI dự phòng theo job | strict = chỉ dùng AI đã chọn
     "agy_preferred_model": "auto:hydrogen",
     "gemini_api_key": "",
     "gemini_model": "gemini-2.5-flash",

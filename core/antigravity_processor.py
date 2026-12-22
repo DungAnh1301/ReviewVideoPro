@@ -382,7 +382,8 @@ class AntigravityProcessor:
             return exe
 
     @classmethod
-    def analyze_prompt(cls, system_prompt: str, user_prompt: str, job_dir: str = "", prefer_tier: str = "") -> str:
+    def analyze_prompt(cls, system_prompt: str, user_prompt: str, job_dir: str = "", prefer_tier: str = "",
+                       max_attempts: int | None = None) -> str:
         """Thực thi prompt văn bản thuần qua Antigravity CLI (cho Countdown, kịch bản batch, text summarization)."""
         exe = cls.ensure_installed()
         if not job_dir:
@@ -402,7 +403,7 @@ class AntigravityProcessor:
             "Read antigravity_request.txt in the current directory. Follow all instructions in the request file and return ONLY the required JSON immediately."
         )
         candidate_profiles = cls.get_candidate_profiles(prefer_tier=prefer_tier)
-        max_retries = max(3, len(candidate_profiles))
+        max_retries = max(1, int(max_attempts)) if max_attempts is not None else max(3, len(candidate_profiles))
         last_error = None
         for attempt in range(1, max_retries + 1):
             prof = candidate_profiles[(attempt - 1) % len(candidate_profiles)]
@@ -479,14 +480,15 @@ class AntigravityProcessor:
 
     @classmethod
     def analyze_local_video(cls, system_prompt: str, user_prompt: str,
-                            job_dir: str, video_path: str = "") -> str:
+                            job_dir: str, video_path: str = "",
+                            max_attempts: int | None = None) -> str:
         exe = cls.ensure_installed()
         job_dir = os.path.abspath(job_dir or tempfile.gettempdir())
 
         # Nếu không có video_path hoặc file không tồn tại: tự động chạy chế độ phân tích prompt thuần
         if not video_path or not os.path.isfile(video_path):
             logger.info("ℹ️ [ANTIGRAVITY] Không có video proxy local, chuyển sang phân tích prompt nội dung...")
-            return cls.analyze_prompt(system_prompt, user_prompt, job_dir)
+            return cls.analyze_prompt(system_prompt, user_prompt, job_dir, max_attempts=max_attempts)
 
         video_path = os.path.abspath(video_path)
         if os.path.commonpath([job_dir, video_path]) != job_dir:
@@ -583,7 +585,7 @@ class AntigravityProcessor:
                 sampled_frame_count, candidate_profiles[0]["label"]
             )
 
-        max_retries = max(5, len(candidate_profiles))
+        max_retries = max(1, int(max_attempts)) if max_attempts is not None else max(5, len(candidate_profiles))
         last_error = None
         for attempt in range(1, max_retries + 1):
             prof = candidate_profiles[(attempt - 1) % len(candidate_profiles)]

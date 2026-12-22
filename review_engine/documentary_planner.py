@@ -241,9 +241,55 @@ class DocumentaryPlanner:
             if txt:
                 cue_lines.append(f"{t0:.1f}-{t1:.1f}s: {txt}")
 
+        # Extract genre, archetype & tone from Pass 0.5 + Pass 1 so Documentary 50/50 adapts to the true content type!
+        prof = comprehension.get("content_profile") if isinstance(comprehension.get("content_profile"), dict) else {}
+        sb = comprehension.get("story_bible") if isinstance(comprehension.get("story_bible"), dict) else {}
+        det_genre = str(prof.get("detected_genre") or "General").strip()
+        sub_genre = str(prof.get("sub_genre") or "").strip()
+        story_arch = str(sb.get("story_archetype") or prof.get("story_archetype") or "storytelling_doc").strip().lower()
+        rec_tone = str(prof.get("recommended_tone") or "engaging, natural, insightful").strip()
+        humor_ok = bool(prof.get("humor_allowed", True))
+        core_premise = str(
+            sb.get("core_premise")
+            or prof.get("core_premise")
+            or comprehension.get("story_summary")
+            or comprehension.get("summary")
+            or ""
+        ).strip()[:600]
+        curiosity_q = str(sb.get("central_curiosity_question") or "").strip()[:240]
+
+        arch_style_map = {
+            "action_drama": (
+                "ARCHETYPE = REAL-LIFE ACTION / DRAMA (Explore With Us / High-Stakes Situational Doc): "
+                "Frame real tension, motives, and turning points right before each real soundbite hits; let the original confrontation/action speak for itself."
+            ),
+            "explainer_guide": (
+                "ARCHETYPE = INVESTIGATIVE EXPLAINER (Johnny Harris / Veritasium style): "
+                "Lead with the central curiosity question, unpack the surprising mechanism or insight clearly, and use original soundbites as concrete proof—never force fake interpersonal drama."
+            ),
+            "commentary_review": (
+                "ARCHETYPE = CREATOR COMMENTARY / CASE STUDY (SunnyV2 / Witty Analyst style): "
+                "Deliver sharp perspective, irony, and human observation grounded directly in the real clips and quotes."
+            ),
+            "storytelling_doc": (
+                "ARCHETYPE = CHARACTER & JOURNEY DOCUMENTARY (MagnatesMedia / Human Story style): "
+                "Follow the human arc, emotional stakes, and craft/transformation smoothly across chapters."
+            ),
+        }
+        arch_directive = arch_style_map.get(story_arch, arch_style_map["storytelling_doc"])
+        tone_directive = (
+            f"TONE & HUMOR GATE: Match `{rec_tone}` (Genre: `{det_genre}{' / ' + sub_genre if sub_genre else ''}`). "
+            + (
+                "Light observational wit grounded strictly in visible/audible facts is welcome—NEVER invent fictional off-screen stories."
+                if humor_ok
+                else "STRICT SERIOUS TONE (`humor_allowed=false`): Do NOT use jokes, sarcasm, or playful banter; keep respectful, gripping documentary gravity."
+            )
+        )
+
         sys_prompt = (
-            "You are an elite YouTube Mini-Documentary & Storytelling Director (in the style of MagnatesMedia, "
-            "SunnyV2, Explore With Us, and Johnny Harris).\n"
+            "You are an elite YouTube Mini-Documentary & Storytelling Director.\n"
+            f"- {arch_directive}\n"
+            f"- {tone_directive}\n"
             "Your job is to build a CALM, COHESIVE 50/50 DOCUMENTARY SCRIPT with FEWER, LONGER CHAPTERS (NEVER choppy back-and-forth every 8 seconds!):\n"
             "  1) `soundbite` (ORIGINAL AUDIO + synced video, 12–20 seconds each — except the 4–7s Cold Open Hook): "
             "let the viewer stay inside each real moment long enough to feel the emotion, dialogue, or action naturally.\n"
@@ -263,7 +309,9 @@ class DocumentaryPlanner:
         usr_prompt = (
             f"VIDEO DURATION: {total_src_dur:.1f}s | TARGET OUTPUT: ~{eff_target:.0f}s "
             f"(~{target_narr_sec:.0f}s narrator + ~{target_sb_sec:.0f}s original soundbites)\n"
-            f"STORY SUMMARY: {str(comprehension.get('story_summary') or comprehension.get('summary') or '')[:500]}\n\n"
+            f"CONTENT PROFILE: genre={det_genre} | archetype={story_arch} | tone={rec_tone} | humor_allowed={humor_ok}\n"
+            + (f"CENTRAL CURIOSITY QUESTION: {curiosity_q}\n" if curiosity_q else "")
+            + f"STORY PREMISE: {core_premise}\n\n"
             "VISUAL SCENE GROUPS:\n" + "\n".join(group_lines[:30]) + "\n\n"
             "ORIGINAL TRANSCRIPT HIGHLIGHTS (with timestamps in seconds):\n"
             + ("\n".join(cue_lines[:65]) if cue_lines else "(Mostly visual/action audio — pick dramatic sound/action moments from scene groups)")

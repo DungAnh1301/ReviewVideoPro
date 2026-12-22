@@ -142,8 +142,10 @@ class CondenseRenderer:
         mirror: bool = False,
         zoom: float = 1.0,
         source_gain_db: float = 0.0,
+        fade_in: bool = True,
+        fade_out: bool = True,
     ) -> None:
-        """Render a single long continuous block at 1.0x with embedded original audio & 25ms micro-fades."""
+        """Render a single continuous block at 1.0x with embedded original audio (micro-fades ONLY at real jump cuts!)."""
         dur = max(0.5, blk.src_end - blk.src_start)
         vf = self.base_editor._build_canvas_filter(
             zoom=float(zoom or 1.0),
@@ -156,8 +158,10 @@ class CondenseRenderer:
         af_parts = ["aresample=48000"]
         if abs(source_gain_db) >= 0.3:
             af_parts.append(f"volume={source_gain_db:.2f}dB")
-        af_parts.append(f"afade=t=in:st=0:d={fade_d:.3f}")
-        af_parts.append(f"afade=t=out:st={fade_out_st:.3f}:d={fade_d:.3f}")
+        if fade_in:
+            af_parts.append(f"afade=t=in:st=0:d={fade_d:.3f}")
+        if fade_out:
+            af_parts.append(f"afade=t=out:st={fade_out_st:.3f}:d={fade_d:.3f}")
         af_parts.append("alimiter=limit=0.92:level=disabled")
         af_chain = ",".join(af_parts)
 
@@ -190,8 +194,7 @@ class CondenseRenderer:
                 cmd_silent += ["-filter_complex", f"[0:v]{vf}[vout]", "-map", "[vout]", "-map", "1:a:0"]
             else:
                 cmd_silent += ["-vf", vf, "-map", "0:v:0", "-map", "1:a:0"]
-            cmd_silent += [
-                "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
+            cmd_silent += self.base_editor._encoder_args() + [
                 "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k",
                 "-shortest",
                 str(out_mp4),
@@ -382,43 +385,78 @@ class CondenseRenderer:
                     )
 
         prev_blk: SelectedBlock | None = None
+        prev_mirror: bool = False
+        prev_zoom: float = 1.0
+        prev_speed: float = eff_speed
         punch_in_toggle = False
-        for blk in plan.blocks:
+        n_blks = len(plan.blocks)
+        for b_i, blk in enumerate(plan.blocks):
             blk_mp4 = seg_dir / f"condense_block_{blk.block_index:03d}.mp4"
             wm_veto = watermark_veto_by_src.get(blk.source_video, False)
-            want_mirror = bool(
-                self.base_editor.random_mirror
-                and (not wm_veto)
-                and (self.base_editor.rng.random() < 0.30)
-            )
-            seg_text_veto = (
-                BeatLockedEditor.segment_has_visible_text(blk.source_video, blk.src_start, blk.src_end)
-                if want_mirror
-                else False
-            )
-            blk_mirror = bool(want_mirror and not seg_text_veto)
-            # Subtle 1.00x <-> 1.04x camera punch-in across ~3s breathing skips (smooths jump cuts & breaks visual fingerprint!)
-            if (
+            next_blk = plan.blocks[b_i + 1] if (b_i + 1) < n_blks else None
+            is_seamless_from_prev = bool(
                 prev_blk is not None
                 and prev_blk.source_video == blk.source_video
-                and 1.5 <= (blk.src_start - prev_blk.src_end) <= 9.5
-            ):
-                punch_in_toggle = not punch_in_toggle
+                and abs(blk.src_start - prev_blk.src_end) <= 0.08
+            )
+            is_seamless_to_next = bool(
+                next_blk is not None
+                and next_blk.source_video == blk.source_video
+                and abs(next_blk.src_start - blk.src_end) <= 0.08
+            )
+
+            if is_seamless_from_prev:
+                # Inside a continuous narrative arc (<20s seamless split): NEVER flip mirror or jump zoom mid-scene!
+                blk_mirror = prev_mirror
+                blk_zoom = prev_zoom
             else:
-                punch_in_toggle = False
-            blk_zoom = 1.04 if (punch_in_toggle or seg_text_veto or (wm_veto and self.base_editor.random_mirror and blk.block_index % 2 == 0)) else 1.0
+                want_mirror = bool(
+                    self.base_editor.random_mirror
+                    and (not wm_veto)
+                    and (self.base_editor.rng.random() < 0.30)
+                )
+                seg_text_veto = (
+                    BeatLockedEditor.segment_has_visible_text(blk.source_video, blk.src_start, blk.src_end)
+                    if want_mirror
+                    else False
+                )
+                blk_mirror = bool(want_mirror and not seg_text_veto)
+                # Subtle 1.00x <-> 1.04x camera punch-in ONLY across real jump cuts (smooths jump cuts & breaks visual fingerprint!)
+                if (
+                    prev_blk is not None
+                    and prev_blk.source_video == blk.source_video
+                    and 0.5 <= (blk.src_start - prev_blk.src_end) <= 20.0
+                ):
+                    punch_in_toggle = not punch_in_toggle
+                else:
+                    punch_in_toggle = False
+                blk_zoom = 1.04 if (punch_in_toggle or seg_text_veto or (wm_veto and self.base_editor.random_mirror and blk.block_index % 2 == 0)) else 1.0
+
             self._render_condense_block(
                 blk=blk,
                 out_mp4=blk_mp4,
                 mirror=blk_mirror,
                 zoom=blk_zoom,
                 source_gain_db=gain_by_src.get(blk.source_video, 0.0),
+                fade_in=not is_seamless_from_prev,
+                fade_out=not is_seamless_to_next,
             )
             prev_blk = blk
+            prev_mirror = blk_mirror
+            prev_zoom = blk_zoom
             real_1x_dur = probe_audio_duration(blk_mp4) or blk.src_duration_sec
-            # Randomize speed ±8% around user setting per cut clip (e.g. 1.20x -> 1.10x..1.30x)
-            # to break TikTok audio/timing fingerprint while keeping subtitles & CapCut 100% synced!
-            blk_speed = round(max(0.85, min(1.50, eff_speed * random.uniform(0.92, 1.08))), 2)
+            # Smooth micro-speed drift (±2.5%) across seamless splits so voice NEVER lurches mid-sentence,
+            # while real chapter jump cuts get full ±6% variation for Content-ID timing safety!
+            spd_lo = max(0.85, eff_speed * 0.94)
+            spd_hi = min(1.50, eff_speed * 1.06)
+            if is_seamless_from_prev:
+                drift = random.uniform(-0.025, 0.025)
+                if abs(drift) < 0.01:
+                    drift = 0.015 if prev_speed <= eff_speed else -0.015
+                blk_speed = round(max(spd_lo, min(spd_hi, prev_speed + drift)), 2)
+            else:
+                blk_speed = round(max(spd_lo, min(spd_hi, eff_speed * random.uniform(0.94, 1.06))), 2)
+            prev_speed = blk_speed
             real_out_dur = round(real_1x_dur / blk_speed, 3)
             real_block_out_durs[blk.block_index] = real_out_dur
 

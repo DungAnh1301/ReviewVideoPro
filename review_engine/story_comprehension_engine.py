@@ -674,7 +674,7 @@ YÊU CẦU BẮT BUỘC:
   * **7–8 điểm (TIER A — Rất hay):** Hành động chính rõ nét, xung đột căng thẳng, thao tác kỹ thuật đẹp mắt.
   * **3–5 điểm (TIER B — Nối mạch / Bình thường):** Cảnh đứng nói chuyện, đi lại, chuẩn bị, chờ đợi — TUYỆT ĐỐI không cho điểm cao!
 - `best_hook_shot_ids`: BẮT BUỘC chọn **4–6 mã shot TIER S (9–10 điểm) TÁO BẠO, GÂY TÒ MÒ MẠNH & HÚT MẮT NHẤT** toàn video — **ƯU TIÊN SỐ 1** cho các khung hình có độ tò mò thị giác cao nhất (ví dụ: vị trí nhạy cảm/khó/hiếm gặp như xăm/xỏ gần eo/thắt lưng/hông/kéo áo chuẩn bị thao tác, khoảnh khắc kim/máy chạm da, biểu cảm giật mình/căng thẳng/đỏ mặt/nhăn mặt cực rõ, pha bẻ khớp hoặc cú lật ngoạn mục nhất!). **CẤM TUYỆT ĐỐI** đưa cảnh người ngồi bàn nói chuyện, cảnh dụng cụ vô hồn, cảnh tay đeo găng đơn điệu hay cảnh chào hỏi đầu video vào `best_hook_shot_ids`!
-- `recommended_tone` & `humor_allowed`: Phân tích kỹ sắc thái thật của video — đặt `humor_allowed: false` với chủ đề bi kịch/đau thương/kinh dị nặng/bệnh lý nhạy cảm; đặt `humor_allowed: true` với thể thao/võ thuật/drama/hài/thử thách/đời sống vui.
+- `recommended_tone` & `humor_allowed`: Phân tích kỹ sắc thái thật của video — CHỈ đặt `humor_allowed: false` khi chủ đề thực sự nhạy cảm/nghiêm túc (bi kịch, tang lễ, tai nạn nặng, tội phạm, bệnh hiểm nghèo, kinh dị nặng, tin tức/tài liệu lịch sử nghiêm trọng); BẮT BUỘC đặt `humor_allowed: true` cho mọi video ASMR, massage, cắt tóc, chăm sóc cơ thể, làm nghề/thủ công, nấu ăn, phục chế, thể thao, drama, phim giải trí và đời sống!
 - CỰC KỲ CHUẨN XÁC VỚI `unusable_shot_ids` (CHỈ RÁC THẬT): Đưa các shot có logo kênh, intro/outro, biển quảng cáo, sponsor, màn hình chữ/title card, QR code, nút Subscribe/End-screen, cảnh mờ rung nặng, hoặc cảnh bị người/vật che khuất hoàn toàn chủ thể (`visual_role: "occluded"`) vào `unusable_shot_ids`.
 - ⚠️ TUYỆT ĐỐI KHÔNG ném toàn bộ đoạn **Before / Chuẩn bị / Dán mẫu / Nguyên liệu ban đầu** của video biến hình vào `unusable_shot_ids`! Hãy giữ lại ít nhất **1–2 nhóm mốc Before đại diện** gắn nhãn `visual_role: "before_setup"` (để người xem thấy rõ màn lột xác Trước → Sau!).
 """
@@ -1207,6 +1207,8 @@ DANH SÁCH VIDEO TRONG LÔ NÀY:
 TRẢ VỀ ĐÚNG 1 JSON GỌN NHẸ:
 {{
   "content_profile": {{
+    "detected_genre": "thể loại chính xác của bộ video (cắt tóc, ASMR chăm sóc, ẩm thực, thể thao, hài, công nghệ, phim...)",
+    "story_archetype": "action_drama | storytelling_doc | explainer_guide | commentary_review",
     "source_audio_type": "movie_dialogue | narrated_video | silent_or_music",
     "narrative_mode": "multi_compilation",
     "recommended_tone": "văn phong thoải mái, tự nhiên phù hợp nhất",
@@ -1490,6 +1492,8 @@ TRẢ VỀ ĐÚNG 1 JSON GỌN NHẸ:
 
         merged_prof = dict(prof)
         merged_prof["narrative_mode"] = "multi_compilation"
+        merged_prof["detected_genre"] = str(prof.get("detected_genre") or "").strip()
+        merged_prof["story_archetype"] = str(prof.get("story_archetype") or "").strip()
         merged_prof["best_hook_shot_ids"] = merged_hooks
         merged_prof["unusable_shot_ids"] = sorted(unusable_set)
         merged_prof["core_premise"] = str(prof.get("core_premise") or "").strip() or (
