@@ -141,12 +141,14 @@ pending.replace(result)
             self.assertNotEqual(check.returncode, 0, "Expected the incomplete environment to lack PySide6")
         return executable_dir
 
-    def run_launcher(self) -> dict:
+    def run_launcher(self, *, python_dir: Path | None = None) -> dict:
         env = os.environ.copy()
         env["RVP_LAUNCH_TEST"] = "kept"
         env["PYTHONUTF8"] = "0"
         env.pop("PYTHONHOME", None)
         env.pop("PYTHONPATH", None)
+        if python_dir is not None:
+            env["PATH"] = str(python_dir) + os.pathsep + env.get("PATH", "")
         process = subprocess.run(
             [str(self.project / LAUNCHER.name)], cwd=self.other_cwd, env=env,
             capture_output=True, timeout=25, creationflags=subprocess.CREATE_NO_WINDOW,
@@ -200,8 +202,8 @@ pending.replace(result)
         self.assertEqual(Path(result["executable"]).parent, expected)
 
     def test_gui_window_visibility_is_left_to_application(self):
-        self.make_runtime()
-        result = self.run_launcher()
+        # A venv redirector replaces STARTUPINFO, so inspect a direct Python child here.
+        result = self.run_launcher(python_dir=Path(sys._base_executable).parent)
         self.assertFalse(
             result["startup_flags"] & 0x00000001 and result["show_window"] == 0,
             "Launcher must allow the GUI process to show its first window",
