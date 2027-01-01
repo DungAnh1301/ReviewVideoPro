@@ -251,8 +251,7 @@ static int launch_app(const wchar_t *python) {
     STARTUPINFOW startup = {0};
     PROCESS_INFORMATION process = {0};
     startup.cb = sizeof(startup);
-    startup.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-    startup.wShowWindow = SW_HIDE;
+    startup.dwFlags = STARTF_USESTDHANDLES;
     startup.hStdInput = null_handle;
     startup.hStdOutput = log_handle == INVALID_HANDLE_VALUE ? null_handle : log_handle;
     startup.hStdError = startup.hStdOutput;

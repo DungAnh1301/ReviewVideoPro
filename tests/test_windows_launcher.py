@@ -73,14 +73,53 @@ class NativeWindowsLauncherTests(unittest.TestCase):
         self.other_cwd.mkdir()
         shutil.copy2(LAUNCHER, self.project / LAUNCHER.name)
         (self.project / "app_gui.py").write_text(
-            "import json, os, sys\n"
-            "from pathlib import Path\n"
-            "result = Path(__file__).with_name('launch-result.json')\n"
-            "pending = result.with_suffix('.tmp')\n"
-            "pending.write_text(json.dumps(dict(pid=os.getpid(), executable=sys.executable, cwd=os.getcwd(), "
-            "argv=sys.argv, pythonutf8=os.environ.get('PYTHONUTF8'), "
-            "path=os.environ.get('PATH'), marker=os.environ.get('RVP_LAUNCH_TEST'))), encoding='utf-8')\n"
-            "pending.replace(result)\n",
+            """import ctypes
+from ctypes import wintypes
+import json
+import os
+from pathlib import Path
+import sys
+
+
+class StartupInfo(ctypes.Structure):
+    _fields_ = [
+        ('cb', wintypes.DWORD),
+        ('lpReserved', wintypes.LPWSTR),
+        ('lpDesktop', wintypes.LPWSTR),
+        ('lpTitle', wintypes.LPWSTR),
+        ('dwX', wintypes.DWORD),
+        ('dwY', wintypes.DWORD),
+        ('dwXSize', wintypes.DWORD),
+        ('dwYSize', wintypes.DWORD),
+        ('dwXCountChars', wintypes.DWORD),
+        ('dwYCountChars', wintypes.DWORD),
+        ('dwFillAttribute', wintypes.DWORD),
+        ('dwFlags', wintypes.DWORD),
+        ('wShowWindow', wintypes.WORD),
+        ('cbReserved2', wintypes.WORD),
+        ('lpReserved2', ctypes.c_void_p),
+        ('hStdInput', wintypes.HANDLE),
+        ('hStdOutput', wintypes.HANDLE),
+        ('hStdError', wintypes.HANDLE),
+    ]
+
+
+startup = StartupInfo()
+startup.cb = ctypes.sizeof(startup)
+kernel = ctypes.WinDLL('kernel32')
+kernel.GetStartupInfoW.argtypes = [ctypes.POINTER(StartupInfo)]
+kernel.GetStartupInfoW.restype = None
+kernel.GetStartupInfoW(ctypes.byref(startup))
+result = Path(__file__).with_name('launch-result.json')
+pending = result.with_suffix('.tmp')
+pending.write_text(json.dumps(dict(
+    pid=os.getpid(), executable=sys.executable, cwd=os.getcwd(), argv=sys.argv,
+    pythonutf8=os.environ.get('PYTHONUTF8'), path=os.environ.get('PATH'),
+    marker=os.environ.get('RVP_LAUNCH_TEST'), startup_flags=startup.dwFlags,
+    show_window=startup.wShowWindow,
+)), encoding='utf-8')
+pending.replace(result)
+""",
             encoding="utf-8",
         )
 
@@ -159,6 +198,14 @@ class NativeWindowsLauncherTests(unittest.TestCase):
         expected = self.make_runtime(portable=True)
         result = self.run_launcher()
         self.assertEqual(Path(result["executable"]).parent, expected)
+
+    def test_gui_window_visibility_is_left_to_application(self):
+        self.make_runtime()
+        result = self.run_launcher()
+        self.assertFalse(
+            result["startup_flags"] & 0x00000001 and result["show_window"] == 0,
+            "Launcher must allow the GUI process to show its first window",
+        )
 
 
 if __name__ == "__main__":
