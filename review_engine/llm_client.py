@@ -1,4 +1,4 @@
-"""Unified LLM / Vision CLI client (Antigravity CLI primary, Gemini/OpenAI fallback).
+"""LLM and vision client using the active GUI selection and per-video fallback.
 
 Supports per-pass model tiering (`prefer_tier="high"` for short creative editorial
 planning, `prefer_tier="low"` for multimodal shot-sheet analysis and long JSON
@@ -18,19 +18,27 @@ from pathlib import Path
 from typing import Any, Callable
 
 import core  # ensures sys.path
+from core import cancel_manager
 from core.antigravity_processor import AntigravityProcessor
 from core.config_manager import load_config
+from review_engine.api_transport import ANALYSIS_READ_TIMEOUT, ApiCallError
 
 try:
     from .ai_preflight import (
         CUSTOM_PREFIX,
         RouteSession,
         custom_endpoint_candidates,
-        _extract_text_from_agentrouter_response as _extract_api_text,
         get_custom_provider,
-        plan_routes,
-        provider_label,
         redact_secret,
+        _extract_text_from_agentrouter_response as _extract_api_text,
+        confirm_pool_capability,
+        legacy_probe_kind,
+        plan_routes,
+        is_routed_provider,
+        pool_entry,
+        keys_from_cfg,
+        probe_provider,
+        probe_selection,
         resolve_primary_provider,
         route_config_signature,
     )
@@ -39,16 +47,65 @@ except ImportError:  # pragma: no cover - khi import kiểu top-level
         CUSTOM_PREFIX,
         RouteSession,
         custom_endpoint_candidates,
-        _extract_text_from_agentrouter_response as _extract_api_text,
         get_custom_provider,
-        plan_routes,
-        provider_label,
         redact_secret,
+        _extract_text_from_agentrouter_response as _extract_api_text,
+        confirm_pool_capability,
+        legacy_probe_kind,
+        plan_routes,
+        is_routed_provider,
+        pool_entry,
+        keys_from_cfg,
+        probe_provider,
+        probe_selection,
         resolve_primary_provider,
         route_config_signature,
     )
 
 logger = logging.getLogger("LLMClient")
+
+
+class _RouteError(RuntimeError):
+    """Router has handled recovery. Do not replay the same call as a JSON correction."""
+
+
+class VisionBatchError(_RouteError):
+    """The caller can reduce this image request while keeping the selected route."""
+
+
+def _failure_kind(exc: Exception) -> str:
+    if isinstance(exc, ApiCallError):
+        return exc.kind
+    # Older direct clients and AGY don't expose structured errors. Only known service
+    # failures are evidence against a provider. Local errors must never advance a route.
+    if isinstance(exc, (TimeoutError, ConnectionError, subprocess.TimeoutExpired)):
+        return "transient"
+    if not isinstance(exc, RuntimeError):
+        return "request"
+    msg = str(exc).lower()
+    if re.search(r"\bhttp\s+(400|413|422)\b", msg) or "content-blocked" in msg:
+        return "request"
+    if msg.strip() == "quota" or re.search(r"\bhttp\s+(401|402)\b", msg) or any(s in msg for s in (
+        "invalid_api_key", "invalid api key", "insufficient balance", "quota reached", "quota exceeded",
+        "insufficient_quota", "user_inactive", "unauthenticated", "key expired", "account disabled",
+        "not logged in", "chưa có key", "chưa có api key", "không có key",
+    )):
+        return "account"
+    if any(s in msg for s in ("http 404", "404 model", "model_not_found", "cli chưa sẵn sàng")):
+        return "unavailable"
+    if re.search(r"\bhttp\s+(408|429|5\d\d)\b", msg) or any(s in msg for s in (
+        "timeout", "timed out", "connection reset", "connection refused", "server_error", "rate_limit",
+        "failed to resolve", "upstream_error", "overloaded", "không trả kết quả", "response rỗng",
+        "không kết nối được api", "hết thời gian chờ api", "trả về rỗng", "phản hồi rỗng",
+    )):
+        return "transient"
+    return "request"
+
+
+def _retry_pause() -> None:
+    for _ in range(10):
+        cancel_manager.check_cancelled()
+        time.sleep(0.1)
 
 
 def _sanitize_waf_text(s: str) -> str:
@@ -108,10 +165,8 @@ def extract_json_object(raw_text: str) -> Any:
 
 
 class LLMClient:
-    """Thin wrapper over Antigravity CLI (`agy`) with per-pass tiering and API fallback."""
+    """Ask one selected AI and move to a backup only after failure."""
 
-    _codex_key_idx: int = 0
-    _codex_key_lock = None  # initialized lazily as threading.Lock()
     _xingchi_503_cooldown_until: float = 0.0
 
     def __init__(self, backend: str = "", allow_hot_switch: bool = False, route_session: RouteSession | None = None):
@@ -126,15 +181,15 @@ class LLMClient:
     def _sync_backend_from_route(self, session: RouteSession) -> None:
         """Keep `self.backend` in sync with the provider actually serving TEXT (for prompt heuristics)."""
         tp = session.text_provider
-        if str(tp).startswith(CUSTOM_PREFIX):
+        if tp.startswith(CUSTOM_PREFIX):
             self.backend = tp
-        elif tp in ("agentrouter", "xingchi"):
+        elif tp in ("agentrouter", "xingchi") or tp.startswith("pool:"):
             self.backend = "codex"
         elif tp == "agy":
             self.backend = "agy"
-        elif str(session.primary).startswith(CUSTOM_PREFIX):
+        elif session.primary.startswith(CUSTOM_PREFIX):
             self.backend = session.primary
-        elif session.primary in ("agentrouter", "xingchi"):
+        elif session.primary in ("agentrouter", "xingchi") or session.primary.startswith("pool:"):
             self.backend = "codex"
         else:
             self.backend = session.primary or self.backend
@@ -145,9 +200,7 @@ class LLMClient:
             self._route_session = session
         if session is not None and session.primary:
             prim = str(session.primary).strip().lower()
-            if prim.startswith(CUSTOM_PREFIX):
-                self.backend = prim
-            elif prim in ("agy", "agentrouter", "xingchi"):
+            if is_routed_provider(prim):
                 self._sync_backend_from_route(session)
             elif backend and str(backend).strip().lower() in ("agy", "codex", "claude", "gemini", "openai"):
                 self.backend = str(backend).strip().lower()
@@ -166,6 +219,7 @@ class LLMClient:
         sheets_dir: str = "",
         prefer_tier: str = "low",
         retries: int = 2,
+        *, adaptive_vision: bool = False,
     ) -> Any:
         last_err: Exception | None = None
         for attempt in range(1, retries + 1):
@@ -177,28 +231,30 @@ class LLMClient:
                     video_proxy_path=video_proxy_path,
                     sheets_dir=sheets_dir,
                     prefer_tier=prefer_tier,
+                    adaptive_vision=adaptive_vision,
                 )
-                return extract_json_object(raw)
+            except _RouteError:
+                raise
             except Exception as exc:
+                if self._is_cancelled_error(exc):
+                    raise
                 last_err = exc
-                logger.warning("LLM JSON parse/call thất bại (lần %d/%d): %s", attempt, retries, exc)
+                logger.warning("Lỗi gọi AI (lần %d/%d). %s", attempt, retries, exc)
+                continue
+            try:
+                return extract_json_object(raw)
+            except ValueError:
+                # A model answering in the wrong format is still online.
+                last_err = ValueError("AI trả về JSON không hợp lệ.")
+                logger.warning("JSON chưa hợp lệ (lần %d/%d). Giữ nguyên AI đã chọn.", attempt, retries)
                 if attempt < retries:
-                    user_prompt = (
-                        f"{user_prompt}\n\n"
-                        "LƯU Ý QUAN TRỌNG: Lần trước phản hồi không phải JSON hợp lệ. "
-                        "Chỉ trả về DUY NHẤT một JSON object hợp lệ, không thêm lời giải thích."
-                    )
-        raise RuntimeError(f"Không gọi được AI hoặc JSON lỗi sau {retries} lần: {last_err}")
+                    user_prompt += ("\n\nThe previous response was invalid JSON. "
+                                    "Return only valid JSON matching the requested schema, without explanation.")
+        raise RuntimeError(f"Không gọi được AI hoặc JSON lỗi: {last_err}") from last_err
 
     def _is_cancelled_error(self, exc: BaseException) -> bool:
-        try:
-            from core import cancel_manager
-
-            if cancel_manager.is_cancelled():
-                return True
-        except Exception:
-            pass
-        return "cancel" in str(exc).lower()
+        return (cancel_manager.is_cancelled() or isinstance(exc, InterruptedError)
+                or (not isinstance(exc, ApiCallError) and "cancel" in str(exc).lower()))
 
     def _call_agy_direct(
         self,
@@ -209,6 +265,7 @@ class LLMClient:
         sheets_dir: str = "",
         prefer_tier: str = "low",
         max_attempts: int | None = None,
+        preferred_model: str = "",
     ) -> str:
         """Gọi AGY (Gemini CLI), KHÔNG tự fallback sang provider khác (để router/preflight quyết định)."""
         agy_tier = (prefer_tier or "low").strip().lower()
@@ -216,7 +273,7 @@ class LLMClient:
             agy_tier = "low"
         if sheets_dir and os.path.isdir(sheets_dir):
             return self._analyze_shot_sheets_via_agy(
-                system_prompt, user_prompt, sheets_dir, prefer_tier=agy_tier, max_attempts=max_attempts,
+                system_prompt, user_prompt, sheets_dir, prefer_tier=agy_tier, max_attempts=max_attempts, preferred_model=preferred_model,
             )
         if video_proxy_path:
             return AntigravityProcessor.analyze_local_video(
@@ -224,37 +281,24 @@ class LLMClient:
                 user_prompt=user_prompt,
                 job_dir=job_dir,
                 video_path=video_proxy_path,
-                max_attempts=max_attempts,
+                max_attempts=max_attempts, preferred_model=preferred_model,
             )
         return AntigravityProcessor.analyze_prompt(
             system_prompt=system_prompt,
             user_prompt=user_prompt,
             job_dir=job_dir,
             prefer_tier=agy_tier,
-            max_attempts=max_attempts,
+            max_attempts=max_attempts, preferred_model=preferred_model,
         )
 
     def _maybe_hot_switch_route(self, live_cfg: dict[str, Any]) -> None:
-        """Nếu user đổi AI/key/model/strict giữa chừng → preflight lại & thay RouteSession."""
+        """Read GUI changes before the next request without probing any backups."""
         session = self._route_session
-        if session is None:
+        if session is None or route_config_signature(live_cfg) == session.config_sig:
             return
-        prim = str(session.primary or "").strip().lower()
-        if prim not in ("agy", "agentrouter", "xingchi") and not prim.startswith(CUSTOM_PREFIX):
-            return
-        try:
-            live_sig = route_config_signature(live_cfg)
-        except Exception:
-            return
-        if live_sig == session.config_sig:
-            return
-        try:
-            new_session = plan_routes(live_cfg, force=False)
-        except Exception as exc:
-            logger.warning("⚠️ [HOT-SWITCH AI] Không preflight lại được cấu hình mới (%s) — giữ route hiện tại.", str(exc)[:160])
-            return
-        old_lbl = provider_label(session.primary)
-        new_lbl = provider_label(new_session.primary)
+        new_session = plan_routes(live_cfg, probe=False)
+        old_lbl = session.label(session.primary)
+        new_lbl = new_session.label(new_session.primary)
         logger.info(
             "🔄 [HOT-SWITCH AI] Phát hiện bạn vừa đổi AI/cấu hình trên giao diện: %s → %s (áp dụng ngay lập tức!)",
             old_lbl, new_lbl,
@@ -262,6 +306,72 @@ class LLMClient:
         for ln in new_session.summary_lines():
             logger.info("%s", ln)
         self.set_route_session(new_session)
+
+    def _call_with_recovery(self, session: RouteSession, provider: str, cap: str,
+                            live_cfg: dict[str, Any], *, adaptive_vision: bool = False, **request: Any) -> str:
+        """Retry the exact request. A small check distinguishes an outage from a failing job."""
+        label = session.label(provider)
+        pool = provider.startswith("pool:")
+        for attempt in range(1, 4):
+            cancel_manager.check_cancelled()
+            started = time.monotonic()
+            try:
+                answer = self._call_provider_for_route(provider=provider, session=session, live_cfg=live_cfg,
+                                                       **request)
+                if not answer or not answer.strip():
+                    raise ApiCallError("AI trả về nội dung rỗng.", kind="response")
+                if attempt > 1:
+                    logger.info("✅ [AI ROUTE] %s · %s đã trả lời ở lần %d. Giữ nguyên AI.",
+                                label, cap.upper(), attempt)
+                return answer
+            except Exception as exc:
+                if self._is_cancelled_error(exc):
+                    raise
+                kind = _failure_kind(exc)
+                can_reduce = (adaptive_vision and cap == "vision" and isinstance(exc, ApiCallError)
+                              and exc.reduce_images)
+                if can_reduce and kind == "request":  # HTTP 413 cannot succeed with the same body.
+                    raise VisionBatchError(f"{label} · VISION · {exc}") from exc
+                if kind not in ("transient", "response"):
+                    raise
+                logger.warning("⚠️ [AI ROUTE] %s · %s lần %d sau %.1fs. %s",
+                               label, cap.upper(), attempt, time.monotonic() - started, str(exc)[:190])
+                # Strict never switches or checks another provider.
+                if session.strict and not pool:
+                    raise
+                if attempt == 1:
+                    logger.info("🔁 [AI ROUTE] Thử lại cùng yêu cầu trên %s · %s.", label, cap.upper())
+                    _retry_pause()
+                    continue
+                if session.strict:
+                    if can_reduce:
+                        raise VisionBatchError(f"{label} · VISION · {exc}") from exc
+                    raise ApiCallError(str(exc)[:190], kind="capability") from exc
+                if attempt == 3:
+                    raise _RouteError(f"{label} · {cap.upper()} vẫn trả lời kiểm tra nhưng yêu cầu này "
+                                      f"lỗi sau 3 lần. Giữ nguyên AI. {exc}") from exc
+                logger.info("🧪 [AI ROUTE] Kiểm tra lại riêng %s trên %s trước khi đổi AI.", cap.upper(), label)
+                cancel_manager.check_cancelled()
+                if pool:
+                    check = confirm_pool_capability(provider, live_cfg, cap)
+                else:
+                    check = probe_provider(provider, live_cfg, force=True, include_quota=False)
+                cancel_manager.check_cancelled()
+                if not check.ok:
+                    code = check.error_code if pool else legacy_probe_kind(check)
+                    if code in ("transient", "response", "capability"):
+                        failure = "capability"
+                    elif code in ("account", "unavailable"):
+                        failure = code
+                    else:
+                        raise _RouteError(f"{label} · Chưa xác định được lỗi {cap.upper()}. "
+                                          f"Giữ nguyên AI. {check.detail}") from exc
+                    raise ApiCallError(f"Hai lần gọi và kiểm tra {cap.upper()} đều lỗi. {check.detail}",
+                                       kind=failure) from exc
+                if can_reduce:
+                    raise VisionBatchError(f"{label} · VISION vẫn trả lời kiểm tra. {exc}") from exc
+                logger.info("🟢 [AI ROUTE] %s · %s vẫn phản hồi. Thử lại yêu cầu gốc lần cuối.", label, cap.upper())
+        raise AssertionError("Hết lượt gọi mà chưa có kết quả")
 
     def _ask_text_via_route(
         self,
@@ -273,66 +383,60 @@ class LLMClient:
         video_proxy_path: str = "",
         sheets_dir: str = "",
         prefer_tier: str = "low",
+        *, adaptive_vision: bool = False,
     ) -> str:
         cap = "vision" if ((sheets_dir and os.path.isdir(sheets_dir)) or bool(video_proxy_path)) else "text"
         tried: list[str] = []
         last_exc: Exception | None = None
-        max_tries = len(session.order) + 1
-        for _ in range(max_tries):
+        for _ in range(len(session.order) + 1):
             provider = session.provider_for(cap)
             if not provider:
-                raise RuntimeError(self._no_route_message(session, cap, tried, last_exc))
+                raise _RouteError(self._no_route_message(session, cap, tried, last_exc))
             if provider in tried:
                 break
             tried.append(provider)
             try:
-                return self._call_provider_for_route(
-                    provider=provider,
-                    session=session,
-                    live_cfg=live_cfg,
-                    system_prompt=system_prompt,
-                    user_prompt=user_prompt,
-                    job_dir=job_dir,
-                    video_proxy_path=video_proxy_path,
-                    sheets_dir=sheets_dir,
-                    prefer_tier=prefer_tier,
+                return self._call_with_recovery(
+                    session, provider, cap, live_cfg, system_prompt=system_prompt, user_prompt=user_prompt,
+                    job_dir=job_dir, video_proxy_path=video_proxy_path, sheets_dir=sheets_dir, prefer_tier=prefer_tier,
+                    adaptive_vision=adaptive_vision,
                 )
+            except _RouteError:
+                raise
             except Exception as exc:
                 if self._is_cancelled_error(exc):
                     raise
+                kind = _failure_kind(exc)
+                if kind not in ("account", "unavailable", "capability") and not (
+                        session.strict and kind in ("transient", "response")):
+                    raise _RouteError(f"{session.label(provider)} · {cap.upper()} chưa xử lý được yêu cầu. "
+                                      f"Giữ nguyên AI. {str(exc)[:250]}") from exc
                 last_exc = exc
-                logger.warning(
-                    "⚠️ [AI ROUTE] %s lỗi ở bước %s (%s)",
-                    provider_label(provider), cap.upper(), str(exc)[:200],
-                )
-                changes = session.mark_failed(provider, reason=str(exc)[:200])
-                self._sync_backend_from_route(session)
-                if session.strict:
-                    raise RuntimeError(
-                        f"Chế độ Strict: AI đã chọn ({provider_label(session.primary)}) lỗi ở bước {cap.upper()}: {str(exc)[:300]}"
-                    ) from exc
+                logger.warning("⚠️ [AI ROUTE] %s không khả dụng cho %s. %s",
+                               session.label(provider), cap.upper(), str(exc)[:200])
+                changes = session.mark_failed(provider, reason=str(exc)[:200],
+                                              capability=cap if kind == "capability" else None)
+                with self._route_lock:
+                    if session is self._route_session:
+                        self._sync_backend_from_route(session)
                 for c, old, nxt in changes:
                     if nxt:
-                        logger.warning(
-                            "🛟 [AI ROUTE] Tự chuyển %s: %s → %s (khóa cho phần còn lại của job)",
-                            c.upper(), provider_label(old), provider_label(nxt),
-                        )
+                        logger.warning("🛟 [AI ROUTE] Đổi %s cho video này từ %s sang %s.",
+                                       c.upper(), session.label(old), session.label(nxt))
                     else:
-                        logger.warning(
-                            "⛔ [AI ROUTE] %s: không còn AI dự phòng khả dụng sau %s",
-                            c.upper(), provider_label(old),
-                        )
+                        logger.warning("⛔ [AI ROUTE] %s không còn AI dự phòng sau %s.",
+                                       c.upper(), session.label(old))
                 if not session.provider_for(cap):
-                    raise RuntimeError(self._route_failed_message(session, cap, tried, exc)) from exc
-        raise RuntimeError(self._route_failed_message(session, cap, tried, last_exc))
+                    raise _RouteError(self._route_failed_message(session, cap, tried, exc)) from exc
+        raise _RouteError(self._route_failed_message(session, cap, tried, last_exc))
 
     def _no_route_message(self, session: RouteSession, cap: str, tried: list[str], last_exc: Exception | None) -> str:
         if session.strict:
-            base = f"Chế độ Strict: không có AI khả dụng cho bước {cap.upper()} (AI đã chọn: {provider_label(session.primary)})."
+            base = f"Chế độ Strict: không có AI khả dụng cho bước {cap.upper()} (AI đã chọn: {session.label(session.primary)})."
         else:
             base = f"Không có AI khả dụng cho bước {cap.upper()} sau preflight."
         if tried:
-            base += f" Đã thử: {', '.join(provider_label(p) for p in tried)}."
+            base += f" Đã thử: {', '.join(session.label(p) for p in tried)}."
         if last_exc is not None:
             base += f" Lỗi cuối: {str(last_exc)[:260]}"
         elif session.error:
@@ -340,9 +444,9 @@ class LLMClient:
         return base
 
     def _route_failed_message(self, session: RouteSession, cap: str, tried: list[str], exc: Exception | None) -> str:
-        tried_lbl = ", ".join(provider_label(p) for p in tried) or "—"
+        tried_lbl = ", ".join(session.label(p) for p in tried) or "—"
         if session.strict:
-            return f"Chế độ Strict: AI đã chọn ({provider_label(session.primary)}) lỗi ở bước {cap.upper()}: {str(exc)[:300] if exc else 'không rõ lỗi'}"
+            return f"Chế độ Strict: AI đã chọn ({tried_lbl}) lỗi ở bước {cap.upper()}: {str(exc)[:300] if exc else 'không rõ lỗi'}"
         return f"Tất cả AI khả dụng cho {cap.upper()} đều lỗi (đã thử: {tried_lbl}): {str(exc)[:300] if exc else 'không rõ lỗi'}"
 
     def _call_provider_for_route(
@@ -358,22 +462,27 @@ class LLMClient:
         prefer_tier: str = "low",
     ) -> str:
         if provider == "agy":
-            # Route session đã chọn AGY: Strict chỉ thử đúng 1 lần; Auto cho tối đa 2 profile
-            # (model ưu tiên + 1 fallback nội bộ) rồi để router chuyển provider, không lặp vô hạn.
+            # Keep the chosen profile for the retry. The router decides when to switch.
             return self._call_agy_direct(
                 system_prompt, user_prompt, job_dir=job_dir,
                 video_proxy_path=video_proxy_path, sheets_dir=sheets_dir, prefer_tier=prefer_tier,
-                max_attempts=(1 if session.strict else 2),
+                max_attempts=1,
+                preferred_model=str(live_cfg.get("agy_preferred_model") or ""),
+            )
+        if provider.startswith("pool:"):
+            from review_engine.api_transport import call_api_entry
+
+            entry = pool_entry(provider, live_cfg)
+            if not entry:
+                raise ApiCallError("API đã chọn bị tắt hoặc không còn trong Sheet.", kind="unavailable")
+            if video_proxy_path and not sheets_dir:
+                raise RuntimeError("API này cần ảnh phân cảnh để phân tích video.")
+            return call_api_entry(
+                entry, user_prompt, images=sheets_dir or None, system_prompt=system_prompt,
+                prefer_tier=prefer_tier, max_quality=bool(live_cfg.get("max_quality_ai")),
             )
         if provider == "agentrouter":
-            ar_keys: list[str] = []
-            for k in (live_cfg.get("agentrouter_api_keys") or []):
-                ks = str(k or "").strip()
-                if ks and ks not in ar_keys:
-                    ar_keys.append(ks)
-            single_k = str(live_cfg.get("agentrouter_api_key") or "").strip()
-            if single_k and single_k not in ar_keys:
-                ar_keys.insert(0, single_k)
+            ar_keys = keys_from_cfg(live_cfg, "agentrouter_api_key", "agentrouter_api_keys")
             if not ar_keys:
                 raise RuntimeError("Chưa có key AgentRouter (DeepSeek).")
             ar_model = str(live_cfg.get("agentrouter_model") or "deepseek-v4.1-flash").strip()
@@ -382,7 +491,7 @@ class LLMClient:
             for ki, ak in enumerate(ar_keys, start=1):
                 try:
                     if len(ar_keys) > 1:
-                        logger.info("🔑 [AGENTROUTER] Đang dùng Key #%d/%d (...%s)", ki, len(ar_keys), ak[-6:])
+                        logger.info("🔑 [AGENTROUTER] Đang dùng Key #%d/%d", ki, len(ar_keys))
                     return self._call_agentrouter_responses(
                         system_prompt=system_prompt,
                         user_prompt=user_prompt,
@@ -397,21 +506,17 @@ class LLMClient:
                     )
                 except Exception as exc:
                     last_ar_err = str(exc)
-                    ar_l = last_ar_err.lower()
-                    is_ar_key_err = any(
-                        w in ar_l for w in ("401", "402", "429", "quota", "balance", "unauthorized", "invalid", "inactive", "rate_limit")
-                    )
-                    if not is_ar_key_err or ki >= len(ar_keys):
+                    if (self._is_cancelled_error(exc) or _failure_kind(exc) != "account"
+                            or session.strict or ki >= len(ar_keys)):
                         raise
                     logger.warning(
-                        "⚠️ [AGENTROUTER] Key #%d/%d lỗi/hết hạn (%s) → chuyển sang key tiếp theo...",
-                        ki, len(ar_keys), last_ar_err[:120],
+                        "⚠️ [AGENTROUTER] Key #%d/%d không khả dụng, thử key tiếp theo.", ki, len(ar_keys),
                     )
             raise RuntimeError(f"AgentRouter thất bại: {last_ar_err}")
         if provider == "xingchi":
             pr = session.results.get("xingchi")
-            if pr is not None and pr.ok:
-                # Preflight vừa xác nhận XingchiAPI sống → xóa circuit-breaker 503 cũ của job trước.
+            if pr is None or pr.ok:
+                # A past job cannot veto the current selection.
                 LLMClient._xingchi_503_cooldown_until = 0.0
             return self._call_xingchi_direct_with_rotation(
                 system_prompt=system_prompt,
@@ -420,7 +525,7 @@ class LLMClient:
                 job_dir=job_dir,
                 sheets_dir=sheets_dir,
                 prefer_tier=prefer_tier,
-                allow_outage_fallback=False,
+                allow_outage_fallback=False, allow_key_rotation=not session.strict,
             )
         if str(provider).startswith(CUSTOM_PREFIX):
             cp = get_custom_provider(provider, live_cfg)
@@ -447,108 +552,33 @@ class LLMClient:
         video_proxy_path: str = "",
         sheets_dir: str = "",
         prefer_tier: str = "low",
+        *, adaptive_vision: bool = False,
     ) -> str:
-        live_cfg = load_config()
-        if getattr(self, "_allow_hot_switch", False):
-            self._maybe_hot_switch_route(live_cfg)
-        session = self._route_session
-        session_prim = str(session.primary or "").strip().lower() if session is not None else ""
-        if session is not None and (session_prim in ("agy", "agentrouter", "xingchi") or session_prim.startswith(CUSTOM_PREFIX)):
+        with self._route_lock:
+            live_cfg = load_config()
+            if self._allow_hot_switch:
+                self._maybe_hot_switch_route(live_cfg)
+            if self._route_session is None:
+                backend = live_cfg.get("ai_backend") if self._allow_hot_switch else self.backend
+                backend = str(backend or self.backend).strip().lower()
+                if backend in ("agy", "codex", "custom") or backend.startswith(CUSTOM_PREFIX):
+                    # Standalone tools and jobs without preflight follow the same priority.
+                    config = {**live_cfg, "ai_backend": backend}
+                    self.set_route_session(plan_routes(config, probe=False))
+                else:
+                    self.backend = backend
+            session = self._route_session
+        if session is not None and is_routed_provider(session.primary):
             return self._ask_text_via_route(
                 session, live_cfg, system_prompt, user_prompt,
                 job_dir=job_dir, video_proxy_path=video_proxy_path,
-                sheets_dir=sheets_dir, prefer_tier=prefer_tier,
+                sheets_dir=sheets_dir, prefer_tier=prefer_tier, adaptive_vision=adaptive_vision,
             )
 
-        # ------------------------------------------------------------------
-        # LEGACY PATH (không có RouteSession/preflight — giữ nguyên cơ chế cũ)
-        # ------------------------------------------------------------------
-        if getattr(self, "_allow_hot_switch", False):
-            live_be = str(live_cfg.get("ai_backend") or "").strip().lower()
-            if (
-                live_be in ("agy", "codex", "claude", "gemini", "openai")
-                or live_be.startswith(CUSTOM_PREFIX)
-            ) and live_be != self.backend:
-                logger.info("🔄 [HOT-SWITCH AI] Phát hiện bạn vừa đổi AI trên giao diện: %s → %s (áp dụng ngay lập tức!)", self.backend, live_be)
-                self.backend = live_be
-        if str(self.backend).startswith(CUSTOM_PREFIX):
-            cp = get_custom_provider(self.backend, live_cfg)
-            if cp is None:
-                raise ValueError(f"API tùy chỉnh không tồn tại hoặc đã bị xóa: {self.backend}")
-            return self._call_custom_openai_compatible(
-                system_prompt=system_prompt,
-                user_prompt=user_prompt,
-                base_url=str(cp.get("base_url") or ""),
-                api_key=str(cp.get("api_key") or ""),
-                model_name=str(cp.get("model") or ""),
-                provider_name=str(cp.get("name") or ""),
-                sheets_dir=sheets_dir,
-                prefer_tier=prefer_tier,
-                max_attempts=2,
-            )
-        if self.backend == "agy":
-            try:
-                return self._call_agy_direct(
-                    system_prompt, user_prompt, job_dir=job_dir,
-                    video_proxy_path=video_proxy_path, sheets_dir=sheets_dir, prefer_tier=prefer_tier,
-                )
-            except Exception as agy_exc:
-                if self._is_cancelled_error(agy_exc):
-                    raise
-                live_cfg = load_config()
-                # Tier-1 Fallback (cả Text & Vision): AgentRouter (DeepSeek) — works even when both AGY & XingchiAPI are down!
-                if not video_proxy_path:
-                    ar_keys = [str(k).strip() for k in (live_cfg.get("agentrouter_api_keys") or []) if str(k).strip()]
-                    s_ak = str(live_cfg.get("agentrouter_api_key") or "").strip()
-                    if s_ak and s_ak not in ar_keys:
-                        ar_keys.insert(0, s_ak)
-                    if ar_keys:
-                        ar_model = str(live_cfg.get("agentrouter_model") or "deepseek-v4.1-flash").strip()
-                        ar_base = str(live_cfg.get("agentrouter_base_url") or "https://agentrouter.org/v1").strip()
-                        logger.warning(
-                            "🛟 [AUTO-FALLBACK AGY→AGENTROUTER] Antigravity lỗi (%s) → Tự chuyển sang AgentRouter (%s)!",
-                            str(agy_exc)[:120], ar_model,
-                        )
-                        for ak in ar_keys:
-                            try:
-                                return self._call_agentrouter_responses(
-                                    system_prompt=system_prompt,
-                                    user_prompt=user_prompt,
-                                    api_key=ak,
-                                    model_name=ar_model,
-                                    base_url=ar_base,
-                                    sheets_dir=sheets_dir,
-                                    prefer_tier=prefer_tier,
-                                )
-                            except Exception as ar_exc:
-                                logger.warning("⚠️ [AUTO-FALLBACK AgentRouter] Lỗi (%s)...", str(ar_exc)[:120])
-                # Tier-2 Fallback (both Vision & Text): XingchiAPI if keys exist and not in 503 cooldown
-                if time.time() >= LLMClient._xingchi_503_cooldown_until:
-                    xc_keys = [str(k).strip() for k in (live_cfg.get("codex_api_keys") or []) if str(k).strip()]
-                    if live_cfg.get("codex_api_key") and str(live_cfg["codex_api_key"]).strip() not in xc_keys:
-                        xc_keys.insert(0, str(live_cfg["codex_api_key"]).strip())
-                    if xc_keys and not video_proxy_path:
-                        try:
-                            logger.warning("🛟 [AUTO-FALLBACK AGY→XINGCHIAPI] Thử dự phòng sang XingchiAPI...")
-                            return self._call_xingchi_direct_with_rotation(
-                                system_prompt=system_prompt,
-                                user_prompt=user_prompt,
-                                live_cfg=live_cfg,
-                                job_dir=job_dir,
-                                sheets_dir=sheets_dir,
-                                prefer_tier=prefer_tier,
-                                allow_outage_fallback=False,
-                            )
-                        except Exception as xc_exc:
-                            logger.warning("⚠️ [AUTO-FALLBACK XingchiAPI] Lỗi (%s)...", str(xc_exc)[:120])
-                raise agy_exc
-
-        if self.backend == "codex":
-            return self._call_codex_cli(system_prompt, user_prompt, job_dir=job_dir, sheets_dir=sheets_dir, prefer_tier=prefer_tier)
         if self.backend == "claude":
             return self._call_claude_cli(system_prompt, user_prompt, job_dir=job_dir, sheets_dir=sheets_dir, prefer_tier=prefer_tier)
         if self.backend == "gemini":
-            return self._call_gemini_rest(system_prompt, user_prompt)
+            return self._call_gemini_rest(system_prompt, user_prompt, sheets_dir=sheets_dir)
         if self.backend == "openai":
             return self._call_openai_rest(system_prompt, user_prompt, sheets_dir=sheets_dir)
 
@@ -556,15 +586,15 @@ class LLMClient:
 
     @staticmethod
     def _analyze_shot_sheets_via_agy(system_prompt: str, user_prompt: str, sheets_dir: str, prefer_tier: str = "low",
-                                     max_attempts: int | None = None) -> str:
-        """Send 5x5 labeled Shot Contact Sheets (S001..Sxxx) directly to Antigravity CLI."""
+                                     max_attempts: int | None = None, preferred_model: str = "") -> str:
+        """Send labeled shot contact sheets directly to Antigravity CLI."""
         exe = AntigravityProcessor.ensure_installed()
         sdir = Path(sheets_dir).resolve()
         sheet_files = sorted(f.name for f in sdir.glob("shot_sheet_*.jpg"))
         req_file = sdir / "agy_shot_request.txt"
         body = (
-            f"SHOT CONTACT SHEETS ({len(sheet_files)} high-res 5x5 grids): {', '.join(sheet_files)}\n"
-            "Each cell is labeled [Sxxx | mm:ss | duration] representing ONE atomic visual shot.\n"
+            f"SHOT CONTACT SHEETS ({len(sheet_files)} grids): {', '.join(sheet_files)}\n"
+            "Use the IDs and times as labelled. Repeated IDs in a row are frames of the same shot.\n"
             "Also inspect 'shot_timeline.txt' in this directory for exact shot timestamps & dialogue.\n"
             "Do NOT edit files or run commands. Return ONLY the requested JSON.\n\n"
             f"SYSTEM:\n{system_prompt}\n\nUSER:\n{user_prompt}\n"
@@ -572,14 +602,16 @@ class LLMClient:
         req_file.write_text(body, encoding="utf-8")
 
         short_prompt = (
-            f"Read agy_shot_request.txt, inspect shot_timeline.txt and the 5x5 shot contact sheets "
-            f"({sheet_files[0]} to {sheet_files[-1]}) to understand every visual shot S001..Sxxx. "
+            f"Read agy_shot_request.txt, inspect shot_timeline.txt and the shot contact sheets "
+            f"({sheet_files[0]} to {sheet_files[-1]}) to understand every visual shot. "
             "Return ONLY the required JSON immediately."
             if sheet_files
             else "Read agy_shot_request.txt and shot_timeline.txt, and return ONLY the required JSON."
         )
 
-        profiles = AntigravityProcessor.get_candidate_profiles(frame_count=250, prefer_tier=prefer_tier)
+        profiles = AntigravityProcessor.get_candidate_profiles(
+            frame_count=250, prefer_tier=prefer_tier, preferred_model=preferred_model,
+        )
         attempt_limit = min(4, len(profiles)) if max_attempts is None else max(1, min(int(max_attempts), len(profiles)))
         last_err: Exception | None = None
         for attempt in range(1, attempt_limit + 1):
@@ -591,7 +623,7 @@ class LLMClient:
                 effort=prof.get("effort", ""),
                 add_dir=str(sdir),
             )
-            logger.info("🎬 [AGY SHOT SHEETS] Gửi %d lưới 5×5 tới %s...", len(sheet_files), prof["label"])
+            logger.info("🎬 [AGY SHOT SHEETS] Gửi %d bảng ảnh tới %s...", len(sheet_files), prof["label"])
             try:
                 from core import cancel_manager
 
@@ -657,62 +689,29 @@ class LLMClient:
                 return os.path.abspath(c)
         return ""
 
-    _codex_key_model_cache: dict[str, str] = {}
+    _codex_key_model_cache: dict[tuple[str, str], str] = {}
 
     @classmethod
     def _detect_codex_model_for_key(cls, api_key: str, base_url: str, fallback: str = "gpt-6.3-astra", force_refresh: bool = False) -> str:
-        """Auto-detect the exact live model slug (e.g., gpt-6.3-astra) for a key — cached in config.json and auto-refreshed on 404!"""
-        k = (api_key or "").strip()
-        if not k:
-            return fallback
-        if (not force_refresh) and (k in cls._codex_key_model_cache):
-            return cls._codex_key_model_cache[k]
-        # Check persistent cache in config.json first (0ms, 0 network calls after first detection!)
+        """Legacy auto mode only. Never write a detected model to the GUI config."""
+        import requests
+        from review_engine.ai_preflight import _xingchi_model_for_key
+
+        cfg = load_config()
+        pinned = str(cfg.get("codex_preferred_model") or "").strip()
+        if pinned or not api_key:
+            return pinned or fallback
+        cache_key = (base_url, api_key)
         if not force_refresh:
-            try:
-                saved_map = load_config().get("codex_key_models") or {}
-                if isinstance(saved_map, dict) and str(saved_map.get(k) or "").strip():
-                    cached_m = str(saved_map[k]).strip()
-                    cls._codex_key_model_cache[k] = cached_m
-                    return cached_m
-            except Exception:
-                pass
-
-        detected = fallback
-        found_live = False
-        try:
-            import requests
-
-            url = f"{base_url.rstrip('/')}/models"
-            r = requests.get(
-                url,
-                headers={"Authorization": f"Bearer {k}", "User-Agent": "codex_cli_rs/0.174.0"},
-                timeout=8,
-            )
-            if r.status_code == 200:
-                items = (r.json() or {}).get("data") or []
-                ids = [str(m.get("id") or "").strip() for m in items if isinstance(m, dict) and m.get("id")]
-                gpt_ids = [m for m in ids if not m.lower().startswith("claude")]
-                pool = gpt_ids or ids
-                if pool:
-                    astra = [m for m in pool if "astra" in m.lower()]
-                    detected = astra[0] if astra else pool[0]
-                    found_live = True
-                    logger.info("🎯 [CODEX CLI] Tự nhận diện & lưu nhớ model cho Key (...%s) → %s", k[-6:] if len(k) >= 6 else "***", detected)
-        except Exception:
-            pass
-        cls._codex_key_model_cache[k] = detected
-        if found_live:
-            try:
-                from core.config_manager import save_config
-                cfg = load_config()
-                m_map = dict(cfg.get("codex_key_models") or {})
-                m_map[k] = detected
-                cfg["codex_key_models"] = m_map
-                save_config(cfg)
-            except Exception:
-                pass
-        return detected
+            saved = cfg.get("codex_key_models") or {}
+            cached = cls._codex_key_model_cache.get(cache_key) or saved.get(api_key)
+            if cached:
+                return str(cached)
+        detected, found = _xingchi_model_for_key(requests, api_key, base_url, cfg, timeout=8)
+        if found:
+            cls._codex_key_model_cache[cache_key] = detected
+            return detected
+        return fallback
 
     @staticmethod
     def _prepare_clean_codex_home(
@@ -799,6 +798,7 @@ class LLMClient:
             if "Path" in env:
                 env["Path"] = new_path
         return iso_dir, env
+
 
     def _call_custom_openai_compatible(
         self,
@@ -992,6 +992,7 @@ class LLMClient:
             time.sleep(min(8, attempt * 2))
         raise RuntimeError(f"{disp} ({model_name}) thất bại: {last_err or 'không rõ lỗi'}")
 
+
     def _call_agentrouter_responses(
         self,
         system_prompt: str,
@@ -1059,7 +1060,7 @@ class LLMClient:
                         "type": "input_image",
                         "image_url": f"data:image/jpeg;base64,{b64}",
                     })
-                except Exception:
+                except Exception as exc:
                     pass
             ft = f"{system_prompt.strip()}\n\n{user_prompt.strip()}"
             if timeline_txt:
@@ -1109,7 +1110,7 @@ class LLMClient:
             "User-Agent": "codex_cli_rs/0.172.0",
         }
 
-        req_timeout: Any = (15, 150) if raw_sheets else 300
+        req_timeout = (45 if raw_sheets else 15, ANALYSIS_READ_TIMEOUT)
         mode_lbl = f"VISION ({len(content_parts)-1} lưới)" if len(content_parts) > 1 else "TEXT"
         logger.info("🚀 [AGENTROUTER %s] Gửi tới %s (%s, effort=%s)...", mode_lbl, model_name, base_url, effort)
 
@@ -1165,8 +1166,6 @@ class LLMClient:
         last_err = ""
         total_attempts = max(1, int(max_attempts))
         plan_idx = 0
-        # Vision: nếu lỗi tạm thời (timeout / proxy / 5xx / 413) thì tự hạ ảnh xuống plan nhỏ hơn
-        # rồi gửi lại NGAY, kể cả khi route chính chỉ cho 1 attempt/key.
         max_plan_retries = (len(plans) - 1) if raw_sheets else 0
         attempts_used = 0
         while attempts_used < total_attempts + max_plan_retries:
@@ -1318,7 +1317,7 @@ class LLMClient:
                         "type": "input_image",
                         "image_url": f"data:image/jpeg;base64,{b64}",
                     })
-                except Exception:
+                except Exception as exc:
                     pass
             user_text = user_prompt.strip()
             if timeline_txt:
@@ -1357,7 +1356,7 @@ class LLMClient:
 
         last_err = ""
         retry_waits = (5, 12, 20, 30)
-        max_attempts = len(retry_waits) + 1
+        max_attempts = 1 if fast_fail_503 else len(retry_waits) + 1
         for attempt in range(1, max_attempts + 1):
             cancel_manager.check_cancelled()
             # Adaptive payload shrink on retry if a large Vision batch hit upstream_error / premature close
@@ -1367,7 +1366,8 @@ class LLMClient:
                 payload, n_imgs = _build_xingchi_payload(max_imgs=retry_imgs, max_w=retry_w, jpg_q=70)
                 logger.info("📉 [XINGCHIAPI VISION Retry %d] Tự hạ nhẹ còn %d lưới (%dpx) để vượt nghẽn proxy...", attempt, n_imgs, retry_w)
             try:
-                with requests.post(url, headers=headers, json=payload, timeout=(20, 240), stream=True) as r:
+                with requests.post(url, headers=headers, json=payload,
+                                   timeout=(45 if n_imgs else 20, ANALYSIS_READ_TIMEOUT), stream=True) as r:
                     r.encoding = "utf-8"
                     if r.status_code != 200:
                         err_body = (r.text or "")[:320]
@@ -1422,24 +1422,12 @@ class LLMClient:
                         logger.info("✅ [XINGCHIAPI %s] Hoàn tất (%d ký tự).", model_name, len(txt))
                         return txt
                     last_err = "XingchiAPI trả phản hồi rỗng."
-            except RuntimeError:
+            except (RuntimeError, InterruptedError):
                 raise
             except Exception as exc:
                 last_err = str(exc)
-            err_low = last_err.lower()
-            is_server_503 = any(
-                w in err_low
-                for w in (
-                    "http 503", "http 502", "http 504", "http 500",
-                    "temporarily unavailable", "upstream_error", "upstream request failed",
-                    "nameresolutionerror", "failed to resolve",
-                )
-            )
-            # When server-wide 503/502/504/upstream/DNS outage hits, retry at most once (2s) then fail fast!
-            if fast_fail_503 and is_server_503 and attempt >= 2:
-                break
             if attempt < max_attempts:
-                wait_s = 2 if (fast_fail_503 and is_server_503) else retry_waits[attempt - 1]
+                wait_s = retry_waits[attempt - 1]
                 logger.warning("⚠️ [XINGCHIAPI] Lần %d/%d gặp lỗi tạm thời (%s) — tự gọi lại sau %ds...", attempt, max_attempts, last_err[:180], wait_s)
                 time.sleep(wait_s)
         raise RuntimeError(f"XingchiAPI ({model_name}) thất bại sau {attempt} lần thử: {last_err}")
@@ -1453,628 +1441,55 @@ class LLMClient:
         sheets_dir: str = "",
         prefer_tier: str = "low",
         allow_outage_fallback: bool = True,
+        allow_key_rotation: bool = True,
     ) -> str:
-        """Rotate XingchiAPI keys round-robin and call `/v1/responses` directly over HTTPS."""
-        raw_keys = live_cfg.get("codex_api_keys") or []
-        if isinstance(raw_keys, str):
-            codex_keys = [ln.strip() for ln in raw_keys.splitlines() if ln.strip()]
-        else:
-            codex_keys = [str(k).strip() for k in raw_keys if str(k).strip()]
-        single_ck = str(live_cfg.get("codex_api_key") or "").strip()
-        if single_ck and single_ck not in codex_keys:
-            codex_keys.insert(0, single_ck)
-        if not codex_keys:
-            try:
-                cfg_toml = Path.home() / ".codex" / "config.toml"
-                if cfg_toml.is_file():
-                    for ln in cfg_toml.read_text(encoding="utf-8", errors="ignore").splitlines():
-                        if "experimental_bearer_token" in ln and "=" in ln:
-                            tok = ln.split("=", 1)[1].strip().strip('"').strip("'")
-                            if tok:
-                                codex_keys.append(tok)
-                                break
-            except Exception:
-                pass
-        if not codex_keys:
-            raise RuntimeError("Chưa có API Key XingchiAPI! Hãy bấm 'Đồng bộ Cloud ngay' trong Cài đặt hệ thống.")
-
-        if not hasattr(LLMClient, "_dead_codex_keys"):
-            LLMClient._dead_codex_keys = set()
-        # Filter out keys already confirmed dead (401/402/USER_INACTIVE) in this session so 9-key pools never waste time retrying dead keys!
-        live_pool = [k for k in codex_keys if k not in LLMClient._dead_codex_keys]
-        if not live_pool:
-            # All keys were marked dead earlier -> reset once to re-verify in case user topped up/reactivated
-            LLMClient._dead_codex_keys.clear()
-            live_pool = list(codex_keys)
-
+        """Legacy settings without a Sheet snapshot. Only the session may change AI."""
+        keys = keys_from_cfg(live_cfg, "codex_api_key", "codex_api_keys")
+        if not keys:
+            raise RuntimeError("Chưa có API Key XingchiAPI. Hãy đồng bộ API Sheet.")
+        if time.time() < LLMClient._xingchi_503_cooldown_until:
+            raise RuntimeError("XingchiAPI đang tạm nghỉ 503 Circuit Breaker.")
         base_url = str(live_cfg.get("codex_base_url") or "https://api.xingchiapi.com/v1").strip().rstrip("/")
-        import threading as _th
-        if LLMClient._codex_key_lock is None:
-            LLMClient._codex_key_lock = _th.Lock()
-        with LLMClient._codex_key_lock:
-            start_i = LLMClient._codex_key_idx % len(live_pool)
-            LLMClient._codex_key_idx = (start_i + 1) % len(live_pool)
-        key_schedule = [
-            ((start_i + off) % len(live_pool), live_pool[(start_i + off) % len(live_pool)])
-            for off in range(len(live_pool))
-        ]
-
-        def _try_outage_fallbacks(reason_msg: str) -> str | None:
-            if not allow_outage_fallback:
-                return None
-            # 1) Try AgentRouter (cả Text & Vision) first
-            ar_keys = [str(k).strip() for k in (live_cfg.get("agentrouter_api_keys") or []) if str(k).strip()]
-            s_ak = str(live_cfg.get("agentrouter_api_key") or "").strip()
-            if s_ak and s_ak not in ar_keys:
-                ar_keys.insert(0, s_ak)
-            if ar_keys:
-                ar_model = str(live_cfg.get("agentrouter_model") or "deepseek-v4.1-flash").strip()
-                ar_base = str(live_cfg.get("agentrouter_base_url") or "https://agentrouter.org/v1").strip()
-                logger.warning("🛟 [AUTO-FALLBACK] %s → Chuyển dự phòng sang AgentRouter (%s)!", reason_msg, ar_model)
-                for ak in ar_keys:
-                    try:
-                        return self._call_agentrouter_responses(
-                            system_prompt=system_prompt,
-                            user_prompt=user_prompt,
-                            api_key=ak,
-                            model_name=ar_model,
-                            base_url=ar_base,
-                            sheets_dir=sheets_dir,
-                            prefer_tier=prefer_tier,
-                        )
-                    except Exception as ar_exc:
-                        logger.warning("⚠️ [AUTO-FALLBACK AgentRouter] Lỗi (%s)...", str(ar_exc)[:120])
-            # 2) Fallback to local Antigravity CLI (Gemini) — handles BOTH Vision (Shot Sheets) and Text (zero WAF content-blocked!)
+        pinned = str(live_cfg.get("codex_preferred_model") or "").strip()
+        for index, key in enumerate(keys, start=1):
+            model = pinned or self._detect_codex_model_for_key(key, base_url)
             try:
-                agy_tier = (prefer_tier or "low").strip().lower()
-                if agy_tier not in ("low", "medium", "high", "max"):
-                    agy_tier = "low"
-                logger.warning("🛟 [AUTO-FALLBACK AGY] %s → Tự động chuyển sang Gemini CLI (Antigravity) để không đứt quãng render!", reason_msg)
-                if sheets_dir and os.path.isdir(sheets_dir):
-                    return self._analyze_shot_sheets_via_agy(system_prompt, user_prompt, sheets_dir, prefer_tier=agy_tier)
-                eff_job = job_dir if (job_dir and os.path.isdir(job_dir)) else str(Path.cwd())
-                return AntigravityProcessor.analyze_prompt(
-                    system_prompt=system_prompt,
-                    user_prompt=user_prompt,
-                    job_dir=eff_job,
-                    prefer_tier=agy_tier,
+                return self._call_xingchi_responses_http(
+                    system_prompt=system_prompt, user_prompt=user_prompt, api_key=key,
+                    model_name=model, base_url=base_url, sheets_dir=sheets_dir,
+                    prefer_tier=prefer_tier, fast_fail_503=True,
                 )
-            except Exception as agy_exc:
-                logger.warning("⚠️ [AUTO-FALLBACK AGY] Lỗi (%s)...", str(agy_exc)[:140])
-            return None
-
-        now_ts = time.time()
-        if now_ts < LLMClient._xingchi_503_cooldown_until:
-            rem_cd = int(LLMClient._xingchi_503_cooldown_until - now_ts)
-            fb_out = _try_outage_fallbacks(f"XingchiAPI đang tạm nghỉ 503 Circuit Breaker (còn {rem_cd}s)")
-            if fb_out:
-                return fb_out
-            if not allow_outage_fallback:
-                raise RuntimeError(f"XingchiAPI đang tạm nghỉ 503 Circuit Breaker (còn {rem_cd}s)")
-
-        last_err: Exception | None = None
-        use_fast_503 = True
-        for try_num, (k_idx, key_val) in enumerate(key_schedule, start=1):
-            model_name = LLMClient._detect_codex_model_for_key(
-                key_val, base_url, fallback="gpt-6.3-astra", force_refresh=False
-            )
-            try:
-                if len(codex_keys) > 1:
-                    logger.info("🔑 [XINGCHIAPI] Đang dùng Key #%d/%d (...%s | %s)", k_idx + 1, len(codex_keys), key_val[-6:], model_name)
-                res_txt = self._call_xingchi_responses_http(
-                    system_prompt=system_prompt,
-                    user_prompt=user_prompt,
-                    api_key=key_val,
-                    model_name=model_name,
-                    base_url=base_url,
-                    sheets_dir=sheets_dir,
-                    prefer_tier=prefer_tier,
-                    fast_fail_503=use_fast_503,
-                )
-                LLMClient._xingchi_503_cooldown_until = 0.0
-                return res_txt
             except Exception as exc:
-                last_err = exc
-                err_l = str(exc).lower()
-                if "not supported" in err_l or ("404" in err_l and "model" in err_l):
-                    LLMClient._codex_key_model_cache.pop(key_val, None)
-                    fresh_m = LLMClient._detect_codex_model_for_key(
-                        key_val, base_url, fallback="gpt-6.3-astra", force_refresh=True
-                    )
-                    if fresh_m and fresh_m != model_name:
-                        logger.warning("🔄 [XINGCHIAPI] Model %s đã bị gỡ → Tự đổi sang %s và thử lại!", model_name, fresh_m)
-                        try:
-                            res_txt2 = self._call_xingchi_responses_http(
-                                system_prompt=system_prompt,
-                                user_prompt=user_prompt,
-                                api_key=key_val,
-                                model_name=fresh_m,
-                                base_url=base_url,
-                                sheets_dir=sheets_dir,
-                                prefer_tier=prefer_tier,
-                                fast_fail_503=use_fast_503,
-                            )
-                            LLMClient._xingchi_503_cooldown_until = 0.0
-                            return res_txt2
-                        except Exception as exc2:
-                            last_err = exc2
-                            err_l = str(exc2).lower()
-                is_key_err = any(
-                    w in err_l
-                    for w in (
-                        "401", "402", "429", "rate_limit", "rate limit",
-                        "user_inactive", "not active", "insufficient",
-                        "quota", "balance", "unauthorized", "invalid_api_key",
-                    )
-                )
-                if any(w in err_l for w in ("401", "402", "user_inactive", "not active", "insufficient", "quota", "balance", "unauthorized", "invalid_api_key")):
-                    LLMClient._dead_codex_keys.add(key_val)
-                    if len(codex_keys) > 1:
-                        import threading
-                        from core import cloud_sync
-                        threading.Thread(target=cloud_sync.report_dead_api_key, args=(key_val,), daemon=True).start()
-
-                # NOT a key error (e.g. server 503/502/504/500, upstream_error, DNS/timeout) -> DO NOT waste time looping 10 keys!
-                if not is_key_err:
-                    is_srv_outage = any(
-                        w in err_l
-                        for w in ("http 503", "http 502", "http 504", "temporarily unavailable", "nameresolutionerror", "failed to resolve", "upstream")
-                    )
-                    if is_srv_outage:
-                        LLMClient._xingchi_503_cooldown_until = time.time() + 180.0
-                    logger.warning(
-                        "⚡ [XINGCHIAPI FAST-SWITCH] Lỗi không phải do Key (%s) → Không quay vòng %d key còn lại, chuyển sang bộ não AI dự phòng ngay!",
-                        str(last_err)[:140], max(0, len(key_schedule) - try_num),
-                    )
-                    fb_out = _try_outage_fallbacks("XingchiAPI lỗi server/upstream")
-                    if fb_out:
-                        return fb_out
-                    raise last_err
-
-                if try_num < len(key_schedule):
-                    nxt_idx = key_schedule[try_num][0]
-                    LLMClient._codex_key_idx = nxt_idx
-                    logger.warning("⚠️ [XINGCHIAPI] Key #%d lỗi/hết hạn (%s) → Chuyển sang Key #%d/%d!", k_idx + 1, str(last_err)[:160], nxt_idx + 1, len(live_pool))
-                    time.sleep(1.0)
-                    continue
-                # Even if ALL keys are exhausted/dead -> fall back to AgentRouter / AGY!
-                fb_out = _try_outage_fallbacks("Tất cả key XingchiAPI đều lỗi/hết hạn")
-                if fb_out:
-                    return fb_out
-                raise
-        raise last_err or RuntimeError("XingchiAPI thất bại.")
+                if (self._is_cancelled_error(exc) or _failure_kind(exc) != "account"
+                        or not allow_key_rotation or index == len(keys)):
+                    raise
+                logger.warning("XingchiAPI lỗi key #%d, thử key #%d.", index, index + 1)
+        raise RuntimeError("Không có key XingchiAPI khả dụng.")
 
     def _call_codex_cli(
-        self,
-        system_prompt: str,
-        user_prompt: str,
-        job_dir: str = "",
-        sheets_dir: str = "",
-        prefer_tier: str = "low",
+        self, system_prompt: str, user_prompt: str, job_dir: str = "",
+        sheets_dir: str = "", prefer_tier: str = "low",
     ) -> str:
-        """Run non-interactive `codex exec` (XingchiAPI) or direct Responses API (AgentRouter)."""
-        import tempfile
-        import uuid
-
-        live_cfg = load_config()
-        if str(live_cfg.get("codex_provider") or "xingchi").strip().lower() == "agentrouter":
-            ar_keys: list[str] = []
-            for k in (live_cfg.get("agentrouter_api_keys") or []):
-                ks = str(k or "").strip()
-                if ks and ks not in ar_keys:
-                    ar_keys.append(ks)
-            single_k = str(live_cfg.get("agentrouter_api_key") or "").strip()
-            if single_k and single_k not in ar_keys:
-                ar_keys.insert(0, single_k)
-            if ar_keys:
-                ar_model = str(live_cfg.get("agentrouter_model") or "deepseek-v4.1-flash").strip()
-                ar_base = str(live_cfg.get("agentrouter_base_url") or "https://agentrouter.org/v1").strip()
-                last_ar_err = ""
-                for ki, ak in enumerate(ar_keys, start=1):
-                    try:
-                        if len(ar_keys) > 1:
-                            logger.info("🔑 [AGENTROUTER] Đang dùng Key #%d/%d (...%s)", ki, len(ar_keys), ak[-6:])
-                        return self._call_agentrouter_responses(
-                            system_prompt=system_prompt,
-                            user_prompt=user_prompt,
-                            api_key=ak,
-                            model_name=ar_model,
-                            base_url=ar_base,
-                            sheets_dir=sheets_dir,
-                            prefer_tier=prefer_tier,
-                        )
-                    except Exception as exc:
-                        last_ar_err = str(exc)
-                        ar_l = last_ar_err.lower()
-                        is_ar_key_err = any(
-                            w in ar_l for w in ("401", "402", "429", "quota", "balance", "unauthorized", "invalid", "inactive", "rate_limit")
-                        )
-                        if not is_ar_key_err:
-                            logger.warning(
-                                "⚡ [AGENTROUTER FAST-SWITCH] Lỗi không phải do Key (%s) → Không quay vòng key còn lại, chuyển sang AGY / XingchiAPI ngay!",
-                                last_ar_err[:120],
-                            )
-                            break
-                        logger.warning("⚠️ [AGENTROUTER] Key #%d/%d lỗi/hết hạn (%s) → chuyển sang key tiếp theo...", ki, len(ar_keys), last_ar_err[:120])
-                # Auto-fallback from AgentRouter -> AGY (Gemini CLI) -> XingchiAPI
-                try:
-                    agy_tier = (prefer_tier or "low").strip().lower()
-                    if agy_tier not in ("low", "medium", "high", "max"):
-                        agy_tier = "low"
-                    logger.warning("🛟 [AUTO-FALLBACK AGENTROUTER→AGY] AgentRouter lỗi → Chuyển sang Gemini CLI (Antigravity)!")
-                    if sheets_dir and os.path.isdir(sheets_dir):
-                        return self._analyze_shot_sheets_via_agy(
-                            system_prompt, user_prompt, sheets_dir, prefer_tier=agy_tier,
-                        )
-                    eff_job = job_dir if (job_dir and os.path.isdir(job_dir)) else str(Path.cwd())
-                    return AntigravityProcessor.analyze_prompt(
-                        system_prompt=system_prompt,
-                        user_prompt=user_prompt,
-                        job_dir=eff_job,
-                        prefer_tier=agy_tier,
-                    )
-                except Exception as agy_fb_exc:
-                    logger.warning("⚠️ [AUTO-FALLBACK AGY] Lỗi (%s) → Thử tiếp XingchiAPI...", str(agy_fb_exc)[:120])
-                if time.time() >= LLMClient._xingchi_503_cooldown_until:
-                    try:
-                        return self._call_xingchi_direct_with_rotation(
-                            system_prompt=system_prompt,
-                            user_prompt=user_prompt,
-                            live_cfg=live_cfg,
-                            job_dir=job_dir,
-                            sheets_dir=sheets_dir,
-                            prefer_tier=prefer_tier,
-                            allow_outage_fallback=False,
-                        )
-                    except Exception:
-                        pass
-                raise RuntimeError(f"AgentRouter thất bại và cả AGY/XingchiAPI dự phòng đều lỗi: {last_ar_err}")
-            elif sheets_dir and os.path.isdir(sheets_dir):
-                # Không có key AgentRouter -> route Vision Shot Sheets to AGY -> XingchiAPI automatically
-                try:
-                    agy_tier = (prefer_tier or "low").strip().lower()
-                    if agy_tier not in ("low", "medium", "high", "max"):
-                        agy_tier = "low"
-                    logger.info("👁️ [AGENTROUTER VISION→AGY] Chưa có key AgentRouter → Tự dùng Gemini CLI (Antigravity) đọc lưới ảnh!")
-                    return self._analyze_shot_sheets_via_agy(system_prompt, user_prompt, sheets_dir, prefer_tier=agy_tier)
-                except Exception as agy_vis_exc:
-                    logger.warning("⚠️ [VISION AGY] Lỗi (%s) → Thử tiếp XingchiAPI Vision...", str(agy_vis_exc)[:120])
-                    return self._call_xingchi_direct_with_rotation(
-                        system_prompt=system_prompt,
-                        user_prompt=user_prompt,
-                        live_cfg=live_cfg,
-                        job_dir=job_dir,
-                        sheets_dir=sheets_dir,
-                        prefer_tier=prefer_tier,
-                        allow_outage_fallback=False,
-                    )
-
-        # Route XingchiAPI directly over HTTPS `/v1/responses` (bypasses 403 Forbidden on headless `codex exec`!)
-        return self._call_xingchi_direct_with_rotation(
-            system_prompt=system_prompt,
-            user_prompt=user_prompt,
-            live_cfg=live_cfg,
-            job_dir=job_dir,
-            sheets_dir=sheets_dir,
-            prefer_tier=prefer_tier,
+        """Compatibility entry point for callers requesting the API selected in the GUI."""
+        cfg = {**load_config(), "ai_backend": "codex"}
+        return self._ask_text_via_route(
+            plan_routes(cfg, probe=False), cfg, system_prompt, user_prompt,
+            job_dir=job_dir, sheets_dir=sheets_dir, prefer_tier=prefer_tier,
         )
-        if not exe:
-            raise RuntimeError(
-                "Chưa cài Codex CLI trên máy. Chạy `npm install -g @openai/codex` rồi thử lại."
-            )
-
-        work_dir = Path(sheets_dir).resolve() if (sheets_dir and os.path.isdir(sheets_dir)) else (
-            Path(job_dir).resolve() if (job_dir and os.path.isdir(job_dir)) else Path(tempfile.gettempdir())
-        )
-        out_file = Path(tempfile.gettempdir()) / f"codex_out_{uuid.uuid4().hex[:10]}.txt"
-
-        sheet_paths: list[str] = []
-        tmp_resized_sheets: list[Path] = []
-        timeline_txt = ""
-        if sheets_dir and os.path.isdir(sheets_dir):
-            sdir = Path(sheets_dir).resolve()
-            raw_sheets = sorted(sdir.glob("shot_sheet_*.jpg"))[:10]
-            keep_full_hd = bool(load_config().get("max_quality_ai", False))
-            # Standard mode: downscale multi-sheet Vision to 1280x720 (Q82) for speed.
-            # Max Quality AI mode: keep native 1920x1080 Full HD (4x4 grids) so AI reads micro-expressions & fine details!
-            if (not keep_full_hd) and len(raw_sheets) >= 2:
-                try:
-                    from PIL import Image
-                    for sf in raw_sheets:
-                        with Image.open(sf) as im:
-                            if im.width > 1280:
-                                nh = max(2, int(round(im.height * (1280.0 / im.width))))
-                                im_r = im.resize((1280, nh), Image.Resampling.LANCZOS)
-                                dst_tmp = Path(tempfile.gettempdir()) / f"cdx_{uuid.uuid4().hex[:8]}_{sf.name}"
-                                im_r.save(dst_tmp, "JPEG", quality=82)
-                                tmp_resized_sheets.append(dst_tmp)
-                                sheet_paths.append(str(dst_tmp))
-                            else:
-                                sheet_paths.append(str(sf))
-                except Exception:
-                    sheet_paths = [str(p) for p in raw_sheets]
-            else:
-                sheet_paths = [str(p) for p in raw_sheets]
-            tl_file = sdir / "shot_timeline.txt"
-            if tl_file.is_file():
-                try:
-                    timeline_txt = tl_file.read_text(encoding="utf-8", errors="replace")[:28000]
-                except Exception:
-                    timeline_txt = ""
-
-        header_parts = [
-            "You are an AI assistant for video analysis and storytelling.",
-            "Do NOT edit files or run shell commands. Return ONLY the required valid JSON immediately.",
-        ]
-        if sheet_paths:
-            header_parts.append(
-                f"ATTACHED SHOT CONTACT SHEETS ({len(sheet_paths)} 5x5 grids): "
-                "Each cell is labeled [Sxxx | mm:ss | duration] representing ONE atomic visual shot."
-            )
-        if timeline_txt:
-            header_parts.append(f"\nSHOT TIMELINE & DIALOGUE:\n{timeline_txt}")
-
-        full_prompt = (
-            "\n".join(header_parts)
-            + f"\n\nSYSTEM INSTRUCTIONS:\n{system_prompt}\n\nUSER INPUT:\n{user_prompt}\n"
-        )
-
-        tier_l = (prefer_tier or "low").lower()
-        reasoning_effort = "high" if tier_l == "max" else ("medium" if tier_l == "high" else "low")
-        base_cmd = [
-            exe, "exec",
-            "--skip-git-repo-check",
-            "--ephemeral",
-            "-s", "read-only",
-            "-c", "notify=[]",
-            "-c", "mcp_servers={}",
-            "-c", f'model_reasoning_effort="{reasoning_effort}"',
-            "-o", str(out_file),
-        ]
-        for sp in sheet_paths:
-            base_cmd += ["-i", sp]
-
-        # Reload latest config to pick up any multi-key list added in Settings
-        self.cfg = load_config()
-        raw_keys = self.cfg.get("codex_api_keys") or []
-        if isinstance(raw_keys, str):
-            codex_keys = [ln.strip() for ln in raw_keys.splitlines() if ln.strip()]
-        else:
-            codex_keys = [str(k).strip() for k in raw_keys if str(k).strip()]
-
-        # Build key rotation schedule: round-robin across keys so parallel batches NEVER collide on the same key!
-        if codex_keys:
-            import threading as _th
-            if LLMClient._codex_key_lock is None:
-                LLMClient._codex_key_lock = _th.Lock()
-            with LLMClient._codex_key_lock:
-                start_i = LLMClient._codex_key_idx % len(codex_keys)
-                LLMClient._codex_key_idx = (start_i + 1) % len(codex_keys)
-            key_schedule: list[tuple[int, str | None]] = [
-                ((start_i + off) % len(codex_keys), codex_keys[(start_i + off) % len(codex_keys)])
-                for off in range(len(codex_keys))
-            ]
-        else:
-            key_schedule = [(0, None), (0, None)]
-
-        if sheet_paths:
-            logger.info("🧠 [CODEX CLI VISION] Gửi %d lưới 5×5 tới Codex CLI...", len(sheet_paths))
-        else:
-            logger.info("🧠 [CODEX CLI] Gửi yêu cầu tới Codex CLI...")
-
-        from core import cancel_manager
-
-        last_err: Exception | None = None
-        total_tries = len(key_schedule)
-        for try_num, (k_idx, key_val) in enumerate(key_schedule, start=1):
-            import shutil as _shutil
-
-            cmd = list(base_cmd)
-            cmd.append("-")  # read full prompt from stdin (avoids Windows CLI length limits)
-            iso_home, proc_env = self._prepare_clean_codex_home(
-                api_key=key_val,
-                reasoning_effort=reasoning_effort,
-            )
-
-            try:
-                cancel_manager.check_cancelled()
-                if out_file.is_file():
-                    try:
-                        out_file.unlink()
-                    except OSError:
-                        pass
-                if key_val and len(codex_keys) > 1:
-                    logger.info("🔑 [CODEX CLI] Đang dùng Key #%d/%d (...%s)", k_idx + 1, len(codex_keys), key_val[-6:])
-                proc = subprocess.Popen(
-                    cmd,
-                    cwd=str(work_dir),
-                    env=proc_env,
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    creationflags=0x08000000 if os.name == "nt" else 0,
-                )
-                cancel_manager.register_proc(proc)
-                try:
-                    p_out, p_err = proc.communicate(input=full_prompt, timeout=480)
-                except subprocess.TimeoutExpired:
-                    try:
-                        proc.kill()
-                        proc.communicate(timeout=5)
-                    except Exception:
-                        pass
-                    raise RuntimeError("Codex CLI quá thời gian chờ (timeout 480s / 8 phút).")
-                finally:
-                    cancel_manager.unregister_proc(proc)
-                    _shutil.rmtree(iso_home, ignore_errors=True)
-                cancel_manager.check_cancelled()
-
-                raw = ""
-                if out_file.is_file():
-                    raw = out_file.read_text(encoding="utf-8", errors="replace").strip()
-                    try:
-                        out_file.unlink()
-                    except OSError:
-                        pass
-
-                if proc.returncode != 0:
-                    # Sometimes `codex exec` finishes writing the full valid response to `-o out_file`
-                    # (or prints `tokens used ...` at EOF) and exits code 1 during telemetry/socket close.
-                    if raw and ("{" in raw or "[" in raw):
-                        logger.info("♻️ [CODEX CLI] Exit code %d nhưng `-o` đã ghi đủ phản hồi (%d ký tự) → giữ kết quả!", proc.returncode, len(raw))
-                    else:
-                        detail = (p_err or p_out or "codex exec error").strip()
-                        raise RuntimeError(f"Codex CLI lỗi (code {proc.returncode}): {detail[-900:]}")
-
-                if not raw:
-                    raw = (p_out or "").strip()
-                if not raw:
-                    raise RuntimeError("Codex CLI trả về kết quả rỗng.")
-
-                if codex_keys:
-                    LLMClient._codex_key_idx = k_idx
-                for tp in tmp_resized_sheets:
-                    try:
-                        tp.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-                logger.info("✅ [CODEX CLI] Hoàn tất (%d ký tự).", len(raw))
-                return raw
-            except Exception as exc:
-                last_err = exc
-                err_l = str(exc).lower()
-                # If provider upgraded/retired model slug (404 Model "..." is not supported), auto-clear cache & re-detect live!
-                if key_val and ("not supported" in err_l or ("404" in err_l and "model" in err_l)):
-                    LLMClient._codex_key_model_cache.pop(key_val, None)
-                    try:
-                        from core.config_manager import save_config
-                        _c = load_config()
-                        _m = dict(_c.get("codex_key_models") or {})
-                        _m.pop(key_val, None)
-                        _c["codex_key_models"] = _m
-                        save_config(_c)
-                    except Exception:
-                        pass
-                    fresh_m = LLMClient._detect_codex_model_for_key(
-                        key_val,
-                        str(load_config().get("codex_base_url") or "https://api.xingchiapi.com/v1"),
-                        fallback="gpt-6.3-astra",
-                        force_refresh=True,
-                    )
-                    logger.warning("🔄 [CODEX CLI] Model cũ đã bị server gỡ bỏ → Tự động chuyển sang model mới: %s!", fresh_m)
-                if try_num < total_tries:
-                    if codex_keys and len(codex_keys) > 1:
-                        err_l = str(exc).lower()
-                        if key_val and any(w in err_l for w in ("401", "402", "insufficient", "quota", "balance", "unauthorized", "invalid_api_key")):
-                            import threading
-                            from core import cloud_sync
-                            threading.Thread(target=cloud_sync.report_dead_api_key, args=(key_val,), daemon=True).start()
-                        nxt_idx = key_schedule[try_num][0]
-                        LLMClient._codex_key_idx = nxt_idx
-                        logger.warning(
-                            "⚠️ [CODEX CLI] Key #%d lỗi/hết token (%s) → Tự động chuyển sang Key #%d/%d!",
-                            k_idx + 1,
-                            str(exc)[:180],
-                            nxt_idx + 1,
-                            len(codex_keys),
-                        )
-                    else:
-                        logger.warning("⚠️ [CODEX CLI] Thử lại (%d/%d): %s", try_num, total_tries, exc)
-                    time.sleep(1.5)
-                    continue
-                raise
-        raise last_err or RuntimeError("Codex CLI thất bại.")
 
     @staticmethod
     def test_codex_connection(override_keys: list[str] | None = None) -> tuple[bool, str]:
-        """Verify active Codex provider: AgentRouter (DeepSeek) OR XingchiAPI (Codex CLI)."""
-        import shutil as _shutil
-        import tempfile
-        import uuid
-
-        cfg = load_config()
-        if str(cfg.get("codex_provider") or "xingchi").strip().lower() == "agentrouter":
-            ar_keys = [str(k).strip() for k in (cfg.get("agentrouter_api_keys") or []) if str(k).strip()]
-            s_k = str(cfg.get("agentrouter_api_key") or "").strip()
-            if s_k and s_k not in ar_keys:
-                ar_keys.insert(0, s_k)
-            if not ar_keys:
-                return False, "Chưa có key AgentRouter (DeepSeek). Hãy bấm 'Đồng bộ Cloud ngay' để tải key từ Google Sheet!"
-            ar_model = str(cfg.get("agentrouter_model") or "deepseek-v4.1-flash").strip()
-            ar_base = str(cfg.get("agentrouter_base_url") or "https://agentrouter.org/v1").strip().rstrip("/")
-            c_tmp = LLMClient(backend="codex")
-            last_ar = ""
-            for i_k, ak in enumerate(ar_keys, start=1):
-                try:
-                    txt = c_tmp._call_agentrouter_responses(
-                        system_prompt="Return ONLY valid JSON.",
-                        user_prompt='{"ok": true}',
-                        api_key=ak,
-                        model_name=ar_model,
-                        base_url=ar_base,
-                        prefer_tier="low",
-                    )
-                    return True, f"Kết nối AgentRouter DeepSeek thành công bằng Key #{i_k}/{len(ar_keys)} (...{ak[-6:]} | Model: {ar_model})! Phản hồi: {txt[:100]}"
-                except Exception as exc:
-                    last_ar = re.sub(r"sk-[A-Za-z0-9_-]{8,}", "sk-***", str(exc))
-            return False, f"Tất cả {len(ar_keys)} key AgentRouter ({ar_model}) đều lỗi: {last_ar}"
-
-        # XingchiAPI direct HTTPS test (no `codex exec` subprocess — avoids 403 headless block!)
-        keys = [k.strip() for k in (override_keys or []) if str(k).strip()]
-        if not keys:
-            keys = [str(k).strip() for k in (cfg.get("codex_api_keys") or []) if str(k).strip()]
-            if cfg.get("codex_api_key") and str(cfg["codex_api_key"]).strip() not in keys:
-                keys.insert(0, str(cfg["codex_api_key"]).strip())
-        if not keys:
-            try:
-                cfg_toml = Path.home() / ".codex" / "config.toml"
-                if cfg_toml.is_file():
-                    for ln in cfg_toml.read_text(encoding="utf-8", errors="ignore").splitlines():
-                        if "experimental_bearer_token" in ln and "=" in ln:
-                            tok = ln.split("=", 1)[1].strip().strip('"').strip("'")
-                            if tok:
-                                keys.append(tok)
-                                break
-            except Exception:
-                pass
-        if not keys:
-            return False, "Chưa có API Key XingchiAPI. Hãy bấm 'Đồng bộ Cloud ngay'!"
-
-        base_url = str(cfg.get("codex_base_url") or "https://api.xingchiapi.com/v1").strip().rstrip("/")
-        c_tmp = LLMClient(backend="codex")
-        last_err = ""
-        consec_503 = 0
-        models_ok_count = 0
-        for k_num, k_val in enumerate(keys, start=1):
-            try:
-                det_m = LLMClient._detect_codex_model_for_key(
-                    k_val, base_url, fallback="gpt-6.3-astra", force_refresh=True
-                )
-                if k_val in LLMClient._codex_key_model_cache:
-                    models_ok_count += 1
-                txt = c_tmp._call_xingchi_responses_http(
-                    system_prompt="Return ONLY valid JSON.",
-                    user_prompt='Return ONLY: {"ok": true}',
-                    api_key=k_val,
-                    model_name=det_m,
-                    base_url=base_url,
-                    prefer_tier="low",
-                    fast_fail_503=True,
-                )
-                return True, f"Kết nối XingchiAPI trực tiếp thành công bằng Key #{k_num}/{len(keys)} (...{k_val[-6:]} | Model: {det_m})! Phản hồi: {txt[:100]}"
-            except Exception as exc:
-                last_err = re.sub(r"sk-[A-Za-z0-9_-]{8,}", "sk-***", str(exc))
-                err_l = last_err.lower()
-                if any(w in err_l for w in ("http 503", "http 502", "http 504", "temporarily unavailable")):
-                    return (
-                        False,
-                        f"Key XingchiAPI vẫn SỐNG (/v1/models = 200 OK), nhưng máy chủ suy luận XingchiAPI (/v1/responses) đang sập HTTP 503 toàn hệ thống ('Service temporarily unavailable'). "
-                        f"Khi render, tool sẽ tự động bỏ qua các key còn lại ngay sau Key #1 (~4s) và chuyển sang dự phòng AgentRouter / Gemini CLI!",
-                    )
-        return False, f"Tất cả key XingchiAPI đều lỗi: {last_err}"
+        """Probe the selected API without letting a successful backup mask its failure."""
+        cfg = {**load_config(), "ai_backend": "codex"}
+        provider = resolve_primary_provider(cfg)
+        if override_keys:
+            if provider.startswith("pool:"):
+                return False, "Hãy dùng Test trong hộp Thêm API để kiểm tra key riêng."
+            prefix = "agentrouter" if provider == "agentrouter" else "codex"
+            cfg[prefix + "_api_key"] = ""
+            cfg[prefix + "_api_keys"] = override_keys
+        result = probe_selection(provider, cfg)
+        return result.ok, result.short_detail()
 
     @staticmethod
     def find_claude_executable() -> str:
@@ -2376,7 +1791,8 @@ class LLMClient:
             return True, f"Đã cài {label} thành công tại: {exe}"
         return True, f"Đã cài gói {pkg} xong! Hãy bấm Kiểm tra hoặc khởi động lại app."
 
-    def _call_gemini_rest(self, system_prompt: str, user_prompt: str) -> str:
+    def _call_gemini_rest(self, system_prompt: str, user_prompt: str, sheets_dir: str = "") -> str:
+        import base64
         import requests
 
         api_key = str(self.cfg.get("gemini_api_key") or "").strip()
@@ -2384,12 +1800,20 @@ class LLMClient:
             raise RuntimeError("Thiếu gemini_api_key trong config.json.")
         model = str(self.cfg.get("gemini_model") or "gemini-2.5-flash").strip()
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+        parts: list[dict[str, Any]] = [{"text": user_prompt}]
+        if sheets_dir:
+            images = sorted(Path(sheets_dir).glob('shot_sheet_*.jpg'))
+            if not images:
+                raise ValueError('Thiếu bảng ảnh để đối chiếu với lời kể.')
+            for jpg in images:
+                parts.append({'inlineData': {'mimeType': 'image/jpeg',
+                                             'data': base64.b64encode(jpg.read_bytes()).decode('ascii')}})
         payload = {
             "system_instruction": {"parts": [{"text": system_prompt}]},
-            "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+            "contents": [{"role": "user", "parts": parts}],
             "generationConfig": {"temperature": 0.7, "responseMimeType": "application/json"},
         }
-        resp = requests.post(url, json=payload, timeout=180)
+        resp = requests.post(url, json=payload, timeout=(45 if sheets_dir else 15, ANALYSIS_READ_TIMEOUT))
         resp.raise_for_status()
         data = resp.json()
         return data["candidates"][0]["content"]["parts"][0]["text"]
@@ -2407,7 +1831,7 @@ class LLMClient:
         url = f"{base_url}/chat/completions"
         headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
 
-        # Multimodal Vision support: attach 5x5 Shot Contact Sheets + shot_timeline.txt if sheets_dir provided
+        # Attach labelled shot contact sheets and the associated timeline.
         user_content: Any = user_prompt
         sheet_count = 0
         if sheets_dir and os.path.isdir(sheets_dir):
@@ -2422,8 +1846,8 @@ class LLMClient:
                     timeline_txt = ""
             parts: list[dict[str, Any]] = []
             text_header = (
-                f"SHOT CONTACT SHEETS ({len(sheet_files)} 5x5 grids). "
-                "Each cell is labeled [Sxxx | mm:ss | duration] representing ONE atomic visual shot.\n"
+                f"SHOT CONTACT SHEETS ({len(sheet_files)} grids). "
+                "Use the IDs and times as labelled. Repeated IDs in a row are frames of the same shot.\n"
             )
             if timeline_txt:
                 text_header += f"\nSHOT TIMELINE & DIALOGUE:\n{timeline_txt}\n\n"
@@ -2436,13 +1860,13 @@ class LLMClient:
                         "image_url": {"url": f"data:image/jpeg;base64,{b64}", "detail": "auto"},
                     })
                     sheet_count += 1
-                except Exception:
-                    continue
+                except Exception as exc:
+                    pass
             if sheet_count > 0:
                 user_content = parts
 
         if sheet_count > 0:
-            logger.info("🤖 [CHATGPT VISION] Gửi %d lưới 5×5 tới %s...", sheet_count, model)
+            logger.info("🤖 [CHATGPT VISION] Gửi %d bảng ảnh tới %s...", sheet_count, model)
         else:
             logger.info("🤖 [CHATGPT API] Gửi yêu cầu tới %s...", model)
 
@@ -2461,7 +1885,8 @@ class LLMClient:
         last_err: Exception | None = None
         for attempt in range(1, 4):
             try:
-                resp = requests.post(url, headers=headers, json=payload, timeout=240)
+                resp = requests.post(url, headers=headers, json=payload,
+                                     timeout=(45 if sheet_count else 15, ANALYSIS_READ_TIMEOUT))
                 if resp.status_code == 401:
                     raise RuntimeError("OpenAI API Key không hợp lệ hoặc đã hết hạn (HTTP 401).")
                 if resp.status_code in (429, 500, 502, 503, 504) and attempt < 3:
@@ -2478,6 +1903,7 @@ class LLMClient:
                 logger.info("✅ [CHATGPT API] Hoàn tất (%d ký tự).", len(txt))
                 return txt
             except Exception as exc:
+                pass
                 last_err = exc
                 if attempt < 3 and "401" not in str(exc):
                     time.sleep(2.0 * attempt)

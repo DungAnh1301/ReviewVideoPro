@@ -1,6 +1,9 @@
 /**
  * ReviewVideo Pro — Google Sheets 2-Way Cloud Sync (API Keys + Shared YouTube Cookies)
  *
+ * Riêng danh sách API theo web/model, xem HOWTO_API_SHEET.md. Các thao tác
+ * này dùng API_POOL_SECRET riêng, không gọi setupSheets hoặc sửa tab cookie.
+ *
  * HƯỚNG DẪN DÁN VÀO GOOGLE SHEETS:
  * 1. Tạo 1 Google Sheet mới → menu "Tiện ích mở rộng" (Extensions) → "Apps Script".
  * 2. Xóa code mẫu cũ, dán toàn bộ file này vào, đổi SYNC_SECRET bên dưới thành mã riêng của bạn.
@@ -134,9 +137,93 @@ function doGet(e) {
   }
 }
 
+// Keep the allowed spreadsheet, tab and separate secret in Script Properties.
+// Never open a spreadsheet chosen by the request or return raw server errors.
+function _apiPoolRequest(body, write) {
+  const fail = code => _jsonOut({ ok: false, code: code });
+  let lock;
+  try {
+    const props = PropertiesService.getScriptProperties();
+    const secret = props.getProperty("API_POOL_SECRET");
+    if (!secret || secret === SYNC_SECRET || secret !== body.secret) return fail("auth");
+    const sheetId = props.getProperty("API_POOL_SHEET_ID");
+    const gid = props.getProperty("API_POOL_GID") || "0";
+    if (!sheetId || body.sheet_id !== sheetId || String(body.gid) !== gid) return fail("target");
+    if (DriveApp.getFileById(sheetId).getSharingAccess() !== DriveApp.Access.PRIVATE) return fail("public");
+    const sheet = SpreadsheetApp.openById(sheetId).getSheets().find(s => String(s.getSheetId()) === gid);
+    if (!sheet) return fail("target");
+    if (write) {
+      lock = LockService.getScriptLock();
+      if (!lock.tryLock(10000)) return fail("busy");
+    }
+    const data = sheet.getDataRange().getDisplayValues();
+    const headers = data.shift().map(h => h.trim().toLowerCase());
+    const required = ["name", "api", "url", "model"];
+    const fields = required.concat(["id", "enabled", "status"]);
+    if (required.some(k => !headers.includes(k)) ||
+        fields.some(k => headers.indexOf(k) !== headers.lastIndexOf(k))) return fail("headers");
+    const rows = data.map(values => {
+      const row = {};
+      for (const key of fields) row[key] = (values[headers.indexOf(key)] || "").trim();
+      return row;
+    });
+    if (!write) return _jsonOut({ ok: true, entries: rows });
+
+    const entry = {};
+    for (const key of required) {
+      const raw = body.entry && body.entry[key];
+      if (typeof raw !== "string") return fail("invalid");
+      const val = raw.trim();
+      if (!val || val.length > 5000 || /^=|[\x00-\x1f\x7f]/.test(val)) return fail("invalid");
+      entry[key] = val;
+    }
+    entry.url = entry.url.replace(/\/+$/, "");
+    if (!/^https:\/\/[^@\/?#\s\\]+(?:\/[^?#\s\\]*)?$/i.test(entry.url) || /\s/.test(entry.api) ||
+        [entry.name, entry.url, entry.model].some(v => v === entry.api ||
+          (entry.api.length >= 8 && v.includes(entry.api)))) return fail("invalid");
+    const splitModels = value => [...new Set(value.split(/[,;\r\n]+/).map(m => m.trim()).filter(Boolean))];
+    const models = splitModels(entry.model);
+    if (!models.length || models.some(m => m.startsWith("="))) return fail("invalid");
+    entry.model = models.join(", ");
+    const sameKey = r => r.api === entry.api && r.url.replace(/\/+$/, "") === entry.url;
+    if (body.action === "update_api_models") {
+      const matches = rows.filter(r => sameKey(r) && r.name === entry.name && r.id === body.id &&
+        splitModels(r.model).join(", ") === body.previous_model);
+      if (matches.length !== 1) return fail("conflict");
+      const old = matches[0];
+      if (!/^(1|true|yes|on|active|enabled)?$/i.test(old.enabled) ||
+          /^(0|false|off|disabled|dead|inactive|expired|invalid|blocked|banned|deleted|error|no)$/i.test(old.status))
+        return fail("conflict");
+      if (rows.some(r => r !== old && sameKey(r) && splitModels(r.model).some(m => models.includes(m))))
+        return fail("duplicate");
+      sheet.getRange(rows.indexOf(old) + 2, headers.indexOf("model") + 1, 1, 1)
+        .setNumberFormat("@").setValues([[entry.model]]);
+      SpreadsheetApp.flush();
+      return _jsonOut({ok: true, updated: true});
+    }
+    if (rows.some(r => sameKey(r) && splitModels(r.model).some(m => models.includes(m)))) return fail("duplicate");
+    entry.id = headers.includes("id") ? Utilities.getUuid() : "";
+    entry.enabled = "TRUE";
+    entry.status = "active";
+    const values = headers.map(h => fields.includes(h) ? entry[h] : "");
+    const next = sheet.getLastRow() + 1;
+    if (next > sheet.getMaxRows()) sheet.insertRowsAfter(next - 1, 1);
+    sheet.getRange(next, 1, 1, values.length).setNumberFormat("@").setValues([values]);
+    SpreadsheetApp.flush();
+    return _jsonOut({ ok: true, id: entry.id });
+  } catch (err) {
+    return fail("sheet");
+  } finally {
+    if (lock && lock.hasLock()) lock.releaseLock();
+  }
+}
+
 function doPost(e) {
   try {
     const body = JSON.parse((e && e.postData && e.postData.contents) ? e.postData.contents : "{}");
+    if (["read_api_pool", "add_api_pool_entry", "update_api_models"].includes(body.action)) {
+      return _apiPoolRequest(body, body.action !== "read_api_pool");
+    }
     if (!_checkSecret(body.secret)) {
       return _jsonOut({ ok: false, error: "Sai mã bí mật (SYNC_SECRET)." });
     }

@@ -183,7 +183,7 @@ class AntigravityProcessor:
             except Exception:
                 cfg_pref = "auto:hydrogen"
 
-        active_pref = env_override or cfg_pref or "auto:hydrogen"
+        active_pref = cfg_pref or env_override or "auto:hydrogen"
         tier_norm = (prefer_tier or "").strip().lower()
         want_low = (tier_norm == "low") or (not tier_norm and frame_count > 200)
 
@@ -216,6 +216,12 @@ class AntigravityProcessor:
                 cand_id = f"{fam_prefix}{sfx}"
                 if cand_id in avail_map and all(p["model"] != cand_id for p in profiles):
                     profiles.append({"model": cand_id, "effort": "", "label": avail_map[cand_id]})
+            if not profiles:
+                # Keep the selected family when CLI discovery returns a stale catalogue.
+                known = dict(cls.DEFAULT_KNOWN_MODELS)
+                cand_id = next((fam_prefix + s for s in tier_suffixes if fam_prefix + s in known),
+                               fam_prefix + tier_suffixes[0])
+                profiles.append({"model": cand_id, "effort": "", "label": known.get(cand_id, cand_id)})
             # Add safe cross-family fallback if primary family quota is exhausted
             for fb_id in ("gemini-4-hydrogen-low", "gemini-4-carbon-low", "gemini-4-neon-low"):
                 if fb_id in avail_map and all(p["model"] != fb_id for p in profiles):
@@ -383,7 +389,7 @@ class AntigravityProcessor:
 
     @classmethod
     def analyze_prompt(cls, system_prompt: str, user_prompt: str, job_dir: str = "", prefer_tier: str = "",
-                       max_attempts: int | None = None) -> str:
+                       max_attempts: int | None = None, preferred_model: str = "") -> str:
         """Thực thi prompt văn bản thuần qua Antigravity CLI (cho Countdown, kịch bản batch, text summarization)."""
         exe = cls.ensure_installed()
         if not job_dir:
@@ -402,7 +408,7 @@ class AntigravityProcessor:
         short_request = (
             "Read antigravity_request.txt in the current directory. Follow all instructions in the request file and return ONLY the required JSON immediately."
         )
-        candidate_profiles = cls.get_candidate_profiles(prefer_tier=prefer_tier)
+        candidate_profiles = cls.get_candidate_profiles(prefer_tier=prefer_tier, preferred_model=preferred_model)
         max_retries = max(1, int(max_attempts)) if max_attempts is not None else max(3, len(candidate_profiles))
         last_error = None
         for attempt in range(1, max_retries + 1):
@@ -481,14 +487,15 @@ class AntigravityProcessor:
     @classmethod
     def analyze_local_video(cls, system_prompt: str, user_prompt: str,
                             job_dir: str, video_path: str = "",
-                            max_attempts: int | None = None) -> str:
+                            max_attempts: int | None = None, preferred_model: str = "") -> str:
         exe = cls.ensure_installed()
         job_dir = os.path.abspath(job_dir or tempfile.gettempdir())
 
         # Nếu không có video_path hoặc file không tồn tại: tự động chạy chế độ phân tích prompt thuần
         if not video_path or not os.path.isfile(video_path):
             logger.info("ℹ️ [ANTIGRAVITY] Không có video proxy local, chuyển sang phân tích prompt nội dung...")
-            return cls.analyze_prompt(system_prompt, user_prompt, job_dir, max_attempts=max_attempts)
+            return cls.analyze_prompt(system_prompt, user_prompt, job_dir, max_attempts=max_attempts,
+                                      preferred_model=preferred_model)
 
         video_path = os.path.abspath(video_path)
         if os.path.commonpath([job_dir, video_path]) != job_dir:
@@ -573,7 +580,7 @@ class AntigravityProcessor:
             f"SYSTEM INSTRUCTIONS:\n{system_prompt}\n\nUSER INPUT:\n{user_prompt}\n"
         )
         Path(request_path).write_text(request_body, encoding="utf-8")
-        candidate_profiles = cls.get_candidate_profiles(frame_count=sampled_frame_count)
+        candidate_profiles = cls.get_candidate_profiles(frame_count=sampled_frame_count, preferred_model=preferred_model)
         if sampled_frame_count > 200:
             logger.info(
                 "⚡ [ANTIGRAVITY CAPACITY] Storyboard gửi %d frames (> 200 frames) -> Tự động chuyển ưu tiên sang '%s' để tránh lỗi 503 No capacity.",

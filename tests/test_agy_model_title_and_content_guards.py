@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import copy
 import os
 import tempfile
 import unittest
@@ -35,6 +36,8 @@ from review_engine.youtube_storyteller_ai import AdaptiveStorytellerAI
 
 
 class TestAgyModelTitleAndContentGuards(unittest.TestCase):
+    @patch.object(AntigravityProcessor, "_cached_models", AntigravityProcessor.DEFAULT_KNOWN_MODELS)
+    @patch.object(AntigravityProcessor, "discover_available_models", lambda **kwargs: list(AntigravityProcessor.DEFAULT_KNOWN_MODELS))
     def test_agy_model_family_auto_and_pinned_selection(self) -> None:
         opts = AntigravityProcessor.list_selectable_models(force_refresh=False)
         keys = [k for k, _ in opts]
@@ -183,11 +186,31 @@ class TestAgyModelTitleAndContentGuards(unittest.TestCase):
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         from PySide6.QtWidgets import QApplication
         import app_gui
+        from core.config_manager import DEFAULT_CONFIG
 
         app = QApplication.instance() or QApplication([])
-        with patch.object(app_gui, "save_config", lambda *a, **kw: None), \
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        cfg.update(ai_backend="agy", agy_preferred_model="auto:hydrogen", last_input_links="")
+
+        def save_config(value):
+            cfg.clear()
+            cfg.update(copy.deepcopy(value))
+
+        with tempfile.TemporaryDirectory() as state_dir, \
+             patch.object(app_gui, "DATA_DIR", Path(state_dir)), \
+             patch.object(app_gui, "load_config", lambda: copy.deepcopy(cfg)), \
+             patch.object(app_gui, "save_config", save_config), \
+             patch.object(app_gui, "list_capcut_voices", return_value=[]), \
+             patch.object(AntigravityProcessor, "executable", return_value="fake-agy.exe"), \
+             patch.object(AntigravityProcessor, "discover_available_models", return_value=AntigravityProcessor.DEFAULT_KNOWN_MODELS), \
+             patch.object(AntigravityProcessor, "_cached_models", AntigravityProcessor.DEFAULT_KNOWN_MODELS), \
+             patch.object(app_gui.ReviewVideoApp, "_sync_api_pool_from_sheet", lambda *a, **kw: None), \
              patch.object(app_gui.ReviewVideoApp, "_run_cloud_sync", lambda *a, **kw: None), \
              patch.object(app_gui.ReviewVideoApp, "_check_github_update", lambda *a, **kw: None), \
+             patch.object(app_gui.ReviewVideoApp, "_start_avatar_batch", lambda *a, **kw: None), \
+             patch.object(app_gui.ReviewVideoApp, "_refresh_disk_usage", lambda *a, **kw: None), \
+             patch.object(app_gui.ReviewVideoApp, "_save_workspace_splitters", lambda *a, **kw: None), \
+             patch("requests.sessions.Session.request", side_effect=AssertionError("network disabled")), \
              patch.object(app_gui.ReviewVideoApp, "_refresh_agy_quota", lambda *a, **kw: None):
             win = app_gui.ReviewVideoApp()
             try:

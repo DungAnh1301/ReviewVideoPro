@@ -33,6 +33,7 @@ INCLUDE_FILES = [
     "CAI_DAT_MAY_MOI.bat",
     "CHAY_APP_DEBUG.bat",
     "google_apps_script_sync.gs",
+    "HOWTO_API_SHEET.md",
 ]
 INCLUDE_DIRS = [
     "core",
@@ -43,7 +44,7 @@ INCLUDE_DIRS = [
     "vendor",
     "luts",
 ]
-EXCLUDE_DIR_NAMES = {"__pycache__", ".git", ".pytest_cache", "data", "temp", "output", "runtime", "release_out"}
+EXCLUDE_DIR_NAMES = {"__pycache__", ".git", ".pytest_cache", "cache", "data", "temp", "output", "runtime", "release_out"}
 EXCLUDE_FILE_NAMES = {"config.json", "hardware_profile.json", "youtube_cookies.txt", ".env"}
 EXCLUDE_EXTS = {".pyc", ".pyo", ".mp4", ".wav", ".mp3", ".log", ".tmp"}
 

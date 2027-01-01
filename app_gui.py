@@ -23,6 +23,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -52,6 +53,13 @@ from core.batch_queue import JobQueue  # noqa: E402
 from core.channel_avatar import detect_source_platform, fetch_channel_info_and_avatar  # noqa: E402
 from core.config_manager import DATA_DIR, OUTPUT_DIR, load_config, save_config  # noqa: E402
 from core.voice_engine import VoiceEngine, list_capcut_voices  # noqa: E402
+from core.api_pool import (  # noqa: E402
+    DEFAULT_API_POOL_GID, DEFAULT_API_POOL_SHEET_ID, add_api_pool_entry,
+    api_choice_groups, api_sources, apply_api_pool_entries, apply_api_pool_entry,
+    can_use_legacy_api_pool,
+    fetch_api_pool, legacy_api_pool_entries, model_names, normalize_api_pool_entry, save_local_models,
+    source_row, update_api_models,
+)
 from review_engine.capcut_draft_exporter import default_capcut_drafts_dir, scan_capcut_draft_folders  # noqa: E402
 from review_engine.pipeline import ReviewPipeline  # noqa: E402
 from studios.frame_studio import FrameStudioDialog, format_frame_summary, normalize_frame_transform  # noqa: E402
@@ -68,12 +76,15 @@ from PySide6.QtWidgets import (  # noqa: E402
     QDoubleSpinBox,
     QFileDialog,
     QFrame,
+    QFormLayout,
     QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QInputDialog,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QMainWindow,
     QMessageBox,
     QPlainTextEdit,
@@ -1402,13 +1413,14 @@ class CloudSyncWorker(QThread):
         if self.mode == "upload_cookie":
             res = cloud_sync.upload_my_cookie(owner=self.owner)
         elif self.mode == "rotate_cookie":
-            ok, msg = cloud_sync.mark_current_cookie_dead_and_rotate()
+            ok, msg = cloud_sync.mark_current_cookie_dead_and_rotate(include_api_keys=True)
             res = {"ok": ok, "message": f"Đã đổi sang cookie của {msg}" if ok else msg, "error": "" if ok else msg}
         else:
             res = cloud_sync.pull_cloud_state(
                 url=self.url,
                 secret=self.secret,
                 force_overwrite_cookie=self.force_cookie,
+                include_api_keys=True,
             )
         self.finished_sync.emit(res)
 
@@ -1501,6 +1513,222 @@ class AiPreflightWorker(QThread):
             self.finished_preflight.emit(results, session, None)
         except Exception as exc:
             self.failed_preflight.emit(str(exc))
+
+
+class _AsyncTaskWorker(QThread):
+    """Generic background QThread so NO GUI button ever freezes or lags the main Qt event loop."""
+
+    done = Signal(object, str)  # (result, error_str)
+
+    def __init__(self, fn, parent=None):
+        super().__init__(parent)
+        self._fn = fn
+
+    def run(self) -> None:
+        try:
+            res = self._fn()
+            self.done.emit(res, "")
+        except Exception as exc:
+            self.done.emit(None, str(exc))
+
+
+
+class AddApiDialog(QDialog):
+    """Test and save the exact credentials entered here without changing the active AI."""
+
+    def __init__(self, parent, sheet_id: str, gid: str, current: dict | None = None,
+                 *, keep_one_of: set[str] | None = None):
+        super().__init__(parent)
+        self.setWindowTitle("Cập nhật model" if current else "Thêm API")
+        self.setMinimumWidth(530)
+        self.current = current
+        self.keep_one_of = keep_one_of
+        self.local_models = ""
+        self.sheet_id, self.gid = sheet_id, gid
+        self.saved_entry: dict[str, Any] | None = None
+        self._busy = False
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        self.fields = {}
+        for key, label, example in (
+            ("name", "Tên", "Tên hiển thị trong danh sách AI"),
+            ("api", "API Key", "Dán khóa API"),
+            ("url", "Web URL", "https://api.example.com/v1"),
+            ("model", "Model", "Nhập nhiều model cách nhau bằng dấu phẩy"),
+        ):
+            field = QLineEdit()
+            field.setPlaceholderText(example)
+            if key == "api":
+                field.setEchoMode(QLineEdit.EchoMode.Password)
+            if current and key != "model":
+                field.setText(current[key])
+                field.setReadOnly(True)
+            self.fields[key] = field
+            form.addRow(label, field)
+        layout.addLayout(form)
+        bar = QHBoxLayout()
+        self.fetch_btn = QPushButton("Lấy danh sách model")
+        self.fetch_btn.setAutoDefault(False)
+        self.fetch_btn.clicked.connect(self._fetch_models)
+        self.counter = QLabel()
+        bar.addWidget(self.fetch_btn)
+        bar.addStretch()
+        bar.addWidget(self.counter)
+        layout.addLayout(bar)
+        self.models = QListWidget()
+        self.models.setMinimumHeight(125)
+        self.models.setMaximumHeight(260)
+        self.models.itemChanged.connect(self._checked_models_changed)
+        self.fields["model"].textChanged.connect(self._sync_checks)
+        for key in ("api", "url"):
+            self.fields[key].textChanged.connect(self._reset_catalog)
+        layout.addWidget(self.models)
+        if current:
+            if self.keep_one_of is None:
+                self.keep_one_of = {current["model"]}
+            original = source_row(current)
+            names = [r["model"] for r in parent._api_pool_records if source_row(r) == original]
+            self.fields["model"].setText(", ".join(names))
+        self._reset_catalog()
+        hint = ("Tích model cần dùng hoặc nhập tay. Test chỉ gọi model đầu tiên trong ô Model."
+                + (" Lưu trên máy giữ nguyên các model trên Sheet." if current else ""))
+        self.status = QLabel(hint)
+        for field in self.fields.values():
+            field.textChanged.connect(lambda _: self.status.setText(hint))
+        self.status.setTextFormat(Qt.TextFormat.PlainText)
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+        actions = QHBoxLayout()
+        self.test_btn = QPushButton("Test model đầu")
+        self.save_btn = QPushButton("Lưu lên Sheet")
+        self.save_btn.setProperty("class", "btn-primary")
+        cancel = QPushButton("Hủy")
+        for button in (self.test_btn, self.save_btn, cancel):
+            button.setAutoDefault(False)
+        self.test_btn.clicked.connect(lambda: self._submit(save=False))
+        self.save_btn.clicked.connect(lambda: self._submit(save=True))
+        cancel.clicked.connect(self.reject)
+        actions.addWidget(self.test_btn)
+        actions.addStretch()
+        actions.addWidget(cancel)
+        if current:
+            self.local_btn = QPushButton("Lưu trên máy")
+            self.local_btn.setAutoDefault(False)
+            self.local_btn.clicked.connect(lambda: self._submit(save=True, local=True))
+            actions.addWidget(self.local_btn)
+        actions.addWidget(self.save_btn)
+        layout.addLayout(actions)
+
+    def _reset_catalog(self) -> None:
+        self._show_models([])
+
+    def _show_models(self, available: list[str]) -> None:
+        selected = model_names(self.fields["model"].text())
+        self.models.blockSignals(True)
+        try:
+            self.models.clear()
+            for name in dict.fromkeys([*selected, *available]):
+                item = QListWidgetItem(name, self.models)
+                item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                item.setCheckState(Qt.CheckState.Checked if name in selected else Qt.CheckState.Unchecked)
+                if available and name not in available:
+                    item.setToolTip("Đã lưu trước đó. Web không trả về model này trong lần tải vừa rồi.")
+        finally:
+            self.models.blockSignals(False)
+        self.models.setVisible(bool(self.models.count()))
+        self._sync_checks()
+
+    def _sync_checks(self) -> None:
+        selected = set(model_names(self.fields["model"].text()))
+        self.counter.setText(f"Đã chọn {len(selected)} model")
+        self.models.blockSignals(True)
+        try:
+            for i in range(self.models.count()):
+                item = self.models.item(i)
+                item.setCheckState(Qt.CheckState.Checked if item.text() in selected else Qt.CheckState.Unchecked)
+        finally:
+            self.models.blockSignals(False)
+
+    def _checked_models_changed(self, item) -> None:
+        names = model_names(self.fields["model"].text())
+        if item.checkState() == Qt.CheckState.Checked:
+            names.append(item.text())
+        else:
+            names = [name for name in names if name != item.text()]
+        self.fields["model"].setText(", ".join(dict.fromkeys(names)))
+
+    def _fetch_models(self) -> None:
+        from review_engine.api_transport import fetch_api_models
+
+        url, key = (self.fields[k].text().strip() for k in ("url", "api"))
+        if not url or not key:
+            self.status.setText("Điền API Key và Web URL trước khi lấy danh sách.")
+            return
+        self._busy = True
+        self.setEnabled(False)
+        self.status.setText("Đang lấy danh sách model…")
+
+        def done(names, error):
+            self._busy = False
+            self.setEnabled(True)
+            if error:
+                self.status.setText("⚠️ " + error.replace(key, "***"))
+                return
+            self._show_models(names)
+            self.status.setText(f"Web trả về {len(names)} model. Tích model cần dùng rồi bấm Lưu.")
+
+        self.parent()._run_async(lambda: fetch_api_models(url, key), done)
+
+    def reject(self) -> None:
+        if not self._busy:
+            super().reject()
+
+    def _submit(self, save: bool, local: bool = False) -> None:
+        raw = {key: edit.text().strip() for key, edit in self.fields.items()}
+        try:
+            entry = normalize_api_pool_entry(raw)
+        except ValueError as exc:
+            self.status.setText(f"⚠️ {exc}")
+            return
+
+        names = model_names(entry["model"])
+        if save and self.keep_one_of and self.keep_one_of.isdisjoint(names):
+            self.status.setText("Hãy giữ lại ít nhất một model hiện có để duy trì lựa chọn này.")
+            return
+        if local:
+            original = model_names(source_row(self.current)["model"])
+            if not set(original).issubset(names):
+                self.status.setText("Lưu trên máy chỉ thêm model riêng. Để bỏ model chung, chọn Lưu lên Sheet.")
+                return
+            self.local_models = entry["model"]
+            self.accept()
+            return
+        self._busy = True
+        self.setEnabled(False)
+        self.status.setText("Đang lưu lên Google Sheet…" if save else "Đang kiểm tra API…")
+
+        def _job():
+            if save:
+                if self.current:
+                    return update_api_models(self.current, entry["model"], sheet_id=self.sheet_id, gid=self.gid)
+                return add_api_pool_entry(entry, sheet_id=self.sheet_id, gid=self.gid)
+            from review_engine.api_transport import test_api_entry
+
+            test_api_entry({**entry, "model": names[0]})
+
+        def _done(result, err):
+            self._busy = False
+            self.setEnabled(True)
+            if err:
+                self.status.setText("⚠️ " + err.replace(entry["api"], "***"))
+            elif save:
+                self.saved_entry = result
+                self.accept()
+            else:
+                self.status.setText(f"✅ {names[0]} đã phản hồi.")
+
+        self.parent()._run_async(_job, _done)
+
 
 
 class CustomApiDialog(QDialog):
@@ -1603,6 +1831,9 @@ class ReviewVideoApp(QMainWindow):
         self.ai_preflight_worker: AiPreflightWorker | None = None
         self._ai_preflight_workers: list[AiPreflightWorker] = []
         self._ai_probe_seq: int = 0
+        self._bg_workers: list[_AsyncTaskWorker] = []
+        self._api_pool_records: list[dict[str, Any]] = []
+        self._api_groups: dict[str, list[dict[str, Any]]] = {}
 
         self.setWindowTitle("ReviewVideo Pro")
         self._win32_hicons: list[int] = []
@@ -1621,7 +1852,11 @@ class ReviewVideoApp(QMainWindow):
         self._refresh_queue_table()
         if AntigravityProcessor.executable():
             self._refresh_agy_quota()
-        self._run_cloud_sync(mode="pull", silent=True)
+        self._api_bootstrap_after_cloud = can_use_legacy_api_pool(self.cfg)
+        cloud_started = self._run_cloud_sync(mode="pull", silent=True)
+        if not self._api_bootstrap_after_cloud or not cloud_started:
+            self._api_bootstrap_after_cloud = False
+            self._sync_api_pool_from_sheet(silent=True)
         # Silent background GitHub Release check on startup (only notifies if a newer version exists!)
         QTimer.singleShot(2500, lambda: self._check_github_update(silent=True))
 
@@ -2522,7 +2757,7 @@ class ReviewVideoApp(QMainWindow):
         b_agy = QPushButton("⚡ Gemini CLI (Antigravity — AGY)")
         b_agy.setObjectName("PillBtn")
         b_agy.setCheckable(True)
-        b_codex = QPushButton("🧠 Codex CLI (ChatGPT — gpt-6.1-sol)")
+        b_codex = QPushButton("🧠 API / Model")
         b_codex.setObjectName("PillBtn")
         b_codex.setCheckable(True)
         b_custom = QPushButton("🔌 API Tùy Chỉnh (URL + Key + Model)")
@@ -2593,33 +2828,40 @@ class ReviewVideoApp(QMainWindow):
         l1.addWidget(self.agy_panel)
 
         # Panel B: Codex CLI
-        from review_engine.llm_client import LLMClient as _LLMCheck
-
         self.codex_panel = QWidget()
         self.codex_panel.setObjectName("TransparentBox")
         cdx_v = QVBoxLayout(self.codex_panel)
         cdx_v.setContentsMargins(0, 4, 0, 0)
         cdx_v.setSpacing(8)
-        codex_exe = _LLMCheck.find_codex_executable() or "Chưa tìm thấy codex.cmd"
-        saved_k_cnt = len([k for k in (self.cfg.get("codex_api_keys") or []) if str(k).strip()])
-        self.lbl_codex_status = _lbl(
-            f"CLI: {codex_exe}  •  Cloud Keys: {saved_k_cnt} key sẵn sàng",
-            "SubtleHint",
-        )
+        self.lbl_codex_status = _lbl("", "SubtleHint")
+        self.lbl_codex_status.setWordWrap(True)
         cdx_v.addWidget(self.lbl_codex_status)
 
         srv_row = QHBoxLayout()
         srv_row.setSpacing(8)
-        srv_row.addWidget(_lbl("Server API:"))
+        srv_row.addWidget(_lbl("API đang chọn"))
         self.cmb_codex_provider = QComboBox()
-        self.cmb_codex_provider.addItem("XingchiAPI (gpt-6.3-astra — tự đồng bộ Sheet)", "xingchi")
-        self.cmb_codex_provider.addItem("AgentRouter (DeepSeek — tự đồng bộ Sheet)", "agentrouter")
-        cur_prov = str(self.cfg.get("codex_provider") or "xingchi").strip().lower()
-        self.cmb_codex_provider.setCurrentIndex(1 if cur_prov == "agentrouter" else 0)
+        self._api_pool_records = self._local_api_pool_records(self.cfg)
+        self._populate_api_pool_combo(
+            self._api_pool_records,
+            selected_id=str(self.cfg.get("api_pool_selected_id") or ""),
+            selected_provider=str(self.cfg.get("codex_provider") or "xingchi"),
+        )
         self.cmb_codex_provider.currentIndexChanged.connect(self._on_codex_provider_changed)
         srv_row.addWidget(self.cmb_codex_provider, 1)
-        srv_row.addStretch()
         cdx_v.addLayout(srv_row)
+        api_actions = QHBoxLayout()
+        for label, action in (
+            ("🔄 API Sheet", lambda: self._sync_api_pool_from_sheet(silent=False)),
+            ("＋ Thêm API", self._add_api),
+            ("Cập nhật model", self._update_api_models),
+        ):
+            button = QPushButton(label)
+            button.clicked.connect(action)
+            api_actions.addWidget(button)
+        api_actions.addStretch()
+        cdx_v.addLayout(api_actions)
+        self._refresh_api_pool_status()
 
         self.ar_box = QWidget()
         self.ar_box.setObjectName("TransparentBox")
@@ -2733,10 +2975,12 @@ class ReviewVideoApp(QMainWindow):
         ai_pref_row.setSpacing(8)
         self.chk_ai_strict = QCheckBox("Strict")
         self.chk_ai_strict.setToolTip(
-            "BẬT (Strict): chỉ dùng đúng AI đã chọn — nếu AI lỗi thì job dừng ngay, không tự chuyển.\n"
-            "TẮT (Auto — khuyến nghị): kiểm tra AI thật đầu job, tự chuyển sang AI khỏe tiếp theo và khóa cho cả job."
+            "XingchiAPI thử các model trong cùng nhóm, kể cả khi bật Strict.\n"
+            "Bật Strict để giới hạn trong AI đã chọn. Tắt Strict để dùng API dự phòng khi cần.\n"
+            "Mất kết nối sẽ thử lại cùng AI trước. Lỗi định dạng JSON được sửa tại AI đang dùng."
         )
-        self.chk_ai_strict.setChecked(str(self.cfg.get("ai_fallback_mode") or "auto").strip().lower() == "strict")
+        from review_engine.ai_preflight import is_strict_mode
+        self.chk_ai_strict.setChecked(is_strict_mode(self.cfg))
         self.chk_ai_strict.toggled.connect(self._on_ai_strict_toggled)
         self.lbl_ai_preflight = _lbl("AI: chưa kiểm tra — bấm Test hoặc chạy job.", "SubtleHint")
         self.lbl_ai_preflight.setWordWrap(True)
@@ -2756,6 +3000,7 @@ class ReviewVideoApp(QMainWindow):
         self.ai_grp.idClicked.connect(self._on_ai_backend_toggled)
         initial_btn = 1 if cur_backend == "codex" else (2 if cur_backend.startswith("custom:") else 0)
         self._on_ai_backend_toggled(initial_btn, save_now=False)
+        self._refresh_selected_ai_status(self.cfg)
         lay.addWidget(c1)
 
         # Bento Row 2 (2 Equal Columns): YouTube Cloud Cookie (Left) | CapCut Drafts Folder (Right)
@@ -3463,9 +3708,9 @@ class ReviewVideoApp(QMainWindow):
         fr = self.frame_transform.get("ratio", "16:9") if use_custom_frame else "Khung Gốc"
         cur_be = self._current_ai_backend()
         if cur_be == "codex":
-            ai_lbl = "Codex CLI (gpt-6.1-sol)"
+            ai_lbl = self.cmb_codex_provider.currentText() if hasattr(self, "cmb_codex_provider") else "API / Model"
             if hasattr(self, "lbl_sb_agy"):
-                self.lbl_sb_agy.setText("● AI: Codex CLI")
+                self.lbl_sb_agy.setText(f"● AI: {ai_lbl}")
                 self.lbl_sb_agy.setStyleSheet("color: #38BDF8; font-size: 11.5px; font-weight: 600;")
         elif cur_be.startswith("custom:"):
             from review_engine.ai_preflight import provider_label
@@ -4481,7 +4726,7 @@ class ReviewVideoApp(QMainWindow):
         save_config(self.cfg)
         self._refresh_active_cfg_summary()
         if hasattr(self, "lbl_ai_preflight"):
-            self._run_ai_preflight_async(force=False, show_popup=False)
+            self._refresh_selected_ai_status(self.cfg)
 
     def _copy_queue_job_text(self, jid: str, with_hashtags: bool = True):
         job = next((j for j in self.queue.snapshot() if str(j.get("id")) == str(jid)), None)
@@ -4812,6 +5057,324 @@ class ReviewVideoApp(QMainWindow):
         d.mkdir(parents=True, exist_ok=True)
         os.startfile(str(d))
 
+    def _run_async(self, fn, on_done) -> None:
+        w = _AsyncTaskWorker(fn, self)
+        self._bg_workers.append(w)
+
+        def _cleanup(res, err):
+            try:
+                self._bg_workers.remove(w)
+            except ValueError:
+                pass
+            on_done(res, err)
+
+        w.done.connect(_cleanup)
+        # Release completed callbacks, including any credentials used for an API test.
+        w.finished.connect(w.deleteLater)
+        w.start()
+
+
+    def _selected_api_group(self) -> list[dict[str, Any]]:
+        return self._api_groups.get(self.cmb_codex_provider.currentData(), [])
+
+
+    def _populate_api_pool_combo(
+        self,
+        entries: list[dict[str, Any]],
+        selected_id: str = "",
+        selected_provider: str = "",
+    ) -> None:
+        self._api_pool_records = entries
+        groups = api_choice_groups(entries)
+        self._api_groups = {group[0]["id"]: group for group in groups}
+        combo = self.cmb_codex_provider
+        prev = combo.blockSignals(True)
+        try:
+            combo.clear()
+            labels = {}
+            ids: dict[str, list[str]] = {}
+            for rid, group in self._api_groups.items():
+                row = group[0]
+                label = "XingchiAPI · Tự động" if len(group) > 1 else f"{row['name']} · {row['model']}"
+                labels[rid] = label
+                ids.setdefault(label, []).append(rid)
+                if any(member["id"] == selected_id for member in group):
+                    selected_id = rid
+            # A Sheet reorder must not swap the displayed numbers for equivalent keys.
+            suffix = {rid: i for group in ids.values() if len(group) > 1
+                      for i, rid in enumerate(sorted(group), start=1)}
+            for rid, label in labels.items():
+                if rid in suffix:
+                    label += f" (#{suffix[rid]})"
+                combo.addItem(label, rid)
+                group = self._api_groups[rid]
+                if len(group) > 1:
+                    priority = " → ".join(dict.fromkeys(row["model"] for row in group))
+                    sources = ", ".join(dict.fromkeys(row["name"] for row in group))
+                    combo.setItemData(combo.count() - 1, f"{sources}\nƯu tiên {priority}", Qt.ItemDataRole.ToolTipRole)
+            # Missing preferences stay missing. Avoid displaying a different API as selected.
+            combo.setPlaceholderText("API đã chọn không còn trong Sheet" if selected_id else "Chưa có API")
+            if selected_id:
+                chosen = combo.findData(selected_id)
+            else:
+                chosen = next((i for i, group in enumerate(groups) if group[0]["provider"] == selected_provider),
+                              0 if groups else -1)
+            combo.setCurrentIndex(chosen)
+        finally:
+            combo.blockSignals(prev)
+
+
+    def _add_api(self) -> None:
+        dialog = AddApiDialog(self, *self._api_pool_target())
+        if dialog.exec() == QDialog.DialogCode.Accepted and dialog.saved_entry:
+            self._sync_api_pool_from_sheet(silent=True, added=dialog.saved_entry)
+        dialog.deleteLater()
+
+
+    def _update_api_models(self) -> None:
+        group = self._selected_api_group()
+        if not group:
+            QMessageBox.information(self, "Cập nhật model", "Hãy chọn một API trong danh sách.")
+            return
+        current = group[0]
+        keep_one_of = {row["model"] for row in group}
+        sources = api_sources(group)
+        if len(sources) > 1:
+            choices = {f"{i}. {row['name']} · {row['model']}": row for i, row in enumerate(sources, 1)}
+            choice, accepted = QInputDialog.getItem(
+                self, "Cập nhật model", "Chọn dòng API cần sửa", list(choices), 0, False,
+            )
+            if not accepted:
+                return
+            current = choices[choice]
+            # Other source rows still belong to this selection after the edit.
+            keep_one_of = set()
+        dialog = AddApiDialog(self, *self._api_pool_target(), current=current, keep_one_of=keep_one_of)
+        try:
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return
+            if dialog.local_models:
+                cfg = load_config()
+                cfg.setdefault("api_pool_records", self._api_pool_records)
+                cfg.setdefault("api_pool_selected_id", group[0]["id"])
+                saved = save_local_models(current, dialog.local_models, cfg)
+                self._show_api_records(saved)
+                self.statusBar().showMessage("Đã lưu lựa chọn model trên máy. Google Sheet giữ nguyên.")
+            elif dialog.saved_entry:
+                self._sync_api_pool_from_sheet(silent=True, added=dialog.saved_entry, replaced=current)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Cập nhật model", str(exc))
+        finally:
+            dialog.deleteLater()
+
+
+    def _sync_api_pool_from_sheet(self, silent: bool = False, added: dict | None = None,
+                                  replaced: dict | None = None) -> None:
+        sheet_id, gid = self._api_pool_target()
+        self._api_sync_seq = seq = getattr(self, "_api_sync_seq", 0) + 1
+        self.statusBar().showMessage("✅ Đã lưu API. Đang tải lại danh sách…" if added else "⏳ Đang đồng bộ API Sheet…")
+
+        def _done(entries, err):
+            if seq != self._api_sync_seq:
+                return
+            if err and not added:
+                self.statusBar().showMessage(f"⚠️ Không đồng bộ được API Sheet. {err}")
+                if not silent:
+                    QMessageBox.warning(self, "API Sheet", err)
+                return
+            # Read the user's latest choice on the GUI thread, after the slow network call.
+            cfg = load_config()
+            local = isinstance(entries, dict) and "local_entries" in entries
+            if local:
+                if not can_use_legacy_api_pool(cfg):
+                    return
+                entries = entries["local_entries"]
+            try:
+                if err:
+                    entries = api_sources(self._local_api_pool_records(cfg))
+                    if replaced:
+                        entries = [r for r in entries if r != source_row(replaced)]
+                    if not any(row["id"] == added["id"] for row in entries):
+                        entries = [*entries, added]
+                if local:
+                    cfg = self._save_local_api_records(entries, cfg)
+                else:
+                    if not err:
+                        cfg["api_pool_last_sync"] = datetime.now().isoformat(timespec="seconds")
+                    cfg = apply_api_pool_entries(entries, cfg, replaced=replaced)
+                rows = cfg["api_pool_records"]
+                self._show_api_records(cfg)
+            except (OSError, ValueError):
+                msg = "Không lưu được danh sách API trên máy. Hãy đồng bộ lại."
+                self.statusBar().showMessage("⚠️ " + msg)
+                if not silent or added:
+                    QMessageBox.warning(self, "API Sheet", msg)
+                return
+            msg = (f"Đã nhận {len(entries)} API trên máy với {len(rows)} model. "
+                   "Cần cấu hình quyền truy cập để đồng bộ API Sheet riêng tư." if local else
+                   f"Đã đồng bộ {len(entries)} API với {len(rows)} model.")
+            if added:
+                msg = "Đã lưu API lên Sheet. " + ("Chưa tải lại được toàn bộ danh sách." if err else msg)
+            self.statusBar().showMessage(msg)
+            if not silent:
+                QMessageBox.information(self, "API Sheet", msg)
+
+        def _job():
+            try:
+                return fetch_api_pool(sheet_id=sheet_id, gid=gid)
+            except RuntimeError:
+                cfg = load_config()
+                if added or not can_use_legacy_api_pool(cfg):
+                    raise
+                from core.api_pool import discover_legacy_api_pool
+
+                records = discover_legacy_api_pool(cfg)
+                if not records:
+                    raise RuntimeError("Không đọc được API Sheet và chưa có API trên máy. Hãy thêm API hoặc cấu hình quyền truy cập Sheet.") from None
+                return {"local_entries": records}
+
+        self._run_async(_job, _done)
+
+
+    def _refresh_selected_ai_status(self, cfg: dict[str, Any], result=None) -> None:
+        """Only read the current selection's cache. A GUI change never sends a prompt."""
+        from review_engine.ai_preflight import cached_selection_result, is_strict_mode, resolve_primary_provider
+
+        provider = resolve_primary_provider(cfg)
+        self.cmb_codex_provider.setToolTip(self.cmb_codex_provider.currentData(Qt.ItemDataRole.ToolTipRole) or "")
+        group = self._selected_api_group() if cfg.get("ai_backend") == "codex" else []
+        selected = (cfg.get("agy_preferred_model") if provider == "agy" else
+                    cfg.get("custom_providers") if provider.startswith("custom:") else group)
+        # A background Sheet refresh should not discard an unrelated AGY test in progress.
+        if (provider, selected) != getattr(self, "_probe_selection", None):
+            self._probe_selection = (provider, selected)
+            self._ai_probe_seq = getattr(self, "_ai_probe_seq", 0) + 1
+        strict = is_strict_mode(cfg)
+        if len(group) > 1:
+            hint = "Chỉ dùng các model trong nhóm." if strict else "Thử hết nhóm trước khi đổi API."
+        else:
+            hint = "Chỉ dùng AI đã chọn." if strict else "Chỉ đổi khi AI đã chọn không khả dụng."
+        if cfg.get("ai_backend") == "codex" and self.cmb_codex_provider.currentIndex() < 0:
+            self.lbl_ai_preflight.setText(f"⚠️ {self.cmb_codex_provider.placeholderText()}. {hint}")
+            self.lbl_ai_preflight.setToolTip("Chọn một API trong danh sách hoặc thêm API mới.")
+            return
+        result = result or cached_selection_result(provider, cfg)
+        if result is None:
+            self.lbl_ai_preflight.setText(hint)
+            self.lbl_ai_preflight.setToolTip("Bấm Test để kiểm tra riêng AI đang chọn.")
+            return
+        state = "Đã kết nối" if result.ok else "Kết nối lỗi"
+        if result.status == "warn":
+            state = {"text_unavailable": "Chỉ đọc được hình", "vision_unavailable": "Chỉ đọc được chữ"}.get(
+                result.error_code, "Cần kiểm tra thêm")
+        if len(group) > 1 and result.ok and result.model:
+            state += f" · {result.model}"
+        self.lbl_ai_preflight.setText(f"{result.icon} {state} · {result.latency_ms} ms. {hint}")
+        self.lbl_ai_preflight.setToolTip(result.short_detail())
+
+
+    def _test_selected_ai(self) -> None:
+        from review_engine.ai_preflight import probe_selection, provider_label, resolve_primary_provider
+
+        cfg = load_config()
+        if cfg.get("ai_backend") == "codex" and self.cmb_codex_provider.currentIndex() < 0:
+            QMessageBox.warning(self, "Kiểm tra AI", "Hãy chọn một API đang có trong danh sách.")
+            return
+        provider = resolve_primary_provider(cfg)
+        self._ai_probe_seq = seq = self._ai_probe_seq + 1
+        self.lbl_ai_preflight.setText("⏳ Đang kiểm tra AI đã chọn…")
+
+        def _done(result, err):
+            if seq != self._ai_probe_seq:
+                return
+            if err or result is None:
+                self.lbl_ai_preflight.setText("🔴 Không kiểm tra được AI. Hãy thử lại.")
+                return
+            self._refresh_selected_ai_status(cfg, result)
+            self._refresh_active_cfg_summary()
+            if cfg.get("ai_backend") == "codex" and len(self._selected_api_group()) > 1:
+                detail = f"{result.icon} {self.cmb_codex_provider.currentText()}"
+                if result.ok and result.model:
+                    detail += f"\nModel: {result.model}"
+                detail += f"\n\n{result.short_detail()}"
+            else:
+                detail = f"{provider_label(result.provider, cfg)}\n{result.icon} {result.short_detail()}"
+                if result.model:
+                    detail += f"\nModel: {result.model}"
+            detail += f"\nThời gian: {result.latency_ms} ms"
+            show = QMessageBox.information if result.ok else QMessageBox.warning
+            show(self, "Kiểm tra AI", detail)
+
+        self._run_async(lambda: probe_selection(provider, cfg), _done)
+
+
+    def _remember_ai_selection(self, cfg: dict[str, Any]) -> None:
+        self.cfg = cfg
+        if hasattr(self, "lbl_ai_preflight"):
+            self._refresh_selected_ai_status(cfg)
+        self._refresh_active_cfg_summary()
+
+    def _select_api_record(self, cfg: dict[str, Any]) -> None:
+        group = self._selected_api_group()
+        if not group:
+            return
+        cfg["api_pool_records"] = self._api_pool_records
+        self._remember_ai_selection(apply_api_pool_entry(group[0], cfg))
+
+    def _local_api_pool_records(self, cfg: dict[str, Any]) -> list[dict[str, Any]]:
+        if "api_pool_records" in cfg:
+            return list(cfg["api_pool_records"] or [])
+        records = []
+        for provider, prefix, label, default_url, default_model in (
+            ("agentrouter", "agentrouter", "AgentRouter", "https://agentrouter.org/v1", "deepseek-v4.1-flash"),
+            ("xingchi", "codex", "XingchiAPI", "https://api.xingchiapi.com/v1", "gpt-6.3-astra"),
+        ):
+            url = str(cfg.get(prefix + "_base_url") or default_url).strip().rstrip("/")
+            model = str(cfg.get("agentrouter_model" if provider == "agentrouter" else "codex_preferred_model") or default_model)
+            keys = cfg.get(prefix + "_api_keys") or []
+            if isinstance(keys, str):
+                keys = keys.splitlines()
+            keys = list(dict.fromkeys(str(k).strip() for k in [cfg.get(prefix + "_api_key"), *keys] if k and str(k).strip()))
+            for index, key in enumerate(keys):
+                rid = f"local-{provider}" + (f"-{index+1}" if index else "")
+                try:
+                    records.append(normalize_api_pool_entry({
+                        "id": rid, "name": label, "api": key, "url": url,
+                        "model": model, "status": "local",
+                    }))
+                except ValueError:
+                    continue
+        return records
+
+    def _save_local_api_records(self, entries: list[dict[str, Any]], cfg: dict[str, Any]) -> dict[str, Any]:
+        cfg = dict(cfg)
+        cfg.pop("api_pool_last_sync", None)
+        selected = next((row for row in cfg.get("api_pool_records", [])
+                         if row.get("id") == cfg.get("api_pool_selected_id")), None)
+        if selected and not any((row["api"], row["url"]) == (selected["api"], selected["url"])
+                                for row in entries):
+            cfg.pop("api_pool_selected_id", None)
+        return apply_api_pool_entries(entries, cfg)
+
+    def _api_pool_target(self) -> tuple[str, str]:
+        cfg = load_config()
+        return (str(cfg.get("api_pool_sheet_id") or DEFAULT_API_POOL_SHEET_ID),
+                str(cfg.get("api_pool_gid") or DEFAULT_API_POOL_GID))
+
+    def _show_api_records(self, cfg: dict[str, Any]) -> None:
+        self._populate_api_pool_combo(cfg["api_pool_records"], selected_id=cfg.get("api_pool_selected_id", ""))
+        self._remember_ai_selection(cfg)
+        self._refresh_api_pool_status()
+
+    def _refresh_api_pool_status(self) -> None:
+        synced = str(self.cfg.get("api_pool_last_sync") or "").replace("T", " ")
+        count = len({row.get("source_id", row["id"]) for row in self._api_pool_records})
+        text = f"{count} API · {len(self._api_pool_records)} model"
+        local = bool(self._api_pool_records) and all(row.get("status") == "local" for row in self._api_pool_records)
+        self.lbl_codex_status.setText(f"API trên máy · {text}" if local else
+                                     f"API Sheet · {text}" + (f" · đồng bộ {synced}" if synced else " trên máy"))
+
+
     def _current_ai_backend(self) -> str:
         if hasattr(self, "ai_grp"):
             cid = self.ai_grp.checkedId()
@@ -4828,7 +5391,8 @@ class ReviewVideoApp(QMainWindow):
     def _get_custom_providers(self) -> list[dict[str, Any]]:
         from review_engine.ai_preflight import custom_provider_list
         self.cfg = load_config()
-        return custom_provider_list(self.cfg)
+        return [{**row, "id": row["id"].removeprefix("custom:")}
+                for row in custom_provider_list(self.cfg)]
 
     def _save_custom_providers(self, providers: list[dict[str, Any]], active_id: str = "") -> None:
         self.cfg = load_config()
@@ -4890,7 +5454,7 @@ class ReviewVideoApp(QMainWindow):
         save_config(self.cfg)
         self._on_ai_backend_toggled(2, save_now=False)
         if hasattr(self, "lbl_ai_preflight"):
-            self._run_ai_preflight_async(force=False, show_popup=False)
+            self._refresh_selected_ai_status(self.cfg)
 
     def _open_custom_provider_dialog(self, existing: dict[str, Any] | None = None) -> dict[str, Any] | None:
         dlg = CustomApiDialog(self, existing)
@@ -4919,7 +5483,7 @@ class ReviewVideoApp(QMainWindow):
             self.ai_grp.button(2).setChecked(True)
         self._on_ai_backend_toggled(2, save_now=False)
         if hasattr(self, "lbl_ai_preflight"):
-            self._run_ai_preflight_async(force=False, show_popup=False, only_provider=pid)
+            self._refresh_selected_ai_status(self.cfg)
 
     def _edit_custom_provider(self):
         providers = self._get_custom_providers()
@@ -4943,7 +5507,7 @@ class ReviewVideoApp(QMainWindow):
             self.ai_grp.button(2).setChecked(True)
         self._on_ai_backend_toggled(2, save_now=False)
         if hasattr(self, "lbl_ai_preflight"):
-            self._run_ai_preflight_async(force=False, show_popup=False, only_provider=pid)
+            self._refresh_selected_ai_status(self.cfg)
 
     def _delete_custom_provider(self):
         providers = self._get_custom_providers()
@@ -4976,15 +5540,15 @@ class ReviewVideoApp(QMainWindow):
                     self.ai_grp.button(2).setChecked(True)
                 self._on_ai_backend_toggled(2, save_now=False)
                 if hasattr(self, "lbl_ai_preflight"):
-                    self._run_ai_preflight_async(force=False, show_popup=False)
+                    self._refresh_selected_ai_status(self.cfg)
             else:
                 if hasattr(self, "ai_grp") and self.ai_grp.button(0) is not None:
                     self.ai_grp.button(0).setChecked(True)
                 self._on_ai_backend_toggled(0, save_now=False)
                 if hasattr(self, "lbl_ai_preflight"):
-                    self._run_ai_preflight_async(force=False, show_popup=False)
+                    self._refresh_selected_ai_status(self.cfg)
         elif hasattr(self, "lbl_ai_preflight"):
-            self._run_ai_preflight_async(force=False, show_popup=False)
+            self._refresh_selected_ai_status(self.cfg)
 
     def _test_custom_provider(self):
         pid = str(self.cmb_custom_provider.currentData() or "").strip() if hasattr(self, "cmb_custom_provider") else ""
@@ -4994,7 +5558,7 @@ class ReviewVideoApp(QMainWindow):
         if hasattr(self, "lbl_custom_status"):
             self.lbl_custom_status.setText("⏳ Đang kiểm tra API tùy chỉnh thật...")
             self.lbl_custom_status.setStyleSheet("color: #fbbf24; font-size: 12px; font-weight: 600;")
-        self._run_ai_preflight_async(force=False, show_popup=True, only_provider=pid)
+        self._run_ai_preflight_async(force=False, show_popup=True, only_provider=f"custom:{pid}")
 
     def _on_ai_backend_toggled(self, btn_id: int, save_now: bool = True):
         if hasattr(self, "ai_grp") and self.ai_grp.button(btn_id) is not None:
@@ -5027,10 +5591,13 @@ class ReviewVideoApp(QMainWindow):
             else:
                 self.cfg["ai_backend"] = "agy"
             save_config(self.cfg)
+            if is_codex and self._selected_api_group():
+                self._select_api_record(self.cfg)
         if is_codex:
-            self.lbl_sb_agy.setText("● AI: Codex CLI")
+            ai_label = self.cmb_codex_provider.currentText() or "Chưa chọn API"
+            self.lbl_sb_agy.setText(f"● AI: {ai_label}")
             self.lbl_sb_agy.setStyleSheet("color: #38BDF8; font-size: 11.5px; font-weight: 600;")
-            self.lbl_sb_quota.setText("● Quota: ChatGPT / Codex")
+            self.lbl_sb_quota.setText("● API / Model đang chọn")
             self.lbl_sb_quota.setStyleSheet("color: #93C5FD; font-size: 11px; font-weight: 600;")
         elif is_custom:
             providers = self._get_custom_providers()
@@ -5062,30 +5629,25 @@ class ReviewVideoApp(QMainWindow):
             self._update_custom_detail_label()
         self._refresh_active_cfg_summary()
         if save_now and hasattr(self, "lbl_ai_preflight"):
-            self._run_ai_preflight_async(force=False, show_popup=False)
+            self._refresh_selected_ai_status(self.cfg)
 
     def _on_ai_strict_toggled(self, checked: bool):
         self.cfg = load_config()
         self.cfg["ai_fallback_mode"] = "strict" if checked else "auto"
+        self.cfg.pop("ai_strict_mode", None)
         save_config(self.cfg)
+        self._refresh_selected_ai_status(self.cfg)
         if checked:
-            self.statusBar().showMessage("🔒 AI: chế độ Strict — chỉ dùng AI đã chọn; AI lỗi sẽ dừng job ngay.")
+            self.statusBar().showMessage("🔒 Chỉ dùng AI hoặc nhóm model đã chọn.")
         else:
-            self.statusBar().showMessage("🛟 AI: chế độ Auto — preflight đầu job + tự chuyển sang AI khỏe tiếp theo nếu cần.")
+            self.statusBar().showMessage("🛟 Dùng API dự phòng khi AI đã chọn không khả dụng.")
 
     def _test_agy_connection(self):
         # Kiểm tra THẬT (login + gọi prompt nhỏ + quota) thay vì chỉ kiểm tra file agy.exe tồn tại.
         self._run_ai_preflight_async(force=False, show_popup=True, only_provider="agy")
 
     def _test_codex_provider(self):
-        # Kiểm tra THẬT server API đang chọn (AgentRouter / XingchiAPI) thay vì chỉ kiểm tra key tĩnh.
-        self.cfg = load_config()
-        prov = str(self.cfg.get("codex_provider") or "xingchi").strip().lower()
-        provider = "agentrouter" if prov == "agentrouter" else "xingchi"
-        if hasattr(self, "lbl_codex_status"):
-            self.lbl_codex_status.setText(f"⏳ Đang kiểm tra AI thật ({provider})...")
-            self.lbl_codex_status.setStyleSheet("color: #fbbf24; font-size: 12px; font-weight: 600;")
-        self._run_ai_preflight_async(force=False, show_popup=True, only_provider=provider)
+        self._test_selected_ai()
 
     def _run_ai_preflight_async(self, force: bool = False, show_popup: bool = False, only_provider: str = ""):
         """Kiểm tra AI thật ở nền (không treo UI). only_provider rỗng = probe tất cả AI đã cấu hình."""
@@ -5299,7 +5861,7 @@ class ReviewVideoApp(QMainWindow):
 
     def _run_cloud_sync(self, mode: str = "pull", silent: bool = False, force_cookie: bool = False):
         if self.sync_worker and self.sync_worker.isRunning():
-            return
+            return True
         url = self.edt_sync_url.text().strip() if hasattr(self, "edt_sync_url") else ""
         secret = self.edt_sync_secret.text().strip() if hasattr(self, "edt_sync_secret") else ""
         owner = self.edt_sync_owner.text().strip() if hasattr(self, "edt_sync_owner") else ""
@@ -5314,42 +5876,42 @@ class ReviewVideoApp(QMainWindow):
         if not url:
             if not silent:
                 QMessageBox.information(self, "Chưa có URL Google Sheet", "Hãy dán URL Web App Google Sheet vào ô trên trước.")
-            return
+            return False
         if hasattr(self, "lbl_sync_status"):
             self.lbl_sync_status.setText("⏳ Đang đồng bộ với Google Sheet...")
         self.sync_worker = CloudSyncWorker(mode=mode, url=url, secret=secret, owner=owner, force_cookie=force_cookie)
         self.sync_worker.finished_sync.connect(lambda res, s=silent, m=mode: self._on_cloud_sync_done(res, s, m))
         self.sync_worker.start()
+        return True
 
     def _on_cloud_sync_done(self, res: dict[str, Any], silent: bool, mode: str):
+        self.cfg = load_config()
+        recover_local = mode == "pull" and can_use_legacy_api_pool(self.cfg)
+        deferred = mode == "pull" and getattr(self, "_api_bootstrap_after_cloud", False)
+        if recover_local:
+            entries = legacy_api_pool_entries(self.cfg)
+            if entries:
+                self._show_api_records(self._save_local_api_records(entries, self.cfg))
+        if recover_local or deferred:
+            self._api_bootstrap_after_cloud = False
+            self._sync_api_pool_from_sheet(silent=True)
         if res.get("skipped"):
             return
-        self.cfg = load_config()
         if res.get("ok"):
             if mode == "pull":
-                keys = res.get("api_keys") or []
-                ar_keys = res.get("agentrouter_keys") or res.get("claude_keys") or []
                 ck_cnt = int(res.get("cookies_count") or 0)
                 owner_applied = str(res.get("cookie_owner_applied") or "")
-                if ar_keys and hasattr(self, "edt_ar_keys"):
-                    self._ar_keys_raw = list(ar_keys)
-                    self._render_ar_keys_box()
-                if hasattr(self, "edt_ar_model") and str(self.cfg.get("agentrouter_model") or "").strip():
-                    self.edt_ar_model.setText(str(self.cfg.get("agentrouter_model")).strip())
-                txt = f"🟢 Cloud OK: {len(keys)} key XingchiAPI, {len(ar_keys)} key AgentRouter (DeepSeek), {ck_cnt} Cookie sống" + (
+                txt = f"🟢 Cloud OK · {ck_cnt} Cookie sống" + (
                     f" (đã nạp cookie của {owner_applied})" if owner_applied else ""
                 )
                 if hasattr(self, "lbl_codex_status"):
-                    self.lbl_codex_status.setText(
-                        f"🟢 Cloud Keys: {len(keys)} key XingchiAPI | {len(ar_keys)} key AgentRouter (DeepSeek) sẵn sàng"
-                    )
-                    self.lbl_codex_status.setStyleSheet("color: #34d399; font-size: 12px; font-weight: 600;")
+                    self._refresh_api_pool_status()
                 self._refresh_cookie_status_label()
             else:
                 txt = f"🟢 {res.get('message') or 'Đồng bộ thành công!'}"
                 self._refresh_cookie_status_label()
             if hasattr(self, "lbl_ai_preflight"):
-                self._run_ai_preflight_async(force=False, show_popup=False)
+                self._refresh_selected_ai_status(self.cfg)
             if not silent:
                 QMessageBox.information(self, "Đồng Bộ Cloud Thành Công", txt)
         else:
@@ -5429,19 +5991,9 @@ class ReviewVideoApp(QMainWindow):
                 QMessageBox.warning(self, "Lỗi cập nhật", f"Cài đặt bản cập nhật thất bại:\n{exc}")
 
     def _on_codex_provider_changed(self):
-        prov = str(self.cmb_codex_provider.currentData() or "xingchi")
         if hasattr(self, "ar_box"):
-            # Key AgentRouter (DeepSeek) được đồng bộ tự động từ Google Sheet — ẩn khung nhập tay cho gọn sạch!
             self.ar_box.setVisible(False)
-        try:
-            self.cfg = load_config()
-            self.cfg["codex_provider"] = prov
-            save_config(self.cfg)
-        except Exception:
-            pass
-        self._refresh_active_cfg_summary()
-        if hasattr(self, "lbl_ai_preflight"):
-            self._run_ai_preflight_async(force=False, show_popup=False)
+        self._select_api_record(load_config())
 
     @staticmethod
     def _mask_api_key(k: str) -> str:
@@ -5489,7 +6041,7 @@ class ReviewVideoApp(QMainWindow):
         self._render_ar_keys_box()
         self._refresh_active_cfg_summary()
         if hasattr(self, "lbl_ai_preflight"):
-            self._run_ai_preflight_async(force=False, show_popup=False)
+            self._refresh_selected_ai_status(self.cfg)
         QMessageBox.information(
             self,
             "Đã lưu AgentRouter",
@@ -5497,6 +6049,7 @@ class ReviewVideoApp(QMainWindow):
         )
 
     def _save_settings(self):
+        self.cfg = load_config()
         ck_exists = (DATA_DIR / "youtube_cookies.txt").is_file()
         self.cfg["ai_backend"] = self._current_ai_backend()
         if hasattr(self, "cmb_agy_model"):
@@ -5510,7 +6063,7 @@ class ReviewVideoApp(QMainWindow):
         save_config(self.cfg)
         self._refresh_active_cfg_summary()
         if hasattr(self, "lbl_ai_preflight"):
-            self._run_ai_preflight_async(force=False, show_popup=False)
+            self._refresh_selected_ai_status(self.cfg)
         QMessageBox.information(self, "Đã lưu", "✅ Đã lưu cài đặt.")
 
 

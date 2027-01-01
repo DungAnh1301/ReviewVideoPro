@@ -116,6 +116,7 @@ def healthy_all() -> dict[str, pf.ProbeResult]:
 class PreflightTestBase(unittest.TestCase):
     def setUp(self):
         pf.clear_cache()
+        self.enterContext(patch("requests.sessions.Session.request", side_effect=AssertionError("No live HTTP in offline tests")))
         self.cfg = make_cfg()
         self._tmp = tempfile.TemporaryDirectory(prefix="rvp_ai_test_")
         self.tmp = self._tmp.name
@@ -340,7 +341,7 @@ class TestAgentRouterProbe(PreflightTestBase):
 # XingchiAPI probe
 # ===========================================================================
 class TestXingchiProbe(PreflightTestBase):
-    def test_success_sse_and_single_model_detection(self):
+    def test_success_sse_uses_configured_model(self):
         self.cfg["codex_api_keys"] = ["sk-xc-key111111", "sk-xc-key222222"]
         get_resp = FakeResp(200, json_data={"data": [
             {"id": "claude-x"}, {"id": "gpt-6.3-astra"}, {"id": "gpt-6.3-mini"},
@@ -354,7 +355,7 @@ class TestXingchiProbe(PreflightTestBase):
             res = pf._probe_xingchi(self.cfg, timeout=10)
         self.assertTrue(res.ok)
         self.assertEqual(res.model, "gpt-6.3-astra")
-        self.assertEqual(mock_get.call_count, 1)
+        mock_get.assert_not_called()
         self.assertEqual(mock_post.call_count, 1)
         self.assertEqual(mock_post.call_args.kwargs["json"]["model"], "gpt-6.3-astra")
         self.assertEqual(res.capabilities, ("text", "vision"))
@@ -370,7 +371,7 @@ class TestXingchiProbe(PreflightTestBase):
         self.assertFalse(res.ok)
         self.assertEqual(res.error_code, "server_error")
         self.assertEqual(mock_post.call_count, 1)
-        self.assertEqual(mock_get.call_count, 1)
+        mock_get.assert_not_called()
 
     def test_key_error_rotates_then_succeeds(self):
         self.cfg["codex_api_keys"] = ["sk-xc-key111111", "sk-xc-key222222"]
@@ -385,8 +386,8 @@ class TestXingchiProbe(PreflightTestBase):
         self.assertTrue(res.ok)
         self.assertIn("Key #2/2", res.detail)
         self.assertEqual(mock_post.call_count, 2)
-        # Model detection GET is shared across the key pool.
-        self.assertEqual(mock_get.call_count, 1)
+        # Connectivity uses the configured model without scanning a catalogue.
+        mock_get.assert_not_called()
 
     def test_all_keys_key_error(self):
         self.cfg["codex_api_keys"] = ["sk-xc-key111111", "sk-xc-key222222"]
@@ -512,13 +513,13 @@ class TestPlanRoutes(PreflightTestBase):
     def test_auto_all_healthy_primary_agentrouter_uses_agentrouter_for_vision(self):
         sess = self.make_session(cfg=make_cfg(ai_backend="codex", codex_provider="agentrouter"))
         self.assertTrue(sess.ok)
-        self.assertEqual(sess.order, ["agentrouter", "agy", "xingchi"])
+        self.assertEqual(sess.order, ["agentrouter", "xingchi", "agy"])
         self.assertEqual(sess.text_provider, "agentrouter")
         self.assertEqual(sess.vision_provider, "agentrouter")
 
     def test_auto_all_healthy_primary_xingchi(self):
         sess = self.make_session(cfg=make_cfg(ai_backend="codex", codex_provider="xingchi"))
-        self.assertEqual(sess.order, ["xingchi", "agy", "agentrouter"])
+        self.assertEqual(sess.order, ["xingchi", "agentrouter", "agy"])
         self.assertEqual(sess.text_provider, "xingchi")
         self.assertEqual(sess.vision_provider, "xingchi")
 
@@ -614,11 +615,11 @@ class TestPlanRoutes(PreflightTestBase):
         self.assertEqual(sess.routes, {"text": "gemini", "vision": "gemini"})
 
     def test_force_flag_and_results_reuse(self):
-        with patch.object(pf, "probe_all", return_value=healthy_all()) as mock_probe:
+        with patch.object(pf, "probe_provider", side_effect=lambda provider, cfg, **kw: ok_result(provider)) as mock_probe:
             sess = pf.plan_routes(self.cfg, force=True)
         self.assertTrue(sess.ok)
         mock_probe.assert_called_once()
-        self.assertIs(mock_probe.call_args.args[0], self.cfg)
+        self.assertIs(mock_probe.call_args.args[1], self.cfg)
         self.assertIs(mock_probe.call_args.kwargs["force"], True)
         with patch.object(pf, "probe_all") as mock_probe2:
             sess2 = pf.plan_routes(self.cfg, results=healthy_all())
@@ -647,15 +648,15 @@ class TestLLMRouting(PreflightTestBase):
              patch.object(client, "_call_provider_for_route", side_effect=fake_call):
             r1 = client.ask_text("sys", "usr", job_dir=self.tmp)
             self.assertEqual(r1, '{"ok": true}')
-            self.assertEqual(session.text_provider, "agy")
-            self.assertEqual(client.backend, "agy")
+            self.assertEqual(session.text_provider, "xingchi")
+            self.assertEqual(client.backend, "codex")
             r2 = client.ask_text("sys", "usr", job_dir=self.tmp)
             self.assertEqual(r2, '{"ok": true}')
 
-        self.assertEqual(calls, [("agentrouter", "text"), ("agy", "text"), ("agy", "text")])
-        self.assertEqual(session.vision_provider, "agy")
+        self.assertEqual(calls, [("agentrouter", "text"), ("xingchi", "text"), ("xingchi", "text")])
+        self.assertEqual(session.vision_provider, "xingchi")
 
-    def test_vision_request_routes_to_agentrouter_then_fails_over_to_agy(self):
+    def test_vision_request_falls_over_to_next_api(self):
         session = self.make_session()  # text=agentrouter, vision=agentrouter
         self.assertEqual(session.vision_provider, "agentrouter")
         client = self.make_client(session)
@@ -677,9 +678,9 @@ class TestLLMRouting(PreflightTestBase):
 
         self.assertEqual(r1, '{"ok": true}')
         self.assertEqual(r2, '{"ok": true}')
-        self.assertEqual(calls, [("agentrouter", "vision"), ("agy", "vision"), ("agy", "vision")])
-        self.assertEqual(session.vision_provider, "agy")
-        self.assertEqual(session.text_provider, "agy")
+        self.assertEqual(calls, [("agentrouter", "vision"), ("xingchi", "vision"), ("xingchi", "vision")])
+        self.assertEqual(session.vision_provider, "xingchi")
+        self.assertEqual(session.text_provider, "xingchi")
 
     def test_agentrouter_vision_route_passes_sheets_dir(self):
         session = self.make_session()
@@ -749,7 +750,7 @@ class TestLLMRouting(PreflightTestBase):
                 system_prompt="s", user_prompt="u", job_dir=self.tmp,
             )
         self.assertEqual(out, "ok")
-        self.assertEqual(mock_agy.call_args.kwargs["max_attempts"], 2)
+        self.assertEqual(mock_agy.call_args.kwargs["max_attempts"], 1)
 
         cfg_strict = make_cfg(ai_backend="agy", ai_fallback_mode="strict")
         sess_strict = self.make_session(cfg=cfg_strict)

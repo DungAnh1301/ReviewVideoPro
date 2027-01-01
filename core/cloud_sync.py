@@ -94,6 +94,7 @@ def pull_cloud_state(
     url: str = "",
     secret: str = "",
     force_overwrite_cookie: bool = False,
+    include_api_keys: bool = True,
 ) -> dict[str, Any]:
     """Pull active API keys & shared YouTube cookies from Google Sheet Apps Script."""
     import requests
@@ -121,20 +122,24 @@ def pull_cloud_state(
     if not isinstance(data, dict) or not data.get("ok"):
         return {"ok": False, "error": str((data or {}).get("error") or "Phản hồi Google Sheet không hợp lệ.")}
 
-    api_keys = [str(k).strip() for k in (data.get("api_keys") or []) if str(k).strip()]
-    # Cột Claude Key cũ trên Google Sheet nay được dùng làm kho key AgentRouter (DeepSeek)!
+    # A completed API Sheet sync owns its URL/key/model tuples, including an empty pool.
+    # Check the current config after the HTTP response so an in-flight sync cannot overwrite a new selection.
+    from core.api_pool import can_use_legacy_api_pool
+
+    cfg = load_config()
+    include_api_keys = include_api_keys and can_use_legacy_api_pool(cfg)
+    api_keys = [str(k).strip() for k in (data.get("api_keys") or []) if str(k).strip()] if include_api_keys else []
     ar_keys = [
         str(k).strip()
         for k in (data.get("agentrouter_keys") or data.get("claude_keys") or [])
         if str(k).strip()
-    ]
+    ] if include_api_keys else []
     cookies = [c for c in (data.get("cookies") or []) if isinstance(c, dict) and c.get("cookie_gz_b64")]
 
-    # Re-load latest config right before saving so a slow HTTP sync NEVER overwrites user clicks (e.g., switching ai_backend)!
-    cfg = load_config()
     changed = False
     if api_keys:
         cfg["codex_api_keys"] = api_keys
+        cfg["codex_api_key"] = api_keys[0]
         changed = True
         ensure_codex_config_toml(api_keys[0])
     if ar_keys:
@@ -241,7 +246,7 @@ def report_dead_api_key(api_key: str) -> None:
         pass
 
 
-def mark_current_cookie_dead_and_rotate() -> tuple[bool, str]:
+def mark_current_cookie_dead_and_rotate(include_api_keys: bool = True) -> tuple[bool, str]:
     """Mark the currently used shared cookie as dead on Google Sheet and switch to another live one."""
     import requests
 
@@ -263,7 +268,7 @@ def mark_current_cookie_dead_and_rotate() -> tuple[bool, str]:
         except Exception:
             pass
 
-    res = pull_cloud_state(force_overwrite_cookie=True)
+    res = pull_cloud_state(force_overwrite_cookie=True, include_api_keys=include_api_keys)
     if res.get("ok") and res.get("cookie_owner_applied"):
         return True, str(res["cookie_owner_applied"])
     return False, str(res.get("error") or "Không còn cookie nào đang sống trên Google Sheet.")
